@@ -118,7 +118,10 @@ default = true
 [tool.ruff]
 line-length = 120
 target-version = "py313"
-extend-exclude = ["examples", "scripts"]
+# `scripts` 不再排除（2026-12-04）：它曾排除在 lint 之外，导致
+# `backend/scripts/` 里的脚本调用已下线的端点也无人发现（运行必然 404）。
+# 脚本也是代码，一样要有静态检查。
+extend-exclude = ["examples"]
 
 [tool.ruff.lint]
 # 起步规则集：错误级 + pyflakes；后续可逐步加 E501/isort/B 等

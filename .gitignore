@@ -185,3 +185,34 @@ backend/.fast/
 baitong/
 baitong.zip
 design-demos/
+
+# ── 安全审计现场产物（绝不入库）────────────────────────────────────────
+# 历史事故：安全排查时把会话 JWT、注入载荷、权限快照落在了仓库根，
+# 而 .gitignore 只覆盖了 backend/*.txt，这三个文件当时是 TRACKABLE 的 ——
+# 任何人跑一次 `git add -A` 就会把有效登录令牌提交进仓库。
+tok*.txt
+inject*.json
+me*.json
+
+# 工具 / 编辑器 / 预览留下的本地目录
+.preview/
+.preview2/
+.understand-anything/
+.openidea/
+/motion/
+
+# 本地审计日志（体积大且含请求细节）
+.audit-*.log
+
+# 本地构建 / 部署临时目录
+.deploy-tmp/
+
+# e2e 运行产物（截图 / trace / video）：体积可达几十 MB，
+# 且每次跑都变，不该进仓库。CI 里通过 upload-artifact 单独留存。
+frontend/.e2e/
+frontend/test-results/
+frontend/playwright-report/
+
+# eslint 的 JSON 报告（手工 `--format json` 留下的 ~480KB 产物）。
+# 注意：`frontend/lint-budget.json` 是**门禁基线**，必须入库，不要一起忽略。
+frontend/eslint-report.json

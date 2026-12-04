@@ -1,16 +1,44 @@
 ARG BASE_REGISTRY=docker.io
 FROM ${BASE_REGISTRY}/python:3.13-slim
+
 WORKDIR /app
 
 ARG PYPI_MIRROR=https://pypi.org/simple
+ARG UV_INDEX_URL=https://pypi.org/simple
 
-# 复制后端代码（保持 backend/ 目录结构，data_path.py 的 parents[3] 才能正确解析到 /app/）
+# uv：用 lockfile 安装，保证同一 commit 两次构建依赖一致。
+# 之前用 `pip install .` 按 pyproject 的浮动 >= 范围装，构建不可复现；
+# CI 侧却是 --locked，两套纪律漂移。
+COPY --from=ghcr.io/astral-sh/uv:0.5 /uv /uvx /bin/
+
+# 先复制依赖清单，利用 Docker 层缓存（代码变更不重装依赖）
+COPY backend/pyproject.toml backend/uv.lock ./backend/
+RUN cd backend && \
+    uv sync --frozen --no-dev --no-install-project --index-url ${UV_INDEX_URL} && \
+    rm -rf /root/.cache/uv
+
+# 再复制代码
 COPY backend/ ./backend/
 
-# 安装依赖
+# 构建期自检：data_path.py 的 parents[3] 必须解析到 /app，
+# 否则 PROJECT_ROOT / .env / DATABASE_URL 默认值全部错位。
 RUN cd backend && \
-    pip install --no-cache-dir --progress-bar off -i ${PYPI_MIRROR} hatchling && \
-    pip install --no-cache-dir --progress-bar off -i ${PYPI_MIRROR} --no-build-isolation .
+    uv run python -c "from app.core.data_path import PROJECT_ROOT; import sys; print('PROJECT_ROOT=', PROJECT_ROOT); sys.exit(0 if str(PROJECT_ROOT).rstrip('/') == '/app' else 1)"
+
+# 非 root 运行：容器跑着 analyze_with_pandas / 网站构建 / Playwright，
+# root + 宿主 bind mount 等于把宿主写权限交给任何 RCE。
+# data/ 需要可写（会话工作区、hf-cache、checkpoints），预先建好并属主。
+RUN useradd --uid 10001 --create-home --shell /bin/bash appuser && \
+    mkdir -p /app/data && \
+    chown -R 10001:10001 /app
+USER appuser
+
+# worker 用 `app.services.task_queue:`、backend 用 `backend.app.main:app`，
+# 两条 import 路径都要能解析；editable install 已装 app，这里显式补 /app。
+ENV PATH="/app/backend/.venv/bin:${PATH}" \
+    PYTHONPATH="/app:/app/backend" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 EXPOSE 8000
 CMD ["python", "-m", "uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

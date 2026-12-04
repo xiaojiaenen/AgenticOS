@@ -21,7 +21,7 @@ x-backend-env: &backend-env
   LDAP_ENABLED: ${LDAP_ENABLED:-false}
   LDAP_AUTO_CREATE_USERS: ${LDAP_AUTO_CREATE_USERS:-false}
   LDAP_GATEWAY_URL: ${LDAP_GATEWAY_URL:-}
-  LDAP_EMAIL_DOMAIN: ${LDAP_EMAIL_DOMAIN:-gree.com.cn}
+  LDAP_EMAIL_DOMAIN: ${LDAP_EMAIL_DOMAIN:?请在 .env 设置 LDAP_EMAIL_DOMAIN}
   NOTIFY_EMAIL_ADDRESS: ${NOTIFY_EMAIL_ADDRESS:-}
   NOTIFY_EMAIL_PASSWORD: ${NOTIFY_EMAIL_PASSWORD:-}
   NOTIFY_SMTP_HOST: ${NOTIFY_SMTP_HOST:-}
@@ -66,11 +66,14 @@ services:
     tmpfs:
       - /tmp:size=512M
       - /var/tmp:size=256M
-    # 关掉 seccomp 过滤：Docker 默认 profile 在某些内核/版本组合下会拦截
-    # pthread_create 的 clone()，报 can't start new thread（EAGAIN），
-    # 表现是 Python 打「线程池不可用」然后反复重启。内网实测加这行即恢复。
-    security_opt:
-      - seccomp:unconfined
+    # 内网曾因 pthread_create EAGAIN 关掉 seccomp（unconfined 等于拆掉一道
+    # 沙箱防线）。根因是容器 nproc 上限太低，不是 seccomp 拦 clone ——
+    # 改为保留默认 seccomp profile + 提高 nproc 上限，两者兼得。
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
     healthcheck:
       # 不用 `python -c ...`：fork 新进程在线程/进程上限打满时会失败，
       # 探针永远不通过，容器一直 unhealthy。改用纯 socket 探测。
@@ -82,7 +85,7 @@ services:
     environment: *backend-env
     # 内网无外网 DNS 时靠 hosts 解析 Nexus npm-proxy（映射地址可在 .env 覆盖）
     extra_hosts:
-      - "nexus.gree.com:${NEXUS_HOST:-10.2.47.210}"
+      - "${NEXUS_HOSTNAME:?请在 .env 设置 NEXUS_HOSTNAME}:${NEXUS_HOST:?请在 .env 设置 NEXUS_HOST}"
     volumes:
       - ../backend:/app/backend
       - ../data:/app/data
@@ -100,10 +103,14 @@ services:
       PATH: /app/data/pylibs/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
     command: ["python", "-m", "taskiq", "worker", "app.services.task_queue:taskiq_broker", "--workers", "2"]
     shm_size: 512m
-    security_opt:
-      - seccomp:unconfined
+    # 同 backend：保留默认 seccomp，用 nproc 提额替代 unconfined
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
     extra_hosts:
-      - "nexus.gree.com:${NEXUS_HOST:-10.2.47.210}"
+      - "${NEXUS_HOSTNAME:?请在 .env 设置 NEXUS_HOSTNAME}:${NEXUS_HOST:?请在 .env 设置 NEXUS_HOST}"
     volumes:
       - ../backend:/app/backend
       - ../data:/app/data
@@ -119,10 +126,13 @@ services:
       PATH: /app/data/pylibs/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
     command: ["python", "-m", "taskiq", "scheduler", "app.services.task_queue:taskiq_scheduler"]
     shm_size: 256m
-    security_opt:
-      - seccomp:unconfined
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
     extra_hosts:
-      - "nexus.gree.com:${NEXUS_HOST:-10.2.47.210}"
+      - "${NEXUS_HOSTNAME:?请在 .env 设置 NEXUS_HOSTNAME}:${NEXUS_HOST:?请在 .env 设置 NEXUS_HOST}"
     volumes:
       - ../backend:/app/backend
       - ../data:/app/data

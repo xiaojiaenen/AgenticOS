@@ -11,8 +11,10 @@
     "lint": "cross-env NODE_OPTIONS=--max-old-space-size=8192 tsc --noEmit && eslint src",
     "test": "vitest run",
     "verify:css": "node scripts/verify-css.mjs",
+    "lint:budget": "node scripts/check-lint-budget.mjs",
     "test:e2e": "e2e run",
-    "gen:api": "node scripts/gen-api-types.mjs"
+    "gen:api": "node scripts/gen-api-types.mjs",
+    "gen:api:check": "node scripts/gen-api-types.mjs --check"
   },
   "dependencies": {
     "@a2ui/react": "^0.14.0",
@@ -20,8 +22,6 @@
     "@dagrejs/dagre": "^3.1.4",
     "@foresightjs/react": "^1.0.0",
     "@hookform/resolvers": "^5.9.1",
-    "@hugeicons/core-free-icons": "^4.4.0",
-    "@hugeicons/react": "^1.1.10",
     "@microsoft/fetch-event-source": "^2.0.1",
     "@tanstack/react-query": "^5.104.0",
     "@tanstack/react-table": "^8.21.3",
@@ -118,5 +118,11 @@
       "last 2 firefox version",
       "last 2 edge version"
     ]
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true,
+    "protobufjs@7.6.6": true,
+    "core-js@3.51.0": true
   }
 }

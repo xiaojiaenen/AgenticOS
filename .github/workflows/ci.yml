@@ -28,14 +28,19 @@ jobs:
 
       - name: Sync dependencies (SQLite / MySQL — pymysql 在主依赖)
         if: matrix.db != 'postgres'
-        run: uv sync --frozen
+        # --locked 而非 --frozen：后者只用现有 lock 不校验同步，
+        # pyproject 改了不 relock 也不会红（实测工作区 uv.lock 漂移过）。
+        run: uv sync --locked
 
       - name: Sync dependencies (PG)
         if: matrix.db == 'postgres'
-        run: uv sync --frozen --extra pg
+        run: uv sync --locked --extra pg
 
       - name: Lint (ruff)
-        run: uv run ruff check app tests alembic
+        # 加 scripts（2026-12-04）：此前只查 app/tests/alembic，
+        # backend/scripts/ 从不被静态检查 —— 一个调用已下线端点的
+        # seed 脚本因此长期存活（运行必然 404）。
+        run: uv run ruff check app tests alembic scripts
 
       # async 路径同步阻塞守卫（横切 9.1 P0：禁止在 async 函数体**直接**调
       # subprocess.run / time.sleep / requests.*）。同步闭包（def _run(): ...）
@@ -102,6 +107,11 @@ jobs:
         run: uv run pytest tests -q
         env:
           DATABASE_URL: postgresql+psycopg://agenticos:agenticos@localhost:5432/agenticos_test
+          # test_postgres_dualtrack.py 读的是 AGENTICOS_PG_TEST_URL，此前 CI
+          # 只注入 DATABASE_URL → 测试文件 skipif 整文件跳过 → PG 双轨
+          # 和方言敏感迁移（0027 pg_trgm）在 CI 里从未真正执行。
+          AGENTICOS_PG_TEST_URL: postgresql+psycopg://agenticos:agenticos@localhost:5432/agenticos_test
+          ALEMBIC_TEST_URL: postgresql+psycopg://agenticos:agenticos@localhost:5432/agenticos_test
 
       - name: Test (pytest / mysql)
         if: matrix.db == 'mysql'
@@ -176,6 +186,18 @@ jobs:
       - name: Type check + lint (tsc + eslint)
         run: npm run lint
 
+      # Lint 债务闸门：warning 数只许下降不许上升（基线见 lint-budget.json）。
+      # 不用 --max-warnings 0：剩余 56 个 warning 多为刻意省略依赖或第三方
+      # 数据边界的 any，一次性清零风险大于收益；但不许再新增。
+      - name: Lint warning budget (no regressions)
+        run: npm run lint:budget
+
+      # API 类型漂移门禁（方案 6.15）：backend/openapi.json 与
+      # src/types/api-schema.ts 必须一致。此前靠人记得跑 gen:api，
+      # 实测漂移 3 天没人发现（recycle-bin/permission-matrix 端点都缺失）。
+      - name: API types in sync (openapi.json → api-schema.ts)
+        run: npm run gen:api:check
+
       - name: Unit test (vitest)
         run: npm run test
 
@@ -202,3 +224,104 @@ jobs:
           else
             echo "secret 扫描通过"
           fi
+
+  # E2E（方案 6.5）：真浏览器跑 7 条端到端用例。
+  #
+  # 为什么不阻塞合入：e2e 依赖「后端起得来 + 测试账号已建 + 前端 dev server
+  # 就绪」三件事同时成立，其中任何一件在 CI 环境下抖动都会让整条流水线红，
+  # 而与提交内容无关。先以 continue-on-error 让结果可见（失败会有 annotation），
+  # 等连续若干次稳定后再改成阻塞。
+  e2e:
+    name: E2E (chromium, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend deps
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Install frontend deps
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install chromium
+        working-directory: frontend
+        run: npx e2e install chromium || npx playwright install --with-deps chromium
+
+      # 后端用 SQLite + 临时数据目录，避免依赖外部 DB。
+      - name: Start backend
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite:///./data/ci-e2e.db
+          AUTH_SECRET_KEY: ci-e2e-secret-not-for-production
+          ENVIRONMENT: test
+          REDIS_URL: ""
+        run: |
+          uv run python main.py > /tmp/backend.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8001/api/v1/health/ > /dev/null; then
+              echo "backend ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::warning::backend 未在 120s 内就绪"; tail -50 /tmp/backend.log; exit 1
+
+      # 建 e2e 测试账号（第一个注册用户自动成为 admin）
+      - name: Seed e2e account
+        env:
+          E2E_EMAIL: tester@agenticos.dev
+          E2E_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+        run: |
+          if [ -z "$E2E_PASSWORD" ]; then
+            echo "::warning::未配置 E2E_TEST_PASSWORD secret，跳过 e2e"
+            exit 0
+          fi
+          curl -sf -X POST http://127.0.0.1:8001/api/v1/auth/register \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"$E2E_EMAIL\",\"password\":\"$E2E_PASSWORD\",\"name\":\"E2E Tester\"}" \
+            || echo "::warning::账号可能已存在"
+
+      - name: Start frontend dev server
+        working-directory: frontend
+        run: |
+          npm run dev > /tmp/frontend.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:3001/ > /dev/null; then
+              echo "frontend ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::warning::frontend 未在 120s 内就绪"; tail -50 /tmp/frontend.log; exit 1
+
+      - name: Run e2e
+        if: env.E2E_READY != 'skip'
+        working-directory: frontend
+        env:
+          E2E_TEST_EMAIL: tester@agenticos.dev
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+          APP_URL: http://127.0.0.1:3001
+        run: npm run test:e2e
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: |
+            frontend/e2e-report/
+            /tmp/backend.log
+            /tmp/frontend.log
+          if-no-files-found: ignore

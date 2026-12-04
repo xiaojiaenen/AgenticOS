@@ -43,7 +43,7 @@ required_tools: []
 ### 使用流程（⚠️ 重要：不要照搬坐标）
 
 1. 根据页面内容类型选择布局
-2. 用 `read_file` 读取对应 SVG 文件，**理解其结构模式**（居中/左对齐/网格等）
+2. 用 `read_file(file_path="/skills/ppt-template-library/references/layouts/{key}.svg", limit=1000)` 读取对应 SVG 文件，**理解其结构模式**（居中/左对齐/网格等）。注意参数名是 file_path，路径须以 / 开头。
 3. **不要复制精确坐标**——参考结构后，自行决定具体参数：
    - 左边距：60-120px 范围内选择（不要每页都用 60）
    - 标题位置：居中/左对齐/偏上/偏下（不要每页都用 80,110）
@@ -89,7 +89,7 @@ required_tools: []
 ### 使用流程
 
 1. 规划页面时，从图表索引中为数据页面选择合适的图表类型
-2. 用 `read_file` 读取 `references/charts/{key}.svg`
+2. 用 `read_file(file_path="/skills/ppt-template-library/references/charts/{key}.svg", limit=1000)` 读取图表 SVG（参数名 file_path，绝对路径）
 3. 复制 SVG 骨架，替换占位数据为真实数据
 4. 保持所有 `var(--token)` 引用不变
 5. 如需精确坐标，可调用 `calc_chart_positions` 工具

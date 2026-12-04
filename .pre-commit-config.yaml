@@ -1,0 +1,49 @@
+# 提交前门禁（方案 6.8）：把人工纪律变成会失败的检查。
+# 安装：pip install pre-commit && pre-commit install
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        exclude: ^backend/alembic/versions/
+      - id: check-added-large-files
+        args: ['--maxkb=2048']
+        # data/ 下的图标与设计资产是有意入库的
+        exclude: ^data/
+      - id: detect-private-key
+
+  - repo: local
+    hooks:
+      # 后端 ruff（只检查，不自动 --fix 强改；格式化交给开发者显式运行）
+      - id: ruff
+        name: ruff check
+        # 加 scripts（2026-12-04）：此前只查 app/tests/alembic，
+        # backend/scripts/ 里的脚本从不被静态检查 —— 曾有一个 seed 脚本
+        # 调用已下线的 /api/v1/workflows 长期无人发现（运行必然 404）。
+        entry: uv run ruff check app tests alembic scripts
+        language: system
+        pass_filenames: false
+        files: ^backend/.*\.py$
+      - id: ruff-format
+        name: ruff format check
+        entry: uv run ruff format --check app
+        language: system
+        pass_filenames: false
+        files: ^backend/.*\.py$
+      # gitleaks：拦 JWT / sk- / 私钥硬编码（历史事故：tok21.txt 未被 gitignore）
+      - id: gitleaks
+        name: gitleaks secret scan
+        entry: bash -c 'command -v gitleaks >/dev/null 2>&1 && gitleaks protect --staged --redact || echo "gitleaks 未安装，跳过（CI 侧仍有 secret scan）"'
+        language: system
+        pass_filenames: false
+      # 历史事故：安全审计把 JWT 落在仓库根的 tok21.txt / inject21.json / me21.json
+      - id: no-audit-fixtures
+        name: 拒绝审计现场文件入库
+        entry: >-
+          bash -c 'for f in "$@"; do case "$(basename "$f")" in
+          tok*.txt|inject*.json|me*.json) echo "拒绝提交审计现场文件 $f"; exit 1;;
+          esac; done; exit 0'
+        language: system
+        types: [file]

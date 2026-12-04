@@ -31,7 +31,8 @@ x-backend-env: &backend-env
   LDAP_ENABLED: ${LDAP_ENABLED:-false}
   LDAP_AUTO_CREATE_USERS: ${LDAP_AUTO_CREATE_USERS:-false}
   LDAP_GATEWAY_URL: ${LDAP_GATEWAY_URL:-}
-  LDAP_EMAIL_DOMAIN: ${LDAP_EMAIL_DOMAIN:-gree.com.cn}
+  # 内网拓扑不外泄：域名/IP 不写默认值，必须在 deploy/.env 显式配置
+  LDAP_EMAIL_DOMAIN: ${LDAP_EMAIL_DOMAIN:?请在 .env 设置 LDAP_EMAIL_DOMAIN}
   LDAP_EMAIL_IMAP_HOST: ${LDAP_EMAIL_IMAP_HOST:-}
   LDAP_EMAIL_IMAP_PORT: ${LDAP_EMAIL_IMAP_PORT:-993}
   LDAP_EMAIL_SMTP_HOST: ${LDAP_EMAIL_SMTP_HOST:-}
@@ -59,6 +60,9 @@ services:
     image: ${IMAGE_REGISTRY:-docker.io}/agenticos-backend:latest
     build: *backend-build
     restart: always
+    # 非 root 运行（与 Dockerfile 的 appuser uid 10001 一致）。
+    # 注意：宿主 ./data 目录需对 uid 10001 可写（chown -R 10001:10001 data 或 ACL）。
+    user: "10001:10001"
     deploy:
       resources:
         limits:
@@ -87,6 +91,7 @@ services:
     image: ${IMAGE_REGISTRY:-docker.io}/agenticos-backend:latest
     build: *backend-build
     restart: always
+    user: "10001:10001"
     # arq 已退役（包已从 pyproject 移除），任务队列改用 taskiq。
     command: ["python", "-m", "taskiq", "worker", "app.services.task_queue:taskiq_broker", "--workers", "2"]
     deploy:
@@ -113,6 +118,7 @@ services:
     image: ${IMAGE_REGISTRY:-docker.io}/agenticos-backend:latest
     build: *backend-build
     restart: always
+    user: "10001:10001"
     command: ["python", "-m", "taskiq", "scheduler", "app.services.task_queue:taskiq_scheduler"]
     environment: *backend-env
     volumes:

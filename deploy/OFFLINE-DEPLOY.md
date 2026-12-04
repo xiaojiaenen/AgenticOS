@@ -140,7 +140,7 @@ docker save agenticos-runtime:latest > rt.tar && gzip -1 rt.tar   # 约 4GB
 | 项 | 处理 |
 |---|---|
 | PPT 配图（`search_images`） | 走 Pexels/Pixabay 公网 → 工具配置里关掉该工具，PPT 其余功能正常 |
-| 网站智能体 `npm install` | 在 `.env` 设 `NPM_CONFIG_REGISTRY=https://nexus.gree.com/repository/npm-proxy/`、`NPM_CONFIG_STRICT_SSL=false`、`NEXUS_HOST=10.2.47.210`（compose 已为 backend/worker/scheduler 注入 env 与 `extra_hosts`）；默认走公网镜像，内外网同一份代码 |
+| 网站智能体 `npm install` | 在 `.env` 设 `NPM_CONFIG_REGISTRY=https://<你的 Nexus>/repository/npm-proxy/`、`NPM_CONFIG_STRICT_SSL=false`、`NEXUS_HOSTNAME=<你的 Nexus 域名>`、`NEXUS_HOST=<你的 Nexus IP>`（compose 已为 backend/worker/scheduler 注入 env 与 `extra_hosts`）；默认走公网镜像，内外网同一份代码。内网拓扑不写死在仓库里 |
 | 网关自动登录（百通） | Chromium 与系统库已内置镜像，可直接用；**首次配置后需在「AI 提供商」里把百通的 `enable_thinking` 设为 `true`**（预设默认 `false`，不改则界面看不到「思考过程」区块，`reasoning_delta` 不会下发） |
 | 嵌入模型 | 必须随包，内网无 HF 出口 |
 | 通知邮件 | 需 SMTP 可达（内网邮件服务器） |
