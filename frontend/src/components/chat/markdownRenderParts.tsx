@@ -35,7 +35,7 @@ export const TableHeaderCell = React.memo(({ children }: { children: React.React
 export const TableCell = React.memo(({ children, counter, searchQuery, activeMatchId, messageId }: { children: React.ReactNode; counter: { current: number }; searchQuery: string; activeMatchId?: string | null; messageId?: string }) => {
   const plainText = extractPlainText(children);
   const rightAligned = isNumericLike(plainText);
-  return <td className={cn('px-4 py-3.5 align-top leading-relaxed', 'text-slate-700', rightAligned && 'font-mono tabular-nums')}>
+  return <td className={cn('px-4 py-3.5 align-top leading-relaxed', 'text-[var(--foreground)]', rightAligned && 'font-mono tabular-nums')}>
     {renderTableCellContent(children, counter, searchQuery, activeMatchId, messageId, { placeholder: '未填写', align: rightAligned ? 'right' : 'left', truncate: false })}
   </td>;
 });
@@ -133,7 +133,7 @@ export const processChildren = (children: any, counter: { current: number }, sea
 
 export const renderTableCellContent = (children: React.ReactNode, counter: { current: number }, searchQuery: string, activeMatchId?: string | null, messageId?: string, options: { placeholder?: string; align?: 'left' | 'right'; truncate?: boolean } = {}) => {
   const plainText = extractPlainText(children);
-  if (plainText.length === 0) return <span className="inline-flex rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium tracking-wide text-gray-500">{options.placeholder ?? '未填写'}</span>;
+  if (plainText.length === 0) return <span className="inline-flex rounded-full bg-[var(--surface-1)]/10 px-2.5 py-1 text-[11px] font-medium tracking-wide text-[var(--muted-foreground)]">{options.placeholder ?? '未填写'}</span>;
   const processed = processChildren(children, counter, searchQuery, activeMatchId, messageId);
   const shouldTruncate = options.truncate === true && plainText.length > 64;
   const alignmentClass = options.align === 'right' ? 'items-end text-right' : 'items-start text-left';

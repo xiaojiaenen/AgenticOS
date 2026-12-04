@@ -309,28 +309,24 @@ const EXPRESSIONS: Record<string, Expression> = {
   },
   sad: {
     label: '失落', motion: 'settle', ears: 'droop',
-    face: () => (
+    face: (a) => (
       <>
         <path {...S} d="M34 46 Q40 42.5 46 46" strokeWidth={2.4} />
         <path {...S} d="M54 46 Q60 42.5 66 46" strokeWidth={2.4} />
         <path {...S} d="M45 62 Q50 58.5 55 62" strokeWidth={2.1} />
-        {/* 一滴泪：从眼角缓慢滑落再消失，比两颗常驻泪点自然。
-            用 transform 而不是 animate cy —— motion 会把 animate 里的 SVG
-            属性直接 setAttribute，动画被打断/组件重挂载的瞬间可能写进
-            undefined，浏览器报「<circle> attribute cy: Expected length,
-            "undefined"」。transform 走 CSS，不会碰 SVG 坐标属性。 */}
+        {/* 一滴泪：从眼角缓慢滑落再消失，尊重 prefers-reduced-motion */}
         <motion.circle
           cx={37} cy={52} r={2.4} fill="#8aa4b8"
-          initial={{ opacity: 0.85, y: 0 }}
-          animate={{ opacity: [0.85, 0.7, 0], y: [0, 6, 8] }}
-          transition={{ duration: 3.4, times: [0, 0.7, 1], repeat: Infinity, repeatDelay: 2.6, ease: 'easeIn' }}
+          initial={a ? { opacity: 0.85, y: 0 } : false}
+          animate={a ? { opacity: [0.85, 0.7, 0], y: [0, 6, 8] } : { opacity: 0.75, y: 2 }}
+          transition={a ? { duration: 3.4, times: [0, 0.7, 1], repeat: Infinity, repeatDelay: 2.6, ease: 'easeIn' } : { duration: 0 }}
         />
       </>
     ),
   },
   wink: {
     label: '眨眼', motion: 'tilt',
-    face: () => (
+    face: (a) => (
       <>
         <Eye cx={40} cy={48} />
         <path {...S} d="M55 48 L65 48" strokeWidth={2.6} />
@@ -339,8 +335,8 @@ const EXPRESSIONS: Record<string, Expression> = {
         <motion.path
           d="M48.5 59.5 Q50 65 51.5 59.5 Z" fill="#e0778a"
           style={{ transformOrigin: '50px 59.5px' }}
-          animate={{ scaleY: [1, 1.18, 1] }}
-          transition={{ duration: 1.6, times: [0, 0.4, 1], repeat: Infinity, repeatDelay: 1.4, ease: 'easeOut' }}
+          animate={a ? { scaleY: [1, 1.18, 1] } : { scaleY: 1 }}
+          transition={a ? { duration: 1.6, times: [0, 0.4, 1], repeat: Infinity, repeatDelay: 1.4, ease: 'easeOut' } : { duration: 0 }}
         />
       </>
     ),
@@ -358,73 +354,13 @@ const EXPRESSIONS: Record<string, Expression> = {
   },
 };
 
-/* ── 模式徽章 ──────────────────────────────────────────────── */
-type ModeKey = 'general' | 'ppt' | 'website' | 'bigdata' | 'video' | 'email';
-
-const MODE: Record<ModeKey, { color: string; glyph: React.ReactNode; spin?: boolean }> = {
-  general: {
-    color: '#5E7F96',
-    glyph: <><circle cx="71" cy="79" r="2" fill="#fff" /><circle cx="78" cy="79" r="2" fill="#fff" /><circle cx="85" cy="79" r="2" fill="#fff" /></>,
-  },
-  ppt: {
-    color: '#7A6A93',
-    glyph: <path d="M71 86 V79 M78 86 V73 M85 86 V81" stroke="#fff" strokeWidth="3" strokeLinecap="round" />,
-  },
-  website: {
-    color: '#5E8A73',
-    glyph: (
-      <>
-        <circle cx="78" cy="79" r="8" stroke="#fff" strokeWidth="2" fill="none" />
-        <path d="M70 79 H86 M78 71 Q83 79 78 87 Q73 79 78 71" stroke="#fff" strokeWidth="1.6" fill="none" />
-      </>
-    ),
-  },
-  bigdata: {
-    color: '#A57A55', spin: true,
-    glyph: (
-      <>
-        <circle cx="78" cy="79" r="5.5" stroke="#fff" strokeWidth="2.2" fill="none" />
-        <path d="M78 70 v3 M78 85 v3 M69 79 h3 M84 79 h3 M71.5 72.5 l2 2 M82.5 83.5 l2 2 M84.5 72.5 l-2 2 M73.5 83.5 l-2 2" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" />
-      </>
-    ),
-  },
-  video: {
-    color: '#8A6A82',
-    glyph: <path d="M74 73 L86 79 L74 85 Z" fill="#fff" />,
-  },
-  email: {
-    color: '#5B7E92',
-    glyph: <path d="M70 74 L78 80 L86 74 M70 74 V85 H86 V74" stroke="#fff" strokeWidth="2" fill="none" strokeLinejoin="round" strokeLinecap="round" />,
-  },
-};
-
-const BADGE_T: Transition = {
-  duration: 10, times: [0, 0.55, 0.62, 0.7, 0.78, 1],
-  repeat: Infinity, ease: 'easeInOut',
-};
-
-const ModeBadge: React.FC<{ mode: ModeKey; animated: boolean }> = ({ mode, animated }) => {
-  const m = MODE[mode];
-  return (
-    <motion.g
-      style={{ transformOrigin: '78px 79px' }}
-      animate={animated ? { rotate: m.spin ? [0, 0, 0, 12, 0, 0] : [0, 0, -5, 0, 0] } : undefined}
-      transition={animated ? { ...BADGE_T, duration: m.spin ? 12 : 10 } : undefined}
-    >
-      <circle cx="78" cy="79" r="16" fill={m.color} />
-      {m.glyph}
-    </motion.g>
-  );
-};
-
 /* ── 组装 ─────────────────────────────────────────────────── */
 interface RenderOptions {
   expression: string;
   staticMode?: boolean;
-  mode?: ModeKey;
 }
 
-const makeMascot = ({ expression, staticMode = false, mode }: RenderOptions) => {
+const makeMascot = ({ expression, staticMode = false }: RenderOptions) => {
   const Mascot: React.FC<MascotIconProps> = ({ size = 24, className, title }) => {
     const reduced = useReducedMotion();
     const a = !staticMode && !reduced;
@@ -446,7 +382,7 @@ const makeMascot = ({ expression, staticMode = false, mode }: RenderOptions) => 
           animate={a ? pose.animate : undefined}
           transition={a ? pose.transition : undefined}
         >
-          <g transform={mode ? 'translate(-3 -5) scale(0.88)' : undefined}>
+          <g>
             <MascotBase ears={expr.ears} animated={a}>
               <motion.g
                 animate={a ? { x: [0, 0, 0.9, -0.6, 0, 0] } : undefined}
@@ -457,11 +393,11 @@ const makeMascot = ({ expression, staticMode = false, mode }: RenderOptions) => 
             </MascotBase>
           </g>
         </motion.g>
-        {mode && <ModeBadge mode={mode} animated={a} />}
+
       </motion.svg>
     );
   };
-  Mascot.displayName = `Mascot(${expression}${staticMode ? ':static' : ''}${mode ? `:${mode}` : ''})`;
+  Mascot.displayName = `Mascot(${expression}${staticMode ? ':static' : ''})`;
   return Mascot;
 };
 
@@ -497,9 +433,3 @@ export const MascotWinkStatic = makeMascot({ expression: 'wink', staticMode: tru
 export const MascotDizzyStatic = makeMascot({ expression: 'dizzy', staticMode: true });
 
 /* ── 模式图标（6）：正方形构图 + 右下角小徽章 ─────────────── */
-export const MascotGeneral = makeMascot({ expression: 'happy', mode: 'general' });
-export const MascotPPT = makeMascot({ expression: 'happy', mode: 'ppt' });
-export const MascotWebsite = makeMascot({ expression: 'happy', mode: 'website' });
-export const MascotBigData = makeMascot({ expression: 'happy', mode: 'bigdata' });
-export const MascotVideo = makeMascot({ expression: 'happy', mode: 'video' });
-export const MascotEmail = makeMascot({ expression: 'happy', mode: 'email' });

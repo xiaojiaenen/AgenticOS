@@ -46,7 +46,7 @@ interface ChatMessageProps {
   /** A2UI 数据模型变化（表单输入等），用于"跟随刷新" */
   onA2uiDataChange?: (data: Record<string, unknown>, surfaceId?: string) => void;
   index?: number;
-  /** ???? ID????? ??/?? ?????*/
+  /** 会话 ID：用于拼接带鉴权的产物/附件下载地址 */
   sessionId?: string;
   searchQuery?: string;
   activeMatchId?: string | null;
@@ -94,7 +94,7 @@ export function shouldRenderBubbleFor({
   isUser,
   hasVisibleText,
   hasReasoning,
-  isStreaming,
+  isStreaming: _isStreaming,
   hasToolCalls,
 }: {
   isTyping: boolean;
@@ -129,6 +129,8 @@ export function shouldRenderBubbleFor({
  * 消息对象每帧都在重建，id 才是稳定的。
  */
 const seenMessageIds = new Set<string>();
+/** 气泡自身入场动画的记账：流式每帧重渲染时不再重放 pop-in（否则气泡会一直抖） */
+const seenBubbleIds = new Set<string>();
 
 /**
  * 消息入场动画的独立包装层。
@@ -217,8 +219,14 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
   const [isCopied, setIsCopied] = useState(false);
   const config = getAppConfig();
   const sessionCounter = useRef({ current: 0 });
+  // 气泡 pop-in：只在首次出现时播放，流式 token 涌入不再重复触发
+  const bubbleKey = message?.id ?? `${index}`;
+  const firstBubbleSeen = useRef(seenBubbleIds.has(bubbleKey));
+  if (!firstBubbleSeen.current) seenBubbleIds.add(bubbleKey);
+  // 每次 render 顶部归零，避免与 useChatSearch 的匹配计数偏移
+  sessionCounter.current.current = 0;
   const copyTimeoutRef = useRef<number | null>(null);
-  // ?????LLMOps????/?? ??? agent_message_feedbacks
+  // 点赞/点踩写 LLMOps 反馈表 agent_message_feedbacks
   const [feedback, setFeedback] = useState<'up' | 'down' | null>(null);
   const handleFeedback = (rating: 'up' | 'down') => {
     const next = feedback === rating ? null : rating;
@@ -273,7 +281,7 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
         {isUser ? <UserAvatarIcon size={20} /> : <MascotCool size={20} />}
       </motion.div>
 
-      <div className={cn("flex flex-col gap-1", wideLayout ? "max-w-[78%]" : "max-w-[80%]", isUser ? "items-end" : "items-start")}>
+      <div className={cn("flex min-w-0 flex-col gap-1", wideLayout ? "max-w-[88%] md:max-w-[78%]" : "max-w-[88%] md:max-w-[80%]", isUser ? "items-end" : "items-start")}>
         {/* Tool Calls（按序渲染时工具已就地展示，不再重复渲染总览） */}
         {!useOrderedRender && !isUser && message?.toolCalls && message.toolCalls.length > 0 && config.enableSearch && (
           <div className="mb-1 w-full text-left">
@@ -332,7 +340,16 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
         )}
 
         {shouldRenderBubble && (
-            <div id={message?.id ? `bubble-${message.id}` : undefined}
+            <motion.div
+              id={message?.id ? `bubble-${message.id}` : undefined}
+              initial={{ opacity: 0, scale: 0.94, y: 6 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              transition={{
+                duration: 0.28,
+                ease: EASE_OUT_QUINT,
+                // 只在气泡首次出现时播放；流式重渲染与历史回看都不重放
+                delay: firstBubbleSeen.current ? 0 : 0.04,
+              }}
               className={cn("px-5 py-3 rounded-[2rem] relative group max-w-full min-w-0 transition-colors duration-300 overflow-hidden",
                 hasStructuredContent ? "w-full" : "w-fit", !isUser && isStreaming && "min-h-[3.5rem] min-w-[10rem]",
                 isUser ? "bg-[var(--bubble-user)] text-[var(--bubble-user-text)] rounded-tr-none shadow-sm" : "bg-[var(--bubble-ai)] text-[var(--foreground)] rounded-tl-none border border-[var(--border-subtle)]")}>
@@ -410,7 +427,7 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
                 {!isUser && isStreaming && visibleText && <span className="stream-caret" aria-hidden="true" />}
               </div>
             )}
-            </div>
+            </motion.div>
         )}
 
         {/* ── 产物区（图表 / GenUI / 产物卡片）统一放在文字气泡**下方** ──
@@ -476,7 +493,7 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
               const ts = parseInt(message.id);
               return isNaN(ts) ? '' : new Date(ts).toLocaleTimeString('zh-CN', { timeZone: APP_TIME_ZONE, hour: '2-digit', minute: '2-digit' });
             })()}</span>
-            {!isUser && visibleText && <motion.span initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="transition-opacity md:opacity-0 md:group-hover:opacity-100">· {visibleText.length} 字</motion.span>}
+            {!isUser && visibleText && <motion.span initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100">· {visibleText.length} 字</motion.span>}
             {!isUser && artifactCount > 0 && onViewArtifacts && (
               <button
                 onClick={onViewArtifacts}
@@ -494,7 +511,7 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
               </button>
             )}
             {!isUser && visibleText && (
-              <span className="inline-flex items-center gap-1.5 transition-opacity md:opacity-0 md:group-hover:opacity-100">
+              <span className="inline-flex items-center gap-1.5 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100">
                 <button
                   onClick={() => handleFeedback('up')}
                   title="有帮助"

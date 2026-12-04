@@ -24,8 +24,8 @@ interface MascotCompanionProps {
 const palette: Record<CompanionPhase, string> = {
   thinking:       '#6E93AC',
   streaming:      '#4E8AA6',
-  generating_ppt: '#8877A3',
-  rendering_ppt:  '#8877A3',
+  generating_ppt: '#5E8A80',
+  rendering_ppt:  '#5E8A80',
   done:           '#6A9A7E',
   error:          '#B0757C',
 };
@@ -42,15 +42,15 @@ const defaultLabel: Record<CompanionPhase, string> = {
 type PoseKey = 'ponder' | 'flow' | 'busy' | 'hop' | 'slump';
 
 const POSES: Record<PoseKey, { animate: Record<string, number[]>; transition: Transition }> = {
-  // 歪一下头，然后停很久
+  // 歪一下头 + 轻微呼吸：周期压到 2.2s，静态截图也能感到「活的」
   ponder: {
-    animate: { rotate: [0, 0, -2.4, 1, 0, 0] },
-    transition: { duration: 8, times: [0, 0.42, 0.5, 0.58, 0.68, 1], repeat: Infinity, ease: 'easeInOut' },
+    animate: { rotate: [0, -2.6, 1.2, 0, 0], scale: [1, 1.025, 1, 1.01, 1] },
+    transition: { duration: 2.2, times: [0, 0.28, 0.52, 0.72, 1], repeat: Infinity, ease: 'easeInOut' },
   },
-  // 输出时呼吸稍快，但不做匀速正弦
+  // 输出时呼吸更明显，但仍非匀速正弦
   flow: {
-    animate: { y: [0, -2, 0, -1, 0, 0], scale: [1, 1.012, 1, 1.006, 1, 1] },
-    transition: { duration: 5, times: [0, 0.2, 0.4, 0.6, 0.8, 1], repeat: Infinity, ease: 'easeInOut' },
+    animate: { y: [0, -3, 0, -2, 0, 0], scale: [1, 1.03, 1, 1.015, 1, 1] },
+    transition: { duration: 2.4, times: [0, 0.2, 0.4, 0.6, 0.8, 1], repeat: Infinity, ease: 'easeInOut' },
   },
   busy: {
     animate: { y: [0, -3, 0, -2, 0, 0], rotate: [0, -1.5, 0, 1.5, 0, 0] },
@@ -193,10 +193,12 @@ export const MascotCompanion: React.FC<MascotCompanionProps> = ({ phase, label, 
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -3 }}
           transition={{ duration: 0.24 }}
-          className="font-medium tracking-wide"
+          className="aos-thinking-label font-medium tracking-wide"
           style={{ fontSize, color: 'var(--muted-foreground)' }}
         >
-          {text}
+          <span>{text}</span>
+          {/* 三个错峰跳动的点：一眼看出在等待而非卡死 */}
+          <span className="aos-thinking-dots" aria-hidden="true"><i /><i /><i /></span>
         </motion.p>
       </AnimatePresence>
     </div>

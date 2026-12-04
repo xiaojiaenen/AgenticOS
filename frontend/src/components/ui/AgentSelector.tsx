@@ -16,7 +16,7 @@ const MODE_STYLES: Record<string, { bg: string; ring: string; text: string; sele
   amber:   { bg: 'bg-amber-500',   ring: 'ring-amber-200 dark:ring-amber-500/40',   text: 'text-amber-700 dark:text-amber-300',   selectedBg: 'bg-amber-100/70 dark:bg-amber-500/20' },
   sky:     { bg: 'bg-sky-500',     ring: 'ring-sky-200 dark:ring-sky-500/40',       text: 'text-sky-700 dark:text-sky-300',       selectedBg: 'bg-sky-100/70 dark:bg-sky-500/20' },
   emerald: { bg: 'bg-emerald-500', ring: 'ring-emerald-200 dark:ring-emerald-500/40',text: 'text-emerald-700 dark:text-emerald-300',selectedBg: 'bg-emerald-100/70 dark:bg-emerald-500/20' },
-  violet:  { bg: 'bg-violet-500',  ring: 'ring-violet-200 dark:ring-violet-500/40', text: 'text-violet-700 dark:text-violet-300',  selectedBg: 'bg-violet-100/70 dark:bg-violet-500/20' },
+  violet:  { bg: 'bg-teal-500',  ring: 'ring-teal-200 dark:ring-teal-500/40', text: 'text-teal-700 dark:text-teal-300',  selectedBg: 'bg-teal-100/70 dark:bg-teal-500/20' },
   slate:   { bg: 'bg-slate-700',   ring: 'ring-slate-200 dark:ring-slate-500/40',   text: 'text-slate-700 dark:text-slate-300',   selectedBg: 'bg-slate-100/70 dark:bg-slate-500/20' },
 };
 
@@ -30,6 +30,7 @@ interface AgentSelectorProps {
   selectedId: number | null;
   onSelect: (agent: AgentProfile) => void;
   variant?: 'full' | 'compact';
+  placement?: 'top' | 'bottom';
   disabled?: boolean;
   className?: string;
 }
@@ -39,6 +40,7 @@ export const AgentSelector: React.FC<AgentSelectorProps> = ({
   selectedId,
   onSelect,
   variant = 'full',
+  placement = 'top',
   disabled = false,
   className,
 }) => {
@@ -124,11 +126,13 @@ export const AgentSelector: React.FC<AgentSelectorProps> = ({
         )}>
           <AgentIcon avatar={agent.avatar} size={20} />
         </span>
-        <div className="min-w-0 flex flex-col">
-          <span className={cn('truncate text-xs font-semibold transition-colors', isSelected ? modeStyle.text : 'text-[var(--foreground)]')}>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className={cn('truncate text-[13px] font-semibold transition-colors', isSelected ? modeStyle.text : 'text-[var(--foreground)]')}>
             {agent.name}
           </span>
-          <span className="truncate text-[9px] font-medium text-[var(--muted-foreground)]">
+          {/* 描述允许两行：原来 text-[9px] + truncate 在 240px 菜单里几乎全被切掉，
+              用户看不到「这个智能体能干什么」，选错只能靠试。 */}
+          <span className="line-clamp-2 text-[11px] leading-snug text-[var(--muted-foreground)]">
             {agent.description || '智能体'}
           </span>
         </div>
@@ -164,12 +168,13 @@ export const AgentSelector: React.FC<AgentSelectorProps> = ({
         </button>
 
         <AnimatePresence>
+          {/* 下拉完全不透明：首页有背景图，半透明毛玻璃会让选项文字和背后内容叠在一起（实测描述读不清） */}
           {showMenu && (
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: -20 }}
               animate={{ opacity: 1, scale: 1, y: -10 }}
               exit={{ opacity: 0, scale: 0.95, y: -20 }}
-              className="aos-glass-rail absolute bottom-full left-0 z-40 mb-4 max-h-[360px] w-64 overflow-y-auto rounded-3xl p-2 shadow-2xl"
+              className="absolute bottom-full left-0 z-40 mb-4 max-h-[400px] w-80 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2 shadow-2xl"
               id={listboxId}
               role="listbox"
               onKeyDown={handleKeyDown}
@@ -211,12 +216,16 @@ export const AgentSelector: React.FC<AgentSelectorProps> = ({
       </button>
 
       <AnimatePresence>
+        {/* 不透明背景 + 360px 宽：描述不再被压成一行截断（见 compact 分支相同处理） */}
         {showMenu && (
           <motion.div
-            initial={{ opacity: 0, scale: 0.95, y: 10 }}
+            initial={{ opacity: 0, scale: 0.95, y: placement === 'bottom' ? -8 : 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 10 }}
-            className="aos-glass-rail absolute bottom-full left-0 z-40 mb-2 max-h-64 w-60 overflow-y-auto rounded-3xl p-2 shadow-2xl"
+            exit={{ opacity: 0, scale: 0.95, y: placement === 'bottom' ? -8 : 8 }}
+            className={cn(
+              'absolute left-0 z-40 max-h-80 w-[22rem] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2 shadow-2xl',
+              placement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2',
+            )}
             id={listboxId}
             role="listbox"
             onKeyDown={handleKeyDown}

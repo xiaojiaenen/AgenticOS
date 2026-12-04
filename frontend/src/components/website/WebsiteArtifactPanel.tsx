@@ -2,11 +2,12 @@ import React, { useState } from 'react'
 import { motion, MotionValue } from 'motion/react'
 import { CheckCircle2, ExternalLink, Globe, RefreshCcw, Rocket, X, XCircle } from 'lucide-react'
 import { Artifact } from '../../types'
+import { cn } from '../../lib/utils'
 import { buildSandboxedHtmlDocument } from '../../lib/safePreview'
 import { ArtifactVersionBar } from '../chat/ArtifactVersionBar'
 import { requestDeploy, getDeployByProject, cancelDeploy, issueWebsitePreviewUrl, DeployStatus } from '../../services/websiteService'
 import { apiFetch } from '../../services/apiClient'
-import { useSiteDeployStore } from '@/features/island/deployStore';
+import { useSiteDeployStore } from '@/stores/activityStores';
 
 type WebsiteArtifactPanelProps = {
   artifact: Extract<Artifact, { language: 'website' }>
@@ -16,6 +17,8 @@ type WebsiteArtifactPanelProps = {
   sessionId?: string
   /** 切换到历史版本（由版本条调用） */
   onSwitchVersion?: (artifact: Extract<Artifact, { language: 'website' }>) => void
+  /** 侧栏标签内嵌：铺满容器、去掉固定 60% 宽度与全屏抽屉样式 */
+  compact?: boolean
 }
 
 export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
@@ -24,6 +27,7 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
   borderColor,
   sessionId,
   onSwitchVersion,
+  compact = false,
 }) => {
   const [isDeploying, setIsDeploying] = React.useState(false)
   // 作品名：部署时由用户填写；留空则由后端回退会话标题/目录名。
@@ -31,8 +35,12 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
   // 部署可见性：点「部署」先弹选择（公开 / 私密），明确确认再提交。
   // 私密 = 仅自己在作品库可见（带签名链接）；公开 = 审批后上 /sites/。
   const [visibilityPickerOpen, setVisibilityPickerOpen] = React.useState(false)
-  const [deployStatus, setDeployStatus] = React.useState<DeployStatus | null>(null)
-  const [deployUrl, setDeployUrl] = React.useState<string | null>(null)
+  const [deployStatus, setDeployStatus] = React.useState<DeployStatus | null>(
+    () => useSiteDeployStore.getState().jobs[artifact.projectSlug]?.status ?? null,
+  )
+  const [deployUrl, setDeployUrl] = React.useState<string | null>(
+    () => useSiteDeployStore.getState().jobs[artifact.projectSlug]?.deployUrl ?? null,
+  )
   const [deployError, setDeployError] = React.useState<string | null>(null)
   // 网站说明：给作品库卡片和审批页看的一句话介绍。
   const [deployDescription, setDeployDescription] = useState('')
@@ -42,21 +50,19 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
   const [refreshNonce, setRefreshNonce] = React.useState(0)
   const projectSlug = artifact.projectSlug
 
-  // 发布流程（申请 → 审批 → 构建 → 上线）可能跨几分钟到几小时，用户关掉
-  // 页面就完全失去进展感知。把当前状态镜像到 island（store 只存事实，
-  // 岛挂在 App 根）。deployStatus 为 null = 还没发起过，不需要显示。
+  // 同步发布进展到全局任务中心：按 projectSlug 持久化保存，
+  // 关闭或切换面板不清空后台部署追踪状态。
   React.useEffect(() => {
+    if (!deployStatus) return
     const store = useSiteDeployStore.getState()
-    if (!deployStatus) {
-      store.finish()
-      return
-    }
-    if (store.job && store.job.slug === projectSlug) {
-      store.setStatus(deployStatus)
+    if (deployStatus === 'cancelled') {
+      store.finish(projectSlug)
+    } else if (store.jobs[projectSlug]) {
+      store.setStatus(projectSlug, deployStatus, deployUrl)
     } else {
-      store.begin(projectSlug, deployStatus)
+      store.begin(projectSlug, deployStatus, deployUrl)
     }
-  }, [deployStatus, projectSlug])
+  }, [deployStatus, deployUrl, projectSlug])
 
   // 部署是「用户申请 → 管理员审批 → 后端发布」的异步流程：申请接口当场返回的
   // deploy_url 必然为 null（那时还是 pending）。不轮询的话用户会永远停在
@@ -230,15 +236,25 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
 
   return (
     <motion.aside
-      initial={{ width: 0, opacity: 0 }}
-      animate={{ width: '60%', opacity: 1 }}
-      exit={{ width: 0, opacity: 0 }}
-      transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-      className="relative z-20 flex h-full flex-col overflow-hidden border-l bg-[var(--surface-1)]/70 ring-1 ring-[var(--border-subtle)] backdrop-blur-3xl"
+      initial={{ x: 24, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      exit={{ x: 24, opacity: 0 }}
+      transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+      className={cn(
+        'flex h-full w-full flex-col overflow-hidden bg-[var(--surface-1)]/95 ring-1 ring-[var(--border-subtle)] backdrop-blur-3xl',
+        compact
+          ? 'relative'
+          : 'fixed inset-0 z-30 border-l md:relative md:inset-auto md:z-20 md:w-[60%] md:shrink-0',
+      )}
       style={{ borderColor }}
     >
       {/* Header */}
-      <div className="z-10 flex h-14 flex-shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 px-6 backdrop-blur-md">
+      <div
+        className={cn(
+          'z-10 flex flex-shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md',
+          compact ? 'h-11 px-2.5' : 'h-14 px-6',
+        )}
+      >
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm">
             <Globe size={18} />
@@ -383,7 +399,7 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
           initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-          className="min-h-full overflow-hidden rounded-3xl border border-slate-200/70 bg-white shadow-xl"
+          className="min-h-full overflow-hidden rounded-3xl border border-[var(--border-subtle)]/70 bg-[var(--surface-1)] shadow-xl"
         >
           <iframe
             key={`website-preview-${refreshNonce}-${liveUrl ? 'url' : 'inline'}`}
@@ -394,7 +410,13 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
             srcDoc={!liveUrl && !isRouterStack ? previewDoc : undefined}
             title={artifact.title}
             className="min-h-[calc(100vh-10rem)] w-full border-0"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            // 无 allow-same-origin：两种模式下的内容都是模型生成的 HTML。
+            // - srcDoc 模式：同源会让注入的脚本读到 localStorage 里的 auth_token。
+            // - 签名 URL 模式：/api/v1 与前端同源（nginx/Vite 都反代 /api），
+            //   allow-same-origin 同样等于把平台源交给模型产出。
+            // 需要 same-origin 的场景（如 localStorage 持久化）应由站点自己
+            // 改用 cookie 或后端存储，而不是靠放宽预览沙箱。
+            sandbox="allow-scripts allow-forms allow-popups"
             allow="fullscreen"
             referrerPolicy="no-referrer"
           />
@@ -414,9 +436,15 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
       </div>
       {/* 部署可见性选择：公开（审批后上 /sites/）或私密（仅自己作品库可见） */}
       {visibilityPickerOpen && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="deploy-visibility-title"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-black/40 backdrop-blur-sm"
+          onKeyDown={(e) => { if (e.key === 'Escape') setVisibilityPickerOpen(false); }}
+        >
           <div className="w-[min(92%,380px)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 shadow-2xl">
-            <h3 className="mb-1 text-sm font-semibold text-[var(--foreground)]">选择作品可见性</h3>
+            <h3 id="deploy-visibility-title" className="mb-1 text-sm font-semibold text-[var(--foreground)]">选择作品可见性</h3>
             <p className="mb-3 text-xs leading-relaxed text-[var(--muted-foreground)]">
               公开作品需要管理员审批后发布到站点目录；私密作品仅自己可见，可随时重置访问链接。
             </p>

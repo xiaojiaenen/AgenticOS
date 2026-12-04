@@ -44,7 +44,7 @@ const TOOL_STATUS_META: Record<ToolCall['status'], { label: string; className: s
   pending: { label: '等待中', className: 'bg-[var(--surface-3)] text-[var(--muted-foreground)]' },
   approval_required: { label: '待审批', className: 'bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300' },
   approved: { label: '已批准', className: 'bg-sky-100 text-sky-800 dark:bg-sky-500/15 dark:text-sky-300' },
-  responded: { label: '已代答', className: 'bg-violet-100 text-violet-800 dark:bg-violet-500/15 dark:text-violet-300' },
+  responded: { label: '已代答', className: 'bg-teal-100 text-teal-800 dark:bg-teal-500/15 dark:text-teal-300' },
   rejected: { label: '已拒绝', className: 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300' },
   success: { label: '已完成', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300' },
   error: { label: '失败', className: 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300' },

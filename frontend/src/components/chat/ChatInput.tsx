@@ -33,8 +33,6 @@ interface ChatInputProps {
   /** 会话级审批模式 */
   approvalMode?: 'ask' | 'auto' | 'full';
   onApprovalModeChange?: (mode: 'ask' | 'auto' | 'full') => void;
-  planMode?: boolean;
-  onPlanModeChange?: (on: boolean) => void;
   isAdmin?: boolean;
 }
 
@@ -60,8 +58,6 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
   isModeLocked = false,
   approvalMode = 'ask',
   onApprovalModeChange,
-  planMode = false,
-  onPlanModeChange,
   isAdmin = false,
 }, ref) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -212,7 +208,16 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
   }, []);
 
   const addFiles = React.useCallback((incoming: FileList | File[]) => {
-    const list = Array.from(incoming);
+    const MAX_FILE_BYTES = 50 * 1024 * 1024;
+    const rawList = Array.from(incoming);
+    const list = rawList.filter((f) => {
+      if (f.size > MAX_FILE_BYTES) {
+        toast.warning(`文件 ${f.name} 超过 50MB 限制，已跳过`);
+        return false;
+      }
+      return true;
+    });
+    if (list.length === 0) return;
     const images = list.filter((f) => f.type.startsWith('image/'));
     if (images.length > 0 && visionCapableRef.current === false) {
       toast.warning('当前模型不支持识别图片，已跳过图片附件');
@@ -222,6 +227,23 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
     }
     setFiles((prev) => [...prev, ...list]);
   }, []);
+
+  const handlePaste = React.useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboardFiles: File[] = [];
+    if (e.clipboardData?.items) {
+      for (const item of Array.from(e.clipboardData.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) clipboardFiles.push(f);
+        }
+      }
+    } else if (e.clipboardData?.files?.length) {
+      clipboardFiles.push(...Array.from(e.clipboardData.files));
+    }
+    if (clipboardFiles.length > 0) {
+      addFiles(clipboardFiles);
+    }
+  }, [addFiles]);
 
   const handleFileChange = React.useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) addFiles(e.target.files);
@@ -298,7 +320,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
 
       <input type="file" multiple ref={fileInputRef} onChange={handleFileChange} className="hidden" accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.xml,.html,.css,.svg,.java,.c,.cpp,.h,.rs,.go,.rb,.php,.sql,.sh,.bat,.ps1,.zip,.epub,.rtf,.odt,.ods,.odp,image/*" />
 
-            <div className="@container aos-composer-glass relative flex flex-wrap items-end gap-y-1 rounded-[2rem] p-2 px-3">
+            <div className="aos-composer-glass relative flex flex-wrap items-end gap-y-1 rounded-[2rem] p-2 px-3">
         <button
           onClick={() => fileInputRef.current?.click()}
           disabled={isLoading}
@@ -331,16 +353,11 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
           </div>
         )}
 
-        {/* 计划模式 + 审批档合并为一个入口，避免输入框控件过多 */}
-        {(onApprovalModeChange || onPlanModeChange) && (
+        {onApprovalModeChange && (
           <div className="ml-1 flex h-11 items-center">
             <ExecutionPolicyMenu
               approvalMode={approvalMode}
-              onApprovalModeChange={
-                onApprovalModeChange ?? (() => undefined)
-              }
-              planMode={planMode}
-              onPlanModeChange={onPlanModeChange ?? (() => undefined)}
+              onApprovalModeChange={onApprovalModeChange}
               isAdmin={isAdmin}
               disabled={isLoading}
             />
@@ -363,6 +380,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
             value={value}
             onChange={handleChange}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={isDragging ? '把文件拖到这里...' : placeholder}
             className="block max-h-[200px] w-full resize-none bg-transparent py-2.5 pl-1 pr-3 leading-relaxed tracking-tight text-[var(--foreground)] outline-none placeholder:text-[var(--muted-foreground)]"
             rows={1}
@@ -375,7 +393,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
             onClick={handlePolish}
             disabled={!value.trim()}
             className={cn(
-              'group mb-1 ml-1 flex h-10 flex-shrink-0 items-center gap-1.5 rounded-full px-2.5 @[24rem]:px-3 text-[11px] font-semibold transition-all duration-300 active:scale-95',
+              'group mb-1 ml-1 flex h-10 flex-shrink-0 items-center gap-1.5 rounded-full px-2.5 sm:px-3 text-[11px] font-semibold transition-all duration-300 active:scale-95',
               polishState === 'polished'
                 ? 'bg-amber-100 text-amber-800 hover:bg-amber-200 dark:bg-amber-500/20 dark:text-amber-200'
                 : value.trim()
@@ -392,7 +410,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(({
             ) : (
               <Wand2 size={15} className="transition-transform group-hover:rotate-12" />
             )}
-            <span className="hidden @[24rem]:inline">
+            <span className="hidden sm:inline">
               {polishState === 'loading' ? '润色中' : polishState === 'polished' ? '取消润色' : '润色'}
             </span>
           </button>

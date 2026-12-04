@@ -32,7 +32,12 @@ const useFreshRole = () => {
   React.useEffect(() => {
     let cancelled = false;
     setSynced(false);
-    fetchCurrentUser()
+    // 30s 去重（§5.3）：`/auth/me` 此前每次路由切换都打一次 ——
+    // 用户在应用里来回点几下就是几十个请求，且成功后 `updateStoredUser`
+    // → `notifyAuthChanged()` → 所有 usePermission 订阅者重渲染。
+    // 保留「换页面重新校验」的语义（管理员改角色后一导航就生效），
+    // 但 30s 内复用同一次结果（含 in-flight 复用，避免并发重复）。
+    fetchCurrentUserDeduped()
       .catch(() => undefined)
       .finally(() => {
         if (!cancelled) setSynced(true);
@@ -45,6 +50,26 @@ const useFreshRole = () => {
 
   return synced;
 };
+
+// ── /auth/me 去重（模块级，跨组件实例共享）────────────────────────────
+const ME_TTL_MS = 30_000;
+let _meInFlight: Promise<unknown> | null = null;
+let _meLastAt = 0;
+
+function fetchCurrentUserDeduped(): Promise<unknown> {
+  const now = Date.now();
+  if (_meInFlight) return _meInFlight;
+  if (now - _meLastAt < ME_TTL_MS) return Promise.resolve(null);
+  _meInFlight = fetchCurrentUser()
+    .then((u) => {
+      _meLastAt = Date.now();
+      return u;
+    })
+    .finally(() => {
+      _meInFlight = null;
+    });
+  return _meInFlight;
+}
 
 export const ProtectedRoute = ({ children, requireAdmin = false }: ProtectedRouteProps) => {
   const location = useLocation();

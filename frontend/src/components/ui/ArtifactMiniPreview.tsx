@@ -7,7 +7,7 @@ export type MiniPreviewKind = 'ppt' | 'website' | 'office' | 'sheet' | 'report' 
  * - ppt：暖橙柱状+趋势折线（16:9 SVG）
  * - website：天蓝响应窗口卡片（红黄绿三点）
  * - office / sheet：翠绿数据表格与公式高亮（=SUM()）
- * - report / document：淡紫知识图谱动态节点（RAG）
+ * - report / document：青绿知识图谱动态节点（RAG）
  */
 export const ArtifactMiniPreview: React.FC<{ kind: MiniPreviewKind }> = ({ kind }) => {
   if (kind === 'ppt') {
@@ -99,24 +99,24 @@ export const ArtifactMiniPreview: React.FC<{ kind: MiniPreviewKind }> = ({ kind 
   return (
     <div
       className="flex h-full w-full flex-col justify-between p-3"
-      style={{ background: 'linear-gradient(135deg, rgba(167,139,250,0.15), rgba(255,255,255,0.02))' }}
+      style={{ background: 'linear-gradient(135deg, rgba(20,184,166,0.15), rgba(255,255,255,0.02))' }}
     >
       <div className="flex items-center justify-between">
-        <span className="rounded-full px-2 py-0.5 text-[10px] font-semibold text-white" style={{ background: '#7C3AED' }}>
+        <span className="rounded-full px-2 py-0.5 text-[10px] font-semibold text-white" style={{ background: '#0D9488' }}>
           图谱
         </span>
         <span className="font-mono text-[10px] text-[var(--muted-foreground)]">RAG</span>
       </div>
       <svg className="h-11 w-full" viewBox="0 0 140 44" fill="none" aria-hidden="true">
-        <line x1="22" y1="24" x2="70" y2="12" stroke="#7C3AED" strokeOpacity="0.45" strokeWidth="1.5" className="aos-svg-flow" />
-        <line x1="70" y1="12" x2="118" y2="26" stroke="#7C3AED" strokeOpacity="0.45" strokeWidth="1.5" className="aos-svg-flow" />
-        <line x1="22" y1="24" x2="74" y2="34" stroke="#7C3AED" strokeOpacity="0.32" strokeWidth="1.5" />
-        <circle cx="22" cy="24" r="4.5" fill="#7C3AED" fillOpacity="0.55" />
-        <circle cx="70" cy="12" r="6.5" fill="#7C3AED">
+        <line x1="22" y1="24" x2="70" y2="12" stroke="#0D9488" strokeOpacity="0.45" strokeWidth="1.5" className="aos-svg-flow" />
+        <line x1="70" y1="12" x2="118" y2="26" stroke="#0D9488" strokeOpacity="0.45" strokeWidth="1.5" className="aos-svg-flow" />
+        <line x1="22" y1="24" x2="74" y2="34" stroke="#0D9488" strokeOpacity="0.32" strokeWidth="1.5" />
+        <circle cx="22" cy="24" r="4.5" fill="#0D9488" fillOpacity="0.55" />
+        <circle cx="70" cy="12" r="6.5" fill="#0D9488">
           <animate attributeName="r" values="5.5;7.2;5.5" dur="3s" repeatCount="indefinite" />
         </circle>
-        <circle cx="118" cy="26" r="4.5" fill="#7C3AED" fillOpacity="0.65" />
-        <circle cx="74" cy="34" r="3.5" fill="#7C3AED" fillOpacity="0.45" />
+        <circle cx="118" cy="26" r="4.5" fill="#0D9488" fillOpacity="0.65" />
+        <circle cx="74" cy="34" r="3.5" fill="#0D9488" fillOpacity="0.45" />
       </svg>
     </div>
   );

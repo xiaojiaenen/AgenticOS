@@ -384,9 +384,6 @@ export const DocEditor = React.forwardRef<DocEditorHandle, DocEditorProps>(
               ...(featurePresets as never[]),
             ],
           });
-          (window as unknown as Record<string, unknown>).__api = created.univerAPI;
-          (window as unknown as Record<string, unknown>).__univer = created.univer;
-          (window as unknown as Record<string, unknown>).__api = created.univerAPI;
           univerRef.current = created.univer;
           apiRef.current = created.univerAPI;
 
@@ -426,7 +423,6 @@ export const DocEditor = React.forwardRef<DocEditorHandle, DocEditorProps>(
         mount.remove();
       };
       // 刻意只挂载一次：重建会丢失用户已做的编辑。
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     React.useEffect(() => {

@@ -272,6 +272,7 @@ export const PendingApprovalPanel: React.FC<PendingApprovalPanelProps> = ({ appr
                         value={respondDraft[approvalId] ?? ''}
                         onChange={(e) => setRespondDraft((prev) => ({ ...prev, [approvalId]: e.target.value }))}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.key === 'Process') return;
                           if (e.key === 'Enter') decide(approvalId, 'respond', false, false, respondDraft[approvalId]);
                         }}
                         placeholder="或直接代答（工具不再执行，答案回传给 AI）…"

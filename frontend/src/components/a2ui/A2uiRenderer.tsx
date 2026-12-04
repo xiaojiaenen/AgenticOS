@@ -28,6 +28,16 @@ import {
   watchDataModel,
   type DataModelSnapshot,
 } from './a2uiDataBinding';
+import {
+  A2uiDisplayFrame,
+  readDisplayMode,
+  type A2uiDisplayMode,
+} from './A2uiDisplayFrame';
+import {
+  flushA2uiState,
+  loadA2uiState,
+  saveA2uiState,
+} from './a2uiStatePersistence';
 
 /** 一条 A2UI 消息。结构由协议定义，这里只约束外层判别字段。 */
 export type A2uiMessage = Record<string, unknown>;
@@ -40,6 +50,23 @@ export interface A2uiRendererProps {
   /** 数据模型变化（表单输入等），上层可据此做"跟随刷新"研判 */
   onDataChange?: (data: DataModelSnapshot, surfaceId?: string) => void;
   className?: string;
+  /**
+   * 强制展示模式（覆盖后端下发的 `createSurface.display`）。
+   *
+   * 用途：上层按上下文决定容器 —— 例如侧栏窄屏时把 `carousel` 降级为
+   * `inline`，或"在新面板打开"时强制 `fullscreen`。
+   * 不传则完全听后端的。
+   */
+  displayMode?: A2uiDisplayMode;
+  /** `pip` 模式的关闭回调 */
+  onDismiss?: () => void;
+  /**
+   * 会话 id —— widget 状态持久化的作用域之一（§7.4）。
+   *
+   * 不传则不持久化（保持纯受控行为）。传了之后：
+   * 表单里填的值会在刷新/切换会话后恢复。
+   */
+  sessionId?: string | null;
 }
 
 /**
@@ -137,9 +164,21 @@ export function sanitizeMessages(messages: A2uiMessage[]): A2uiMessage[] {
  * - **渲染失败不炸整个对话**：A2UI 消息来自模型，格式可能不合规。捕获异常
  *   后降级成一条错误提示，而不是让整条消息流崩掉。
  */
-export function A2uiRenderer({ messages, onAction, onDataChange, className }: A2uiRendererProps) {
+export function A2uiRenderer({
+  messages,
+  onAction,
+  onDataChange,
+  className,
+  displayMode,
+  onDismiss,
+  sessionId,
+}: A2uiRendererProps) {
   const [error, setError] = useState<string | null>(null);
   const [surfaces, setSurfaces] = useState<unknown[]>([]);
+
+  // 展示模式（§7.3）：后端在 `createSurface.display` 下发；
+  // `displayMode` prop 可覆盖（上层按上下文决定容器）。
+  const resolvedMode = displayMode ?? readDisplayMode(messages);
 
   // 注入 A2UI 的结构与组件样式。injectStyles 是幂等的（内部判重），
   // 多次挂载不会重复插入；不做这一步，组件会以裸 HTML 呈现。
@@ -207,8 +246,14 @@ export function A2uiRenderer({ messages, onAction, onDataChange, className }: A2
           | undefined;
         const dm = surf?.dataModel as Parameters<typeof watchDataModel>[0];
         if (!dm) continue;
+        const sid = surface.id;
         disposers.push(
-          watchDataModel(dm, (snap) => onDataChange(snap, surface.id)),
+          watchDataModel(dm, (snap) => {
+            onDataChange?.(snap, sid);
+            // widget 状态持久化（§7.4）：节流 500ms 落 localStorage，
+            // 刷新/切会话后能恢复用户填的值。
+            saveA2uiState(sessionId, sid, snap);
+          }),
         );
       } catch {
         /* 单个 surface 订阅失败不影响其余 */
@@ -217,7 +262,51 @@ export function A2uiRenderer({ messages, onAction, onDataChange, className }: A2
     return () => {
       for (const dispose of disposers) dispose();
     };
-  }, [processor, surfaces, onDataChange]);
+  }, [processor, surfaces, onDataChange, sessionId]);
+
+  // 恢复持久化的 widget 状态（§7.4）：
+  //
+  // 必须在**组件树建立之后、用户交互之前**跑一次。时机很关键：
+  // - 太早（surface 还没 createSurface）→ dataModel 不存在，写了丢
+  // - 太晚（用户已经改过值）→ 会用存档覆盖用户的当前输入
+  //
+  // 这里挂在 `surfaces` 变化时，且只在**首次**恢复（restoredRef 去重）
+  // —— 否则每轮后端 updateDataModel 都会把用户输入重置回存档值。
+  const restoredRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!processor || !sessionId) return;
+    for (const surface of surfaces as Array<{ id?: string }>) {
+      if (!surface?.id) continue;
+      if (restoredRef.current.has(surface.id)) continue;
+      const saved = loadA2uiState(sessionId, surface.id);
+      if (!saved) {
+        // 没有存档也标记已处理 —— 避免后续 surfaces 变化时反复查
+        restoredRef.current.add(surface.id);
+        continue;
+      }
+      try {
+        const surf = processor.getSurface(surface.id) as
+          | { dataModel?: unknown }
+          | undefined;
+        const dm = surf?.dataModel as Parameters<typeof applyDataModel>[0];
+        if (!dm) continue;
+        applyDataModel(dm, saved);
+        restoredRef.current.add(surface.id);
+      } catch {
+        /* 恢复失败不影响渲染，用户重新填即可 */
+      }
+    }
+  }, [processor, surfaces, sessionId]);
+
+  // 页面卸载/切换会话前立即落盘，避免节流窗口内的输入丢失
+  useEffect(() => {
+    const onUnload = () => flushA2uiState();
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      flushA2uiState();
+    };
+  }, []);
 
   // 智能体下发的新数据（updateDataModel）写回模型，触发组件局部刷新。
   // 这是"筛选变了表格跟着变"的关键：不重渲染整块界面，只更新绑定值。
@@ -274,10 +363,14 @@ export function A2uiRenderer({ messages, onAction, onDataChange, className }: A2
   }
 
   return (
-    <div className={className ?? 'a2ui-container space-y-3'}>
+    <A2uiDisplayFrame
+      mode={resolvedMode}
+      onDismiss={onDismiss}
+      className={className ?? 'a2ui-container space-y-3'}
+    >
       {surfaces.map((surface) => (
         <A2uiSurface key={(surface as { id: string }).id} surface={surface as never} />
       ))}
-    </div>
+    </A2uiDisplayFrame>
   );
 }

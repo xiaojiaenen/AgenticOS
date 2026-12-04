@@ -1,17 +1,17 @@
 import React from 'react';
 import { motion, AnimatePresence, MotionValue } from 'motion/react';
-import { Download, LayoutDashboard, Palette, Play, RefreshCcw, Sparkles, X, Loader2 } from 'lucide-react';
+import { Download, LayoutDashboard, Maximize2, Minimize2, Palette, Play, RefreshCcw, Sparkles, X, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { Artifact } from '../../types';
 import { cn } from '../../lib/utils';
-import { buildSandboxedHtmlDocument } from '../../lib/safePreview';
+import { buildSandboxedHtmlDocument, buildSandboxedHtmlDocumentAsync } from '../../lib/safePreview';
 import { toastError } from '../../lib/errors';
 import { exportPptx, listPptThemes, rethemePpt, getPptPreviewHtml, listPptVisualStyles, PPT_TRANSITIONS, VISUAL_STYLE_CATEGORY_LABELS, type PptTheme, type PptVisualStyle } from '../../services/agentService';
 import { PptPresenterMode } from './PptPresenterMode';
 import { ArtifactVersionBar } from '../chat/ArtifactVersionBar';
 import { PublishToGalleryButton } from '../gallery/PublishToGalleryButton';
-import { usePptExportStore } from '@/features/island/exportStore';
+import { usePptExportStore } from '@/stores/activityStores';
 
 type PptArtifactPanelProps = {
   artifact: Extract<Artifact, { language: 'ppt' }>;
@@ -35,6 +35,17 @@ type PptArtifactPanelProps = {
 export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, onClose, borderColor, onThemeChange, onSwitchVersion, compact = false }) => {
   const [isExporting, setIsExporting] = React.useState(false);
   const [isPresenting, setIsPresenting] = React.useState(false);
+  const [isFullscreen, setIsFullscreen] = React.useState(false);
+
+  // Esc 退出全屏（与演示模式的 Esc 行为保持一致）
+  React.useEffect(() => {
+    if (!isFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFullscreen]);
   const [showThemePanel, setShowThemePanel] = React.useState(false);
   // 视觉风格面板（与主题面板并列，两者正交）
   const [showStylePanel, setShowStylePanel] = React.useState(false);
@@ -83,7 +94,18 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artifact.html]);
 
-  const previewSrcDoc = React.useMemo(() => buildSandboxedHtmlDocument(html), [html]);
+  // 预览 iframe 是 opaque origin（sandbox 不含 allow-same-origin），
+  // 同源 <script src> 取不到资源，所以图表库必须内联进文档。
+  const [previewSrcDoc, setPreviewSrcDoc] = React.useState(() => buildSandboxedHtmlDocument(html));
+  React.useEffect(() => {
+    let alive = true;
+    void buildSandboxedHtmlDocumentAsync(html).then((doc) => {
+      if (alive) setPreviewSrcDoc(doc);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [html]);
 
   // 「打开 SVG 编辑器」的入口已按用户要求从面板移除（侧栏是查看/发布场景，
   // 跳独立编辑器页面与侧栏形态冲突）。后端 `/ppt/editor/{id}` 端点保留，
@@ -169,21 +191,23 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
   return (
     <>
       <motion.aside
-        initial={compact ? false : { width: 0, opacity: 0 }}
-        animate={compact ? undefined : { width: '60%', opacity: 1 }}
-        exit={compact ? undefined : { width: 0, opacity: 0 }}
-        transition={compact ? undefined : { duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
+        initial={compact ? false : { x: 24, opacity: 0 }}
+        animate={compact ? undefined : { x: 0, opacity: 1 }}
+        exit={compact ? undefined : { x: 24, opacity: 0 }}
+        transition={compact ? undefined : { duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
         className={cn(
-          'relative z-20 flex h-full flex-col overflow-hidden bg-[var(--surface-1)]/70 backdrop-blur-3xl',
-          compact
-            ? 'w-full'
-            : 'border-l ring-1 ring-[var(--border-subtle)]',
+          'flex h-full flex-col overflow-hidden bg-[var(--surface-1)]/95 backdrop-blur-3xl',
+          isFullscreen
+            ? 'fixed inset-0 z-50 w-full'
+            : compact
+            ? 'relative z-20 w-full'
+            : 'fixed inset-0 z-30 w-full md:relative md:inset-auto md:z-20 md:w-[60%] md:shrink-0 md:border-l md:ring-1 md:ring-[var(--border-subtle)]',
         )}
         style={compact ? undefined : { borderColor }}
       >
         <div className={cn(
-          'z-10 flex flex-shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md',
-          compact ? 'h-11 px-2.5' : 'h-14 px-6',
+          'z-10 flex flex-shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md',
+          compact ? 'h-11 px-2.5' : 'h-14 px-3 sm:px-6',
         )}>
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm">
@@ -201,10 +225,7 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
           </div>
           <div
             className={cn(
-              'flex flex-nowrap items-center gap-1',
-              // 不换行：换行后按钮会被推到可视区下方（用户反馈"换行就看不见了"）。
-              // 宽度问题由侧栏拖拽解决 —— 默认 520px 能放下 5 个按钮，
-              // 窄了就拖动分隔条加宽。
+              'flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto',
             )}
           >
             <ArtifactVersionBar
@@ -227,7 +248,7 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
               onClick={() => setShowThemePanel(!showThemePanel)}
               className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-semibold transition-colors ${
                 showThemePanel
-                  ? 'bg-sky-100 text-sky-700 border border-sky-200'
+                  ? 'bg-sky-100 text-sky-700 border border-sky-200 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/40'
                   : 'border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--foreground)] hover:bg-[var(--surface-2)]'
               }`}
               title="切换主题"
@@ -279,6 +300,18 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
               <Play size={14} />
               演示
             </button>
+            {/* 全屏（对标 ChatGPT fullscreen 模式）：给需要大空间的编辑/浏览，
+                预览铺满视口，Esc 或按钮退出。 */}
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((v) => !v)}
+              className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-xs font-semibold text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)]"
+              title={isFullscreen ? '退出全屏（Esc）' : '全屏预览'}
+              aria-label={isFullscreen ? '退出全屏' : '全屏预览'}
+            >
+              {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              {isFullscreen ? '退出' : '全屏'}
+            </button>
             {/* 「编辑幻灯片」按钮已按用户要求移除：侧栏是查看/发布的场景，
                 进编辑器要跳转到独立的 svg_editor 页面，和侧栏形态冲突。
                 主区域的产物面板同样不再提供该入口。 */}
@@ -302,10 +335,10 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
         <AnimatePresence>
           {showThemePanel && (
             <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="z-10 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md"
               style={{ maxHeight: '200px' }}
             >
@@ -328,7 +361,7 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
                       disabled={isChangingTheme}
                       className={`group relative flex flex-col items-center gap-1.5 rounded-lg border-2 p-2 transition-all ${
                         currentTheme === theme.name
-                          ? 'border-sky-500 bg-sky-50 shadow-md'
+                          ? 'border-sky-500 bg-sky-50 shadow-md dark:bg-sky-500/15'
                           : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-[var(--border-strong)] hover:shadow-sm'
                       } ${isChangingTheme ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
                     >
@@ -384,10 +417,10 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
         <AnimatePresence>
           {showStylePanel && (
             <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="z-10 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md"
               style={{ maxHeight: '260px' }}
             >
@@ -439,10 +472,10 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
         <AnimatePresence>
           {showExportOptions && (
             <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="z-10 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md"
             >
               <div className="flex flex-wrap items-end gap-3 p-4">
@@ -502,12 +535,15 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
           )}
         </AnimatePresence>
 
-        <div className="z-10 flex-1 overflow-auto p-6">
+        <div className={cn('z-10 flex-1 overflow-auto', isFullscreen ? 'p-2' : 'p-6')}>
           <motion.div
             initial={{ opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="min-h-full overflow-hidden rounded-3xl border border-slate-200/70 bg-white shadow-xl"
+            className={cn(
+              'min-h-full overflow-hidden bg-[var(--surface-1)]',
+              isFullscreen ? 'rounded-xl' : 'rounded-3xl border border-[var(--border-subtle)] shadow-xl',
+            )}
           >
             {isLoading ? (
               <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center">
@@ -522,7 +558,7 @@ export const PptArtifactPanel: React.FC<PptArtifactPanelProps> = ({ artifact, on
                 srcDoc={previewSrcDoc}
                 title={artifact.title}
                 className="min-h-[calc(100vh-10rem)] w-full border-0"
-                sandbox="allow-scripts allow-same-origin"
+                sandbox="allow-scripts"
                 allow="fullscreen"
                 referrerPolicy="no-referrer"
                 style={{ backgroundColor: '#fff' }}

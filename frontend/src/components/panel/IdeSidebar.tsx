@@ -11,6 +11,7 @@
  * 标签状态在 store（sessionTabs），会话切换时按会话隔离。
  */
 import * as React from 'react';
+import { useMotionValue } from 'motion/react';
 import {
   Activity, FileImage, FileSpreadsheet, FileText, FolderTree, Globe,
   Layers, LayoutGrid, Presentation, X,
@@ -23,6 +24,7 @@ import { issueWebsitePreviewUrl } from '../../services/websiteService';
 import { apiFetch } from '../../services/apiClient';
 import { Download } from 'lucide-react';
 import { PptArtifactPanel } from '../ppt/PptArtifactPanel';
+import { WebsiteArtifactPanel } from '../website/WebsiteArtifactPanel';
 import { SlideLivePreview } from '../ppt/SlideLivePreview';
 import { FilesPanel } from './FilesPanel';
 import { RunLogPanel } from './RunLogPanel';
@@ -78,6 +80,7 @@ export interface SidebarHostProps {
 export const IdeSidebar: React.FC<SidebarHostProps> = ({ sessionId, messages, isPptStreaming = false, workspaceOutputs = [] }) => {
   const tabs = useChatStore((s) => s.sidebarTabs);
   const activeTabId = useChatStore((s) => s.activeSidebarTabId);
+  const hasPendingDecision = useChatStore((s) => s.pendingDecisions.length > 0);
   const setActiveTab = useChatStore((s) => s.setActiveSidebarTab);
   const closeTab = useChatStore((s) => s.closeSidebarTab);
   const closeAll = useChatStore((s) => s.closeSidebar);
@@ -149,6 +152,7 @@ export const IdeSidebar: React.FC<SidebarHostProps> = ({ sessionId, messages, is
             sessionId={sessionId}
             isStreaming={isPptStreaming}
             hasArtifact={false}
+            hasPendingDecision={hasPendingDecision}
             compact
           />
         ) : (
@@ -310,8 +314,11 @@ const WebsiteTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = 
       <iframe
         title={tab.title}
         src={signedUrl}
-        className="h-full w-full border-0 bg-white"
-        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        className="h-full w-full border-0 bg-[var(--surface-1)]"
+        // 预览 URL 与 /api/v1 同源，allow-same-origin 会让模型生成的页面
+        // 拿到平台源的 localStorage / cookie（含 auth_token）。opaque origin
+        // 下页面自身存储不可用，这是可接受的代价。
+        sandbox="allow-scripts allow-forms allow-popups"
         allow="fullscreen"
       />
     );
@@ -345,8 +352,11 @@ const WebsiteTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = 
       <iframe
         title={tab.title}
         srcDoc={art.html}
-        className="h-full w-full border-0 bg-white"
-        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        className="h-full w-full border-0 bg-[var(--surface-1)]"
+        // 不给 allow-same-origin：srcdoc 内是模型生成的 HTML（可被邮件正文 /
+        // 知识库文档提示注入），同源会让它读到 localStorage 里的 auth_token。
+        // 无 same-origin 时是 opaque origin，父页面存储与 DOM 都访问不到。
+        sandbox="allow-scripts allow-forms allow-popups"
       />
     );
   }
@@ -453,7 +463,7 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
           title={tab.title}
           srcDoc={text}
           sandbox="allow-scripts allow-forms allow-popups"
-          className="min-h-0 w-full flex-1 border-0 bg-white"
+          className="min-h-0 w-full flex-1 border-0 bg-[var(--surface-1)]"
         />
       </div>
     );
@@ -520,6 +530,8 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
 const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: Message[]; workspaceOutputs?: import('../../lib/workspaceArtifacts').WorkspaceEntry[] }> = ({ tab, sessionId, messages, workspaceOutputs = [] }) => {
   const setArtifact = useChatStore((s) => s.setArtifact);
   const closeSidebarTab = useChatStore((s) => s.closeSidebarTab);
+  // WebsiteArtifactPanel 需要 borderColor MotionValue（侧栏里边框透明即可）
+  const borderColorMv = useMotionValue('transparent');
 
   // 功能面板：复用已有的会话级面板组件（产物库 / 文件树 / 运行日志）
   if (tab.kind === 'files' || tab.kind === 'run-log' || tab.kind === 'artifacts') {
@@ -570,6 +582,20 @@ const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: M
   // AgenticOS 自己）。这类栈一律现签 preview_url 用子路径托管；
   // vanilla（无路由脚本）srcDoc 安全，保留内联兜底。
   if (tab.kind === 'website') {
+    // 复用主区域 WebsiteArtifactPanel（compact）：自带发布/刷新/版本条，
+    // 并正确处理 vue/react 路由栈的现签预览（srcDoc 内联会劫持父文档路由，
+    // 用户看到"预览打开的是 AgenticOS 自己"）。旧实现只有裸 iframe，没有按钮。
+    if (tab.artifact?.language === 'website') {
+      return (
+        <WebsiteArtifactPanel
+          artifact={{ ...tab.artifact, sessionId: tab.artifact.sessionId || sessionId || undefined }}
+          onClose={() => {}}
+          borderColor={borderColorMv}
+          sessionId={sessionId ?? undefined}
+          compact
+        />
+      );
+    }
     return <WebsiteTabBody key={tab.id} tab={tab} sessionId={sessionId} />;
   }
 

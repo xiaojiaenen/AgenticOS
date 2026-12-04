@@ -43,31 +43,32 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
 
   const handleCancel = () => {
     onCancel(artifact.approvalId);
-    onClose();
   };
 
   return (
     <motion.div
-      initial={{ opacity: 0, x: 20, width: '60%' }}
-      animate={{ opacity: 1, x: 0, width: '60%' }}
-      exit={{ opacity: 0, x: 20 }}
-      transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-      className="relative z-20 flex h-full flex-col overflow-hidden border-l bg-white"
+      initial={{ opacity: 0, x: 24 }}
+      animate={{ opacity: 1, x: 0 }}
+      exit={{ opacity: 0, x: 24 }}
+      transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+      className="fixed inset-0 z-30 flex h-full w-full flex-col overflow-hidden border-l border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--foreground)] md:relative md:inset-auto md:z-20 md:w-[60%] md:shrink-0"
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
         <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-100">
-            <Mail size={16} className="text-blue-600" />
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-100 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400">
+            <Mail size={16} />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">邮件预览</h3>
-            <p className="text-[10px] text-slate-500">确认后发送</p>
+            <h3 className="text-sm font-semibold text-[var(--foreground)]">邮件预览</h3>
+            <p className="text-[10px] text-[var(--muted-foreground)]">确认后发送</p>
           </div>
         </div>
         <button
+          type="button"
           onClick={onClose}
-          className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
+          aria-label="关闭邮件预览"
+          className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
         >
           <X size={16} />
         </button>
@@ -78,12 +79,12 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
         {/* 收件人 */}
         <div className="mb-4">
           <div className="mb-1.5 flex items-center gap-1.5">
-            <User size={14} className="text-slate-400" />
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <User size={14} className="text-[var(--muted-foreground)]" />
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
               收件人
             </span>
           </div>
-          <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--foreground)]">
             {artifact.to}
           </div>
         </div>
@@ -92,12 +93,12 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
         {artifact.cc && (
           <div className="mb-4">
             <div className="mb-1.5 flex items-center gap-1.5">
-              <Users size={14} className="text-slate-400" />
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <Users size={14} className="text-[var(--muted-foreground)]" />
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
                 抄送
               </span>
             </div>
-            <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800">
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--foreground)]">
               {artifact.cc}
             </div>
           </div>
@@ -106,12 +107,12 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
         {/* 主题 */}
         <div className="mb-4">
           <div className="mb-1.5 flex items-center gap-1.5">
-            <FileText size={14} className="text-slate-400" />
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <FileText size={14} className="text-[var(--muted-foreground)]" />
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
               主题
             </span>
           </div>
-          <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-sm font-medium text-[var(--foreground)]">
             {artifact.subject}
           </div>
         </div>
@@ -119,21 +120,21 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
         {/* 邮件内容 */}
         <div>
           <div className="mb-1.5 flex items-center gap-1.5">
-            <Mail size={14} className="text-slate-400" />
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <Mail size={14} className="text-[var(--muted-foreground)]" />
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
               邮件内容
             </span>
           </div>
-          <div className="rounded-lg bg-slate-50 p-3">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3">
             {artifact.isHtml ? (
               <iframe
                 srcDoc={artifact.body}
-                className="h-80 w-full rounded border-0"
+                className="h-80 w-full rounded border-0 bg-[var(--surface-1)]"
                 sandbox=""
                 title="邮件预览"
               />
             ) : (
-              <div className="max-h-80 overflow-y-auto text-sm leading-relaxed text-slate-700">
+              <div className="max-h-80 overflow-y-auto text-sm leading-relaxed text-[var(--foreground)]">
                 <pre className="whitespace-pre-wrap font-sans">{artifact.body}</pre>
               </div>
             )}
@@ -142,20 +143,22 @@ export const EmailArtifactPanel: React.FC<EmailArtifactPanelProps> = ({
       </div>
 
       {/* Footer Actions */}
-      <div className="border-t border-slate-200 p-4">
+      <div className="border-t border-[var(--border-subtle)] p-4">
         <div className="flex gap-2">
           <button
+            type="button"
             onClick={handleCancel}
             disabled={isSending}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 active:scale-[0.98] disabled:opacity-50"
+            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-2.5 text-sm font-semibold text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)] active:scale-[0.98] disabled:opacity-50"
           >
             <XCircle size={16} />
             取消
           </button>
           <button
+            type="button"
             onClick={handleConfirm}
             disabled={isSending}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 active:scale-[0.98] disabled:opacity-50"
+            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-sm font-semibold text-[var(--primary-foreground)] transition-opacity hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
           >
             {isSending ? (
               <motion.div

@@ -197,3 +197,32 @@
 .a2ui-container a2ui-basic-text {
   font-weight: inherit;
 }
+
+/**
+ * 轮播 / 横向列表（2026-12-04，对标 ChatGPT inline carousel）。
+ *
+ * A2UI 官方 basic catalog 没有独立的 Carousel 组件，用
+ * `List(direction=horizontal)` 表达。默认 A2UI 样式会横向溢出到卡片外，
+ * 这里给横向 List 加横向滚动 + snap，让 3-8 个候选项能左右滑动浏览。
+ *
+ * 只作用于 direction=horizontal 的 List，不影响纵向列表。
+ */
+.a2ui-surface a2ui-basic-list[direction='horizontal'],
+.a2ui-container a2ui-basic-list[direction='horizontal'],
+.a2ui-surface .a2ui-list-horizontal,
+.a2ui-container .a2ui-list-horizontal {
+  display: flex;
+  flex-direction: row;
+  gap: 0.75rem;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+}
+
+.a2ui-surface a2ui-basic-list[direction='horizontal'] > *,
+.a2ui-container a2ui-basic-list[direction='horizontal'] > *,
+.a2ui-surface .a2ui-list-horizontal > *,
+.a2ui-container .a2ui-list-horizontal > * {
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+}

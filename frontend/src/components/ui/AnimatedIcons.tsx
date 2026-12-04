@@ -1,26 +1,32 @@
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { cn } from '../../lib/utils';
 
 // All mascot components are defined in MascotIcons.tsx (single source of truth)
 export * from './MascotIcons';
 
-export const AbstractLogoIcon = ({ size = 24, className }: { size?: number; className?: string }) => (
-  <motion.svg width={size} height={size} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className} aria-hidden="true">
-    <motion.rect x="4" y="4" width="10" height="10" rx="2" stroke="currentColor" strokeWidth="2.5"
-      animate={{ x: [0, 2, 0], y: [0, 2, 0] }} transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }} />
-    <motion.rect x="10" y="10" width="10" height="10" rx="2" fill="currentColor"
-      animate={{ x: [0, -2, 0], y: [0, -2, 0] }} transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }} />
-  </motion.svg>
-);
+export const AbstractLogoIcon = ({ size = 24, className }: { size?: number; className?: string }) => {
+  const reduced = useReducedMotion();
+  return (
+    <motion.svg width={size} height={size} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className} aria-hidden="true">
+      <motion.rect x="4" y="4" width="10" height="10" rx="2" stroke="currentColor" strokeWidth="2.5"
+        animate={reduced ? undefined : { x: [0, 2, 0], y: [0, 2, 0] }} transition={reduced ? undefined : { duration: 4, repeat: Infinity, ease: "easeInOut" }} />
+      <motion.rect x="10" y="10" width="10" height="10" rx="2" fill="currentColor"
+        animate={reduced ? undefined : { x: [0, -2, 0], y: [0, -2, 0] }} transition={reduced ? undefined : { duration: 4, repeat: Infinity, ease: "easeInOut" }} />
+    </motion.svg>
+  );
+};
 
-export const UserAvatarIcon = ({ size = 24, className }: { size?: number; className?: string }) => (
-  <motion.svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
-    <motion.g animate={{ y: [-0.5, 0.5, -0.5] }} transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }}>
-      <circle cx="12" cy="8" r="4" />
-    </motion.g>
-    <path d="M20 21C20 16.5817 16.4183 13 12 13C7.58172 13 4 16.5817 4 21" />
-  </motion.svg>
-);
+export const UserAvatarIcon = ({ size = 24, className }: { size?: number; className?: string }) => {
+  const reduced = useReducedMotion();
+  return (
+    <motion.svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <motion.g animate={reduced ? undefined : { y: [-0.5, 0.5, -0.5] }} transition={reduced ? undefined : { duration: 4, repeat: Infinity, ease: "easeInOut" }}>
+        <circle cx="12" cy="8" r="4" />
+      </motion.g>
+      <path d="M20 21C20 16.5817 16.4183 13 12 13C7.58172 13 4 16.5817 4 21" />
+    </motion.svg>
+  );
+};
 
 export const SendIcon = ({ size = 24, className }: { size?: number; className?: string }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">

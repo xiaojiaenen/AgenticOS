@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronLeft, ChevronRight, Play, X } from 'lucide-react';
-import { buildSandboxedHtmlDocument } from '../../lib/safePreview';
+import { buildSandboxedHtmlDocument, buildSandboxedHtmlDocumentAsync } from '../../lib/safePreview';
 
 type PptPresenterModeProps = {
   html: string;
@@ -95,10 +95,17 @@ export const PptPresenterMode: React.FC<PptPresenterModeProps> = ({
     return html + navScript;
   }, [html]);
 
-  const slideHtml = React.useMemo(
-    () => buildSandboxedHtmlDocument(presenterHtml),
-    [presenterHtml],
-  );
+  // iframe 是 opaque origin，图表库需内联（同源 <script src> 取不到）。
+  const [slideHtml, setSlideHtml] = React.useState(() => buildSandboxedHtmlDocument(presenterHtml));
+  React.useEffect(() => {
+    let alive = true;
+    void buildSandboxedHtmlDocumentAsync(presenterHtml).then((doc) => {
+      if (alive) setSlideHtml(doc);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [presenterHtml]);
 
   // 监听 iframe 消息
   useEffect(() => {
@@ -174,7 +181,7 @@ export const PptPresenterMode: React.FC<PptPresenterModeProps> = ({
             srcDoc={slideHtml}
             title={title}
             className="h-full w-full border-0"
-            sandbox="allow-scripts allow-same-origin"
+            sandbox="allow-scripts"
             allow="fullscreen"
           />
 
@@ -182,7 +189,7 @@ export const PptPresenterMode: React.FC<PptPresenterModeProps> = ({
           <button
             onClick={goPrev}
             disabled={currentSlide === 0}
-            className="absolute left-4 top-1/2 -translate-y-1/2 rounded-full bg-white/10 p-3 text-white backdrop-blur-sm transition hover:bg-white/20 disabled:opacity-20"
+            className="absolute left-4 top-1/2 -translate-y-1/2 rounded-full bg-[var(--surface-1)]/10 p-3 text-white backdrop-blur-sm transition hover:bg-[var(--surface-1)]/20 disabled:opacity-20"
             aria-label="上一页"
           >
             <ChevronLeft size={24} />
@@ -190,32 +197,32 @@ export const PptPresenterMode: React.FC<PptPresenterModeProps> = ({
           <button
             onClick={goNext}
             disabled={currentSlide >= totalSlides - 1}
-            className="absolute right-4 top-1/2 -translate-y-1/2 rounded-full bg-white/10 p-3 text-white backdrop-blur-sm transition hover:bg-white/20 disabled:opacity-20"
+            className="absolute right-4 top-1/2 -translate-y-1/2 rounded-full bg-[var(--surface-1)]/10 p-3 text-white backdrop-blur-sm transition hover:bg-[var(--surface-1)]/20 disabled:opacity-20"
             aria-label="下一页"
           >
             <ChevronRight size={24} />
           </button>
 
           {/* 底部计数器 */}
-          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 rounded-full bg-white/10 px-4 py-2 text-sm font-medium text-white/80 backdrop-blur-sm">
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 rounded-full bg-[var(--surface-1)]/10 px-4 py-2 text-sm font-medium text-white/80 backdrop-blur-sm">
             {String(currentSlide + 1).padStart(2, '0')} / {String(totalSlides).padStart(2, '0')}
           </div>
 
           {/* 顶部控制栏 */}
           <div className="absolute top-4 right-4 flex items-center gap-2">
-            <span className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-mono text-white/60 backdrop-blur-sm">
+            <span className="rounded-full bg-[var(--surface-1)]/10 px-3 py-1.5 text-xs font-mono text-white/60 backdrop-blur-sm">
               {formatTime(elapsed)}
             </span>
             <button
               onClick={() => setShowNotes((s) => !s)}
-              className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/60 backdrop-blur-sm transition hover:bg-white/20 hover:text-white"
+              className="rounded-full bg-[var(--surface-1)]/10 px-3 py-1.5 text-xs text-white/60 backdrop-blur-sm transition hover:bg-[var(--surface-1)]/20 hover:text-white"
               aria-label="切换备注"
             >
               <Play size={14} />
             </button>
             <button
               onClick={onClose}
-              className="rounded-full bg-white/10 p-2 text-white/60 backdrop-blur-sm transition hover:bg-white/20 hover:text-white"
+              className="rounded-full bg-[var(--surface-1)]/10 p-2 text-white/60 backdrop-blur-sm transition hover:bg-[var(--surface-1)]/20 hover:text-white"
               aria-label="退出演示"
             >
               <X size={18} />
@@ -257,7 +264,7 @@ export const PptPresenterMode: React.FC<PptPresenterModeProps> = ({
         {!showNotes && (
           <button
             onClick={() => setShowNotes(true)}
-            className="fixed bottom-6 right-6 z-50 rounded-full bg-white/10 px-4 py-2 text-xs text-white/60 backdrop-blur-sm transition hover:bg-white/20 hover:text-white"
+            className="fixed bottom-6 right-6 z-50 rounded-full bg-[var(--surface-1)]/10 px-4 py-2 text-xs text-white/60 backdrop-blur-sm transition hover:bg-[var(--surface-1)]/20 hover:text-white"
           >
             显示备注 (N)
           </button>

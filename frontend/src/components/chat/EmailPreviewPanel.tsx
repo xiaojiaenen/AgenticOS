@@ -240,6 +240,7 @@ const EmailCard: React.FC<{
         <button
           type="button"
           onClick={() => setEditing((v) => !v)}
+          aria-expanded={editing}
           className={cn(
             "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors",
             editing
@@ -248,7 +249,7 @@ const EmailCard: React.FC<{
           )}
         >
           {editing ? <Edit3 size={12} /> : <Eye size={12} />}
-          {editing ? '编辑内容' : '编辑内容'}
+          {editing ? '收起编辑' : '编辑内容'}
         </button>
         <span className="text-[10px] text-[var(--muted-foreground)]">
           {editing ? '改完自动刷新右侧预览' : '点击展开可编辑字段'}
@@ -259,24 +260,26 @@ const EmailCard: React.FC<{
         <div className="mb-3 grid gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3">
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className={labelCls}>收件人</label>
-              <input className={fieldCls} value={to} onChange={(e) => setTo(e.target.value)} />
+              <label htmlFor="email-preview-to" className={labelCls}>收件人</label>
+              <input id="email-preview-to" className={fieldCls} value={to} onChange={(e) => setTo(e.target.value)} />
             </div>
             <div>
-              <label className={labelCls}>抄送</label>
-              <input className={fieldCls} value={cc} onChange={(e) => setCc(e.target.value)} placeholder="可选" />
+              <label htmlFor="email-preview-cc" className={labelCls}>抄送</label>
+              <input id="email-preview-cc" className={fieldCls} value={cc} onChange={(e) => setCc(e.target.value)} placeholder="可选" />
             </div>
           </div>
           <div>
-            <label className={labelCls}>主题</label>
+            <label htmlFor="email-preview-subject" className={labelCls}>主题</label>
             <input
+              id="email-preview-subject"
               className={fieldCls} value={subject}
               onChange={(e) => { setSubject(e.target.value); scheduleRefresh({ subject: e.target.value }); }}
             />
           </div>
           <div>
-            <label className={labelCls}>正文（纯文本，空行分段）</label>
+            <label htmlFor="email-preview-body" className={labelCls}>正文（纯文本，空行分段）</label>
             <textarea
+              id="email-preview-body"
               className={cn(fieldCls, "min-h-24 resize-y font-sans leading-relaxed")}
               value={body}
               onChange={(e) => { setBody(e.target.value); scheduleRefresh({ body: e.target.value }); }}
@@ -285,6 +288,7 @@ const EmailCard: React.FC<{
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
+            aria-expanded={showAdvanced}
             className="text-left text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
           >
             {showAdvanced ? '收起按钮与署名' : '＋ 添加按钮 / 署名'}
@@ -293,19 +297,19 @@ const EmailCard: React.FC<{
             <div className="grid gap-2 pt-1">
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className={labelCls}>按钮文字</label>
-                  <input className={fieldCls} value={buttonLabel}
+                  <label htmlFor="email-preview-btn-label" className={labelCls}>按钮文字</label>
+                  <input id="email-preview-btn-label" className={fieldCls} value={buttonLabel}
                     onChange={(e) => { setButtonLabel(e.target.value); scheduleRefresh({ buttonLabel: e.target.value }); }} />
                 </div>
                 <div>
-                  <label className={labelCls}>按钮链接</label>
-                  <input className={fieldCls} value={buttonUrl} placeholder="https://…"
+                  <label htmlFor="email-preview-btn-url" className={labelCls}>按钮链接</label>
+                  <input id="email-preview-btn-url" className={fieldCls} value={buttonUrl} placeholder="https://…"
                     onChange={(e) => { setButtonUrl(e.target.value); scheduleRefresh({ buttonUrl: e.target.value }); }} />
                 </div>
               </div>
               <div>
-                <label className={labelCls}>署名</label>
-                <input className={fieldCls} value={signer}
+                <label htmlFor="email-preview-signer" className={labelCls}>署名</label>
+                <input id="email-preview-signer" className={fieldCls} value={signer}
                   onChange={(e) => { setSigner(e.target.value); scheduleRefresh({ signer: e.target.value }); }} />
               </div>
             </div>
@@ -324,7 +328,7 @@ const EmailCard: React.FC<{
           </span>
         </div>
         <div className={cn(
-          "max-h-56 overflow-y-auto rounded-md bg-white p-3 text-sm leading-relaxed",
+          "max-h-56 overflow-y-auto rounded-md bg-[var(--surface-1)] p-3 text-sm leading-relaxed",
           "text-[#1a1a1a]"
         )}>
           {previewIsHtml && previewHtml ? (

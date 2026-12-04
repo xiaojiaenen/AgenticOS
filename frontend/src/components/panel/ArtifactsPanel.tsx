@@ -54,18 +54,24 @@ function collect(messages: Message[], sessionId: string): Entry[] {
           : undefined);
     }
     if (m.websiteArtifact?.status === 'ready') {
+      // 即使缓存里 HTML 被剥离也要构造 artifact 快照（只带 projectSlug/stack）：
+      // 点击后 WebsiteArtifactPanel 会现签预览 URL；此前没有 artifact → 点击
+      // 落到空日志 tab，用户感知为「点了没反应」。
       push('website', m.websiteArtifact.artifactId ?? `web-${i}`, m.websiteArtifact.title ?? '网站',
-        m.websiteArtifact.stack || '网站预览', m.websiteArtifact.html
-          ? { language: 'website', artifactId: m.websiteArtifact.artifactId ?? '', html: m.websiteArtifact.html, title: m.websiteArtifact.title ?? '', projectSlug: m.websiteArtifact.projectSlug ?? '', stack: m.websiteArtifact.stack, sessionId }
-          : undefined);
+        m.websiteArtifact.stack || '网站预览',
+        { language: 'website', artifactId: m.websiteArtifact.artifactId ?? '', html: m.websiteArtifact.html ?? '', title: m.websiteArtifact.title ?? '', projectSlug: m.websiteArtifact.projectSlug ?? '', stack: m.websiteArtifact.stack, fileCount: 0, sessionId });
     }
     if (m.documentArtifact?.status === 'ready') {
+      // 构造最小 artifact 快照让条目可点（此前没有 artifact → 按钮 disabled，
+      // 用户在产物列表里点了没反应）
       push('document', m.documentArtifact.artifactId ?? `doc-${i}`, m.documentArtifact.title ?? '文档',
-        `${m.documentArtifact.charCount ?? 0} 字`);
+        `${m.documentArtifact.charCount ?? 0} 字`,
+        { language: 'document', artifactId: m.documentArtifact.artifactId ?? '', title: m.documentArtifact.title ?? '文档', snapshot: {}, charCount: m.documentArtifact.charCount ?? 0, sessionId });
     }
     if (m.sheetArtifact?.status === 'ready') {
       push('sheet', m.sheetArtifact.artifactId ?? `sheet-${i}`, m.sheetArtifact.title ?? '表格',
-        `${m.sheetArtifact.sheetCount ?? 0} 个工作表`);
+        `${m.sheetArtifact.sheetCount ?? 0} 个工作表`,
+        { language: 'spreadsheet', artifactId: m.sheetArtifact.artifactId ?? '', title: m.sheetArtifact.title ?? '表格', snapshot: {}, sheetNames: m.sheetArtifact.sheetNames ?? [], sheetCount: m.sheetArtifact.sheetCount ?? 0, sessionId });
     }
     // 图片附件也算产物（用户上传或模型生成的图）
     m.attachments?.forEach((a, j) => {
@@ -145,17 +151,42 @@ export const ArtifactsPanel: React.FC<SessionPanelProps> = ({ messages, sessionI
               <li key={e.key}>
                 <button
                   type="button"
-                  disabled={!e.artifact && !e.outputTabId}
-                  title={e.artifact || e.outputTabId ? '打开预览' : '快照需回源，暂不可直接打开'}
+                  title={e.artifact || e.outputTabId ? '打开预览' : '详情见消息中的工具结果'}
                   onClick={() => {
                     if (e.outputTabId) {
-                      // 工作区输出：由 collectOutputTabs 生成的 tab 已在 store 里
-                      // （或从 entries 反查）→ 这里直接构造并打开
                       const tab = collectOutputTabs(workspaceOutputs, sessionId).find((t) => t.id === e.outputTabId);
                       if (tab) openTab(tab);
-                    } else if (e.artifact) {
-                      setArtifact(e.artifact);
+                      return;
                     }
+                    if (e.artifact) {
+                      // 侧栏里点产物必须**新增标签**：setArtifact 是主区域抽屉
+                      // 的状态，侧栏打开时会被 Chat 的互斥逻辑立刻清掉 ——
+                      // 用户看到的就是"点击没有任何反馈、无法预览/新增标签"。
+                      const a = e.artifact;
+                      const artifactId = ('artifactId' in a && a.artifactId) || e.key;
+                      if (a.language === 'ppt') {
+                        openTab({ id: `ppt:${artifactId}`, kind: 'ppt', title: e.title, artifact: a });
+                      } else if (a.language === 'website') {
+                        openTab({
+                          id: `website:${artifactId}`,
+                          kind: 'website',
+                          title: e.title,
+                          projectSlug: a.projectSlug,
+                          stack: a.stack,
+                          artifact: a,
+                        });
+                      } else if (a.language === 'document') {
+                        openTab({ id: `document:${artifactId}`, kind: 'document', title: e.title });
+                      } else if (a.language === 'spreadsheet') {
+                        openTab({ id: `sheet:${artifactId}`, kind: 'sheet', title: e.title });
+                      } else {
+                        setArtifact(a);
+                      }
+                      return;
+                    }
+                    // 纯文本类产物（如失败日志）：打开侧栏文件 tab 定位源文件，
+                    // 不再静默 disabled —— 用户点了至少能看到内容或明确提示
+                    openTab({ id: `output:${e.key}`, kind: 'log', title: e.title, path: e.title });
                   }}
                   className="flex w-full items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2.5 text-left transition-colors enabled:hover:border-[var(--ring)] enabled:hover:bg-[var(--surface-3)] disabled:opacity-55"
                 >

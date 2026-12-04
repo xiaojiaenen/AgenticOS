@@ -8,7 +8,6 @@ import { PendingApprovalPanel } from './PendingApprovalPanel';
 import { EmailPreviewPanel, EmailPreview } from './EmailPreviewPanel';
 import { DecisionPanel } from './DecisionPanel';
 import { ChatInput } from './ChatInput';
-import { MascotCompanion } from '../ui/MascotCompanion';
 import { AlertCircleIcon, ChevronDownIcon } from '../ui/AnimatedIcons';
 import { Globe, Presentation, Sparkles } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../shadcn/tooltip';
@@ -66,6 +65,17 @@ const {
   const setError = useChatStore((s) => s.setStreamError);
   const runStatus = useChatStore((s) => s.runStatus);
   const pendingDecisions = useChatStore((s) => s.pendingDecisions);
+  // 决策卡片必须按会话过滤：pendingDecisions 是全站共享数组，后台会话 B
+  // 发起的决策若不筛掉，会直接渲染在当前会话 A 的对话里 —— 用户点"回答"
+  // 提交的是 B 的决策。这里用派生选择器，避免每帧新建数组（流式期间
+  // 每帧都会触发本组件重渲染）。
+  const currentSessionDecisions = React.useMemo(
+    () =>
+      pendingDecisions.filter(
+        (d) => !d.session_id || d.session_id === currentSessionId,
+      ),
+    [pendingDecisions, currentSessionId],
+  );
   // 工作区产物由 useSessionWorkspaceOutputs 按会话拉取，这里只读快照。
   const sessionWorkspaceOutputs = useChatStore((s) => s.sessionWorkspaceOutputs);
   const openSidebarTab = useChatStore((s) => s.openSidebarTab);
@@ -83,8 +93,6 @@ const {
   const setArtifact = useChatStore((s) => s.setArtifact);
   const approvalMode = useChatStore((s) => s.approvalMode);
   const setApprovalMode = useChatStore((s) => s.setApprovalMode);
-  const planMode = useChatStore((s) => s.planMode);
-  const setPlanMode = useChatStore((s) => s.setPlanMode);
   // 虚拟化模式（长会话）需要把真实滚动容器传给 Virtuoso 的 customScrollParent
   const [scrollParent, setScrollParent] = useState<HTMLDivElement | null>(null);
 
@@ -291,26 +299,6 @@ const {
         {/* 右上角：展开多标签侧栏（产物 / 文件 / 运行日志） */}
         <SessionPanelTrigger sessionId={currentSessionId} messages={currentSession?.messages ?? []} />
 
-        {/* 动态陪伴精灵 */}
-        <AnimatePresence>
-          {isLoading && runStatus.phase !== 'streaming' && (
-            <motion.div
-              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none"
-            >
-              <MascotCompanion
-                size={100}
-                phase={
-                  runStatus.phase === 'generating_ppt' ? 'generating_ppt'
-                  : runStatus.phase === 'rendering_ppt' ? 'rendering_ppt'
-                  : runStatus.phase === 'error' ? 'error'
-                  : 'thinking'
-                }
-                label={runStatus.label}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
 
         {/* 可滚动消息列表 */}
         <div
@@ -396,45 +384,6 @@ const {
             virtuosoRef={virtuosoRef}
           />
 
-          {/* 计划模式：Agent 产出计划后提供「批准并执行」闭环。
-              点击后关闭计划模式，并把计划文本回灌给模型执行。 */}
-          {planMode && runStatus.phase === 'done' && (() => {
-            const msgs = currentSession?.messages ?? [];
-            const lastAssistant = [...msgs].reverse().find((m) => m.role === 'model');
-            const planText = lastAssistant?.text?.trim();
-            if (!planText) return null;
-            return (
-              <motion.div
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="mx-auto mb-3 flex max-w-3xl flex-wrap items-center gap-3 rounded-xl border border-[var(--border-medium)] bg-[var(--surface-1)] px-4 py-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-[11px] font-semibold text-[var(--foreground)]">计划已生成</p>
-                  <p className="mt-0.5 text-[10px] text-[var(--muted-foreground)]">
-                    批准后将关闭计划模式，并把上面的计划作为执行指令发给 Agent
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPlanMode(false);
-                    void handleSend(`请按以下计划执行：\n\n${planText}`);
-                  }}
-                  className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-[11px] font-semibold text-[var(--primary-foreground)] transition-colors hover:opacity-90 active:scale-[0.98]"
-                >
-                  批准并执行
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPlanMode(false)}
-                  className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]"
-                >
-                  暂不执行
-                </button>
-              </motion.div>
-            );
-          })()}
         </div>
       </div>
 
@@ -536,7 +485,7 @@ const {
         </AnimatePresence>
 
         <div className={cn("mx-auto", isWideConversation ? "max-w-[92rem] px-8" : "max-w-4xl")}>
-          <DecisionPanel decisions={pendingDecisions} onDecision={handleDecisionMade} />
+          <DecisionPanel decisions={currentSessionDecisions} onDecision={handleDecisionMade} />
           <EmailPreviewPanel
             emails={emailApprovals}
             onDecision={(id, status, modified) =>
@@ -549,17 +498,17 @@ const {
               // payload 语义随 status 二分（3G.1 改参 + A3 代答共用第 5 位）：
               // - approved：payload 是用户编辑后的参数 JSON → modifiedArguments
               // - respond：payload 是代答文本 → response
+              // 必须返回 Promise<boolean>：失败时 PendingApprovalPanel 据此解锁按钮重试。
               if (status === 'approved' && payload) {
                 try {
                   const modified = JSON.parse(payload) as Record<string, unknown>;
-                  void handleApprovalDecision(id, status, isApiApproval, allowAll, modified);
+                  return handleApprovalDecision(id, status, isApiApproval, allowAll, modified);
                 } catch {
                   // 面板已做 JSON 校验，这里防御非法值（直接原参批准）
-                  void handleApprovalDecision(id, status, isApiApproval, allowAll);
+                  return handleApprovalDecision(id, status, isApiApproval, allowAll);
                 }
-                return;
               }
-              void handleApprovalDecision(id, status, isApiApproval, allowAll, undefined, payload);
+              return handleApprovalDecision(id, status, isApiApproval, allowAll, undefined, payload);
             }}
           />
           <ChatInput
@@ -579,8 +528,6 @@ const {
             isModeLocked={isModeLocked}
             approvalMode={approvalMode}
             onApprovalModeChange={setApprovalMode}
-            planMode={planMode}
-            onPlanModeChange={setPlanMode}
             isAdmin={isPlatformAdmin()}
           />
         </div>

@@ -50,11 +50,15 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose,
 
   return (
     <motion.aside
-      initial={{ width: 0, opacity: 0 }}
-      animate={{ width: isMobile ? '100%' : '60%', opacity: 1 }}
-      exit={{ width: 0, opacity: 0 }}
-      transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-      className="aos-glass-rail relative z-20 my-2.5 mr-2.5 flex h-[calc(100%-1.25rem)] flex-col overflow-hidden rounded-3xl"
+      initial={{ x: 24, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      exit={{ x: 24, opacity: 0 }}
+      transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+      className={
+        isMobile
+          ? 'aos-glass-rail fixed inset-0 z-30 flex h-full w-full flex-col overflow-hidden bg-[var(--surface-1)]'
+          : 'aos-glass-rail relative z-20 my-2.5 mr-2.5 flex h-[calc(100%-1.25rem)] w-[60%] shrink-0 flex-col overflow-hidden rounded-3xl'
+      }
       style={{ borderColor }}
     >
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_0%,rgba(24,24,27,0.03),transparent)]" />
@@ -82,7 +86,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose,
                 iframeRef.current.srcdoc = previewSrcDoc;
               }
             }}
-            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-slate-100 hover:text-[var(--muted-foreground)]"
+            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-[var(--surface-2)] hover:text-[var(--muted-foreground)]"
             title="刷新预览"
             aria-label="刷新预览"
           >
@@ -96,7 +100,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose,
                 else toast.error('复制失败');
               });
             }}
-            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-slate-100 hover:text-[var(--muted-foreground)]"
+            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-[var(--surface-2)] hover:text-[var(--muted-foreground)]"
             title="复制代码"
             aria-label="复制代码"
           >
@@ -115,7 +119,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose,
               anchor.click();
               URL.revokeObjectURL(url);
             }}
-            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-slate-100 hover:text-[var(--muted-foreground)]"
+            className="rounded-xl p-2 text-[var(--muted-foreground)] transition-all hover:bg-[var(--surface-2)] hover:text-[var(--muted-foreground)]"
             title="下载文件"
             aria-label="下载文件"
           >
@@ -150,7 +154,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose,
           initial={{ opacity: 0, scale: 0.98, y: 10 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           transition={{ delay: 0.2, duration: 0.4 }}
-          className="relative h-full w-full overflow-hidden rounded-[2rem] border border-slate-200/60 bg-[var(--surface-1)] shadow-xl"
+          className="relative h-full w-full overflow-hidden rounded-[2rem] border border-[var(--border-subtle)] bg-[var(--surface-1)] shadow-xl"
         >
           <div className="flex h-8 items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-2)] px-4">
             <div className="h-2.5 w-2.5 rounded-full bg-slate-200" />

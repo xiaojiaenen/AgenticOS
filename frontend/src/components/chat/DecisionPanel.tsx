@@ -3,6 +3,14 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../../lib/utils';
 import { ChevronRight, HelpCircle, Loader2, Send } from 'lucide-react';
 
+/** PPT 计划条目（后端 `submit_slide_plan` 的 `plan` 字段）。 */
+export type SlidePlanItem = {
+  slide_num: number | null;
+  layout: string;
+  title: string;
+  content: string;
+};
+
 export type UserDecision = {
   decision_id: string;
   question: string;
@@ -11,7 +19,38 @@ export type UserDecision = {
   allow_custom?: boolean;
   /** 发起该决策的会话 ID（前端打标，流结束/停止时按会话精准清理悬挂卡片） */
   session_id?: string;
+  /**
+   * 结构化计划（§8.15）：后端 `submit_slide_plan` 在 `user_decision` 事件里
+   * 额外下发 `plan` 数组，前端据此渲染**计划卡片**（页面列表 + 布局标签）
+   * 而不是把 `context` 当大段纯文本塞进 `<pre>`。
+   *
+   * 拿不到时为 `undefined` → 回退纯文本渲染，向后兼容旧后端。
+   */
+  plan?: SlidePlanItem[];
+  /** 决策种类（如 `ppt_slide_plan`），用于选择专用渲染分支。 */
+  kind?: string;
 };
+
+/** 解析并校验后端下发的结构化计划（脏数据一律丢弃）。 */
+function normalizePlan(raw: unknown): SlidePlanItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: SlidePlanItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    const slideNum =
+      typeof e.slide_num === 'number' && Number.isFinite(e.slide_num)
+        ? e.slide_num
+        : null;
+    items.push({
+      slide_num: slideNum,
+      layout: typeof e.layout === 'string' ? e.layout : '',
+      title: typeof e.title === 'string' ? e.title : '',
+      content: typeof e.content === 'string' ? e.content : '',
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
 
 export function normalizeDecision(raw: unknown): UserDecision | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -42,12 +81,88 @@ export function normalizeDecision(raw: unknown): UserDecision | null {
     options,
     context: typeof d.context === 'string' ? d.context : undefined,
     allow_custom: d.allow_custom !== false,
+    plan: normalizePlan(d.plan),
+    kind: typeof d.kind === 'string' ? d.kind : undefined,
   };
 }
 
+/**
+ * PPT 计划卡片（§8.15）：把结构化计划渲染成「页码 + 布局标签 + 标题」列表。
+ *
+ * 为什么不用 `<pre>` 纯文本：一份 12 页的计划会变成 30 多行等宽文字，
+ * 用户很难在确认前快速扫读"第几页是什么布局、讲什么"。卡片式渲染让
+ * 「确认/修改」这个决策有足够的信息密度支撑。
+ */
+const SlidePlanCard: React.FC<{ plan: SlidePlanItem[] }> = ({ plan }) => (
+  <div
+    className={cn(
+      'mt-2 max-h-60 overflow-y-auto rounded-lg p-2.5',
+      'border border-[var(--border-subtle)] bg-[var(--surface-2)]',
+    )}
+  >
+    <ul className="space-y-1.5">
+      {plan.map((item, idx) => (
+        <li
+          key={`${item.slide_num ?? idx}-${item.layout}`}
+          className="flex items-start gap-2 text-xs leading-relaxed"
+        >
+          <span
+            className={cn(
+              'mt-px inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded px-1',
+              'bg-[var(--surface-3)] font-mono text-[10px] font-semibold tabular-nums',
+              'text-[var(--muted-foreground)]',
+            )}
+          >
+            {item.slide_num ?? idx + 1}
+          </span>
+          {item.layout && (
+            <span
+              className={cn(
+                'shrink-0 rounded px-1.5 py-px font-mono text-[10px]',
+                'border border-[var(--border-subtle)] text-[var(--muted-foreground)]',
+              )}
+            >
+              {item.layout}
+            </span>
+          )}
+          <span className="min-w-0 flex-1 text-[var(--foreground)]">
+            {item.title || (
+              <span className="text-[var(--muted-foreground)]">（无标题）</span>
+            )}
+          </span>
+        </li>
+      ))}
+    </ul>
+    {plan.some((p) => p.content) && (
+      <details className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+        <summary
+          className={cn(
+            'cursor-pointer select-none text-[11px] text-[var(--muted-foreground)]',
+            'hover:text-[var(--foreground)]',
+          )}
+        >
+          查看每页内容
+        </summary>
+        <ul className="mt-1.5 space-y-1">
+          {plan.map((item, idx) =>
+            item.content ? (
+              <li key={`c-${idx}`} className="text-[11px] leading-relaxed">
+                <span className="font-mono text-[var(--muted-foreground)]">
+                  P{item.slide_num ?? idx + 1}：
+                </span>
+                <span className="text-[var(--muted-foreground)]">{item.content}</span>
+              </li>
+            ) : null,
+          )}
+        </ul>
+      </details>
+    )}
+  </div>
+);
+
 type DecisionPanelProps = {
   decisions: UserDecision[];
-  onDecision: (decisionId: string, answer: string) => void;
+  onDecision: (decisionId: string, answer: string) => Promise<boolean> | boolean | void;
 };
 
 export const DecisionPanel: React.FC<DecisionPanelProps> = ({ decisions, onDecision }) => {
@@ -68,10 +183,31 @@ export const DecisionPanel: React.FC<DecisionPanelProps> = ({ decisions, onDecis
     });
   }, [decisions]);
 
-  const answer = (decisionId: string, value: string) => {
-    if (submitting[decisionId]) return;
+  const answer = (decisionId: string, value: string): Promise<boolean> => {
+    if (submitting[decisionId]) return Promise.resolve(false);
     setSubmitting((prev) => ({ ...prev, [decisionId]: true }));
-    onDecision(decisionId, value);
+    return Promise.resolve(onDecision(decisionId, value))
+      .then((res) => {
+        const ok = res !== false;
+        if (!ok) {
+          setSubmitting((prev) => {
+            if (!prev[decisionId]) return prev;
+            const next = { ...prev };
+            delete next[decisionId];
+            return next;
+          });
+        }
+        return ok;
+      })
+      .catch(() => {
+        setSubmitting((prev) => {
+          if (!prev[decisionId]) return prev;
+          const next = { ...prev };
+          delete next[decisionId];
+          return next;
+        });
+        return false;
+      });
   };
 
   const handleCustomInput = (decisionId: string, value: string) => {
@@ -80,14 +216,15 @@ export const DecisionPanel: React.FC<DecisionPanelProps> = ({ decisions, onDecis
 
   const handleSubmitCustom = (decisionId: string) => {
     const value = customInputs[decisionId]?.trim();
-    if (value) {
-      answer(decisionId, value);
+    if (!value) return;
+    void answer(decisionId, value).then((ok) => {
+      if (!ok) return;
       setCustomInputs((prev) => {
         const next = { ...prev };
         delete next[decisionId];
         return next;
       });
-    }
+    });
   };
 
   const decisionsContent = decisions.length > 0 ? (
@@ -104,10 +241,17 @@ export const DecisionPanel: React.FC<DecisionPanelProps> = ({ decisions, onDecis
           >
             <div>
               <p className={cn("text-sm font-semibold", "text-[var(--foreground)]")}>{decision.question}</p>
-              {decision.context && (
-                <div className={cn("mt-2 max-h-60 overflow-y-auto rounded-lg p-2.5", "border border-[var(--border-subtle)] bg-[var(--surface-2)]")}>
-                  <pre className={cn("whitespace-pre-wrap break-words text-xs leading-relaxed font-mono", "text-[var(--muted-foreground)]")}>{decision.context}</pre>
-                </div>
+              {/* 结构化计划卡片优先（§8.15）：后端下发 `plan` 时按页渲染成
+                  列表 + 布局标签，比一整段 `<pre>` 文本易读得多。
+                  拿不到 `plan` 时回退纯文本，向后兼容旧后端。 */}
+              {decision.plan && decision.plan.length > 0 ? (
+                <SlidePlanCard plan={decision.plan} />
+              ) : (
+                decision.context && (
+                  <div className={cn("mt-2 max-h-60 overflow-y-auto rounded-lg p-2.5", "border border-[var(--border-subtle)] bg-[var(--surface-2)]")}>
+                    <pre className={cn("whitespace-pre-wrap break-words text-xs leading-relaxed font-mono", "text-[var(--muted-foreground)]")}>{decision.context}</pre>
+                  </div>
+                )
               )}
             </div>
 
@@ -148,6 +292,7 @@ export const DecisionPanel: React.FC<DecisionPanelProps> = ({ decisions, onDecis
                   value={customInputs[decision.decision_id] || ''}
                   onChange={(e) => handleCustomInput(decision.decision_id, e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.key === 'Process') return;
                     if (e.key === 'Enter') handleSubmitCustom(decision.decision_id);
                   }}
                   className={cn("flex-1 rounded-xl border px-3 py-1.5 text-xs outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-[var(--ring-halo)] disabled:opacity-60", "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)]")}

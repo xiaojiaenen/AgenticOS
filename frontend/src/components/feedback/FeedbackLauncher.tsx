@@ -35,7 +35,7 @@ export function FeedbackLauncher() {
       title="提建议、报问题、参与投票 — 你的声音会被看见"
       className="aos-top-pill fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-full px-4 py-2.5 text-xs font-semibold text-[var(--foreground)] transition-all hover:-translate-y-0.5 active:scale-95"
     >
-      <MessageSquarePlus size={16} className="aos-pulse-dot text-[var(--aos-brand-mark, #E85D2A)]" />
+      <MessageSquarePlus size={16} className="aos-pulse-dot text-[var(--aos-brand-mark)]" />
       <span className="hidden sm:inline">提建议 / 反馈</span>
     </button>
   );

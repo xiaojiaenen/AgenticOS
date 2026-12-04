@@ -218,7 +218,6 @@ export const SheetEditor = React.forwardRef<SheetEditorHandle, SheetEditorProps>
         mount.remove();
       };
       // 刻意只挂载一次：重建会丢失用户已做的编辑。
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // 暗色不是调 API，而是切宿主元素上的 .univer-dark 类 —— Univer 的样式表

@@ -5,8 +5,23 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import python from 'react-syntax-highlighter/dist/esm/languages/prism/python';
+import javascript from 'react-syntax-highlighter/dist/esm/languages/prism/javascript';
+import typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript';
+import tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx';
+import jsx from 'react-syntax-highlighter/dist/esm/languages/prism/jsx';
+import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
+import json from 'react-syntax-highlighter/dist/esm/languages/prism/json';
+import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml';
+import markdown from 'react-syntax-highlighter/dist/esm/languages/prism/markdown';
+import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql';
+import css from 'react-syntax-highlighter/dist/esm/languages/prism/css';
+import markup from 'react-syntax-highlighter/dist/esm/languages/prism/markup';
+import go from 'react-syntax-highlighter/dist/esm/languages/prism/go';
+import rust from 'react-syntax-highlighter/dist/esm/languages/prism/rust';
+import java from 'react-syntax-highlighter/dist/esm/languages/prism/java';
 import { BrainCircuit, Download, Globe, Presentation } from 'lucide-react';
 import { Artifact, Message, ToolCall } from '../../types';
 import { cn, copyToClipboard } from '../../lib/utils';
@@ -15,6 +30,39 @@ import { getAppConfig } from '../../services/configService';
 import { useIsDark } from '../../hooks/useIsDark';
 import { CopyIcon, CheckIcon, WrenchIcon, ChevronDownIcon } from '../ui/AnimatedIcons';
 import { toolLabel, type ToolLabelMap, useToolLabels } from '../../hooks/useToolLabels';
+
+SyntaxHighlighter.registerLanguage('python', python);
+SyntaxHighlighter.registerLanguage('py', python);
+SyntaxHighlighter.registerLanguage('javascript', javascript);
+SyntaxHighlighter.registerLanguage('js', javascript);
+SyntaxHighlighter.registerLanguage('typescript', typescript);
+SyntaxHighlighter.registerLanguage('ts', typescript);
+SyntaxHighlighter.registerLanguage('tsx', tsx);
+SyntaxHighlighter.registerLanguage('jsx', jsx);
+SyntaxHighlighter.registerLanguage('bash', bash);
+SyntaxHighlighter.registerLanguage('sh', bash);
+SyntaxHighlighter.registerLanguage('shell', bash);
+SyntaxHighlighter.registerLanguage('json', json);
+SyntaxHighlighter.registerLanguage('yaml', yaml);
+SyntaxHighlighter.registerLanguage('yml', yaml);
+SyntaxHighlighter.registerLanguage('markdown', markdown);
+SyntaxHighlighter.registerLanguage('md', markdown);
+SyntaxHighlighter.registerLanguage('sql', sql);
+SyntaxHighlighter.registerLanguage('css', css);
+SyntaxHighlighter.registerLanguage('html', markup);
+SyntaxHighlighter.registerLanguage('xml', markup);
+SyntaxHighlighter.registerLanguage('svg', markup);
+SyntaxHighlighter.registerLanguage('go', go);
+SyntaxHighlighter.registerLanguage('rust', rust);
+SyntaxHighlighter.registerLanguage('java', java);
+
+const SUPPORTED_PRISM_LANGS = new Set([
+  'python', 'py', 'javascript', 'js', 'typescript', 'ts', 'tsx', 'jsx',
+  'bash', 'sh', 'shell', 'json', 'yaml', 'yml', 'markdown', 'md',
+  'sql', 'css', 'html', 'xml', 'svg', 'go', 'rust', 'java',
+]);
+
+let mermaidInitialized = false;
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -112,9 +160,9 @@ export const LiveToolCall = ({ tool }: { tool: ToolCall }) => {
       animate={{ opacity: 1, y: 0 }}
       className={cn(
         "flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium border",
-        active ? "border-sky-200 bg-sky-50/80 text-sky-700"
-          : tool.status === 'error' ? "border-rose-200 bg-rose-50/80 text-rose-600"
-            : "border-emerald-200 bg-emerald-50/80 text-emerald-600",
+        active ? "border-sky-200 bg-sky-50/80 text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300"
+          : tool.status === 'error' ? "border-rose-200 bg-rose-50/80 text-rose-600 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300"
+            : "border-emerald-200 bg-emerald-50/80 text-emerald-600 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300",
       )}
     >
       {active ? (
@@ -205,21 +253,27 @@ export const ToolResultPreview = ({ result, isError = false, sessionId }: { resu
         <div className={cn(
           "rounded-xl px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all max-w-full overflow-hidden",
           expanded && "max-h-[32rem] overflow-y-auto",
-          isError ? "border border-rose-200/90 bg-rose-50/90 text-rose-700" : "border border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--muted-foreground)]",
+          isError
+            ? "border border-rose-200/90 bg-rose-50/90 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300"
+            : "border border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--muted-foreground)]",
         )}>
           {displayedText}
         </div>
         {!expanded && truncated && (
           <div className={cn(
             "pointer-events-none absolute inset-x-0 bottom-0 h-16 rounded-b-xl",
-            isError ? "bg-gradient-to-t from-rose-50/95 via-rose-50/70 to-transparent" : "bg-gradient-to-t from-slate-50/95 via-slate-50/70 to-transparent",
+            isError
+              ? "bg-gradient-to-t from-rose-50/95 via-rose-50/70 to-transparent dark:from-rose-950/90 dark:via-rose-950/60"
+              : "bg-gradient-to-t from-[var(--surface-2)] via-[var(--surface-2)]/80 to-transparent",
           )} />
         )}
       </div>
       {truncated && (
         <button type="button" onClick={() => setExpanded(v => !v)} className={cn(
           "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] transition-colors",
-          isError ? "border-rose-200 bg-[var(--surface-1)] text-rose-600 hover:bg-rose-50" : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]",
+          isError
+            ? "border-rose-200 bg-[var(--surface-1)] text-rose-600 hover:bg-rose-50 dark:border-rose-500/40 dark:text-rose-300 dark:hover:bg-rose-500/20"
+            : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]",
         )}>
           <span>{expanded ? '收起结果' : '展开结果'}</span>
           <ChevronDownIcon size={12} className={cn("transition-transform duration-300", expanded && "rotate-180")} />
@@ -240,7 +294,10 @@ export const MermaidChart = React.memo(({ chart }: { chart: string }) => {
     import('mermaid').then((mod) => {
       if (cancelled) return;
       const mermaid = mod.default;
-      mermaid.initialize({ startOnLoad: true, theme: 'neutral', fontFamily: "'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif", securityLevel: 'strict' });
+      if (!mermaidInitialized) {
+        mermaid.initialize({ startOnLoad: false, theme: 'neutral', fontFamily: "'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif", securityLevel: 'strict' });
+        mermaidInitialized = true;
+      }
       const renderChart = async () => {
         if (!containerRef.current) return;
         setIsRendering(true);
@@ -267,10 +324,10 @@ export const MermaidChart = React.memo(({ chart }: { chart: string }) => {
 });
 
 // ECharts 主题色板
-const CHART_COLORS = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#9a60b4', '#ea7ccc'];
+const CHART_COLORS = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#0d9488', '#fb7185'];
 
 // 暗色下的图表配色：原色板在深色背景上对比度不足，需要整体提亮一档
-const CHART_COLORS_DARK = ['#7b9ef5', '#a8dc8b', '#f5d477', '#f58f8f', '#8fd4ec', '#5cc79c', '#ffa877', '#bb8ede', '#f29fd0'];
+const CHART_COLORS_DARK = ['#7b9ef5', '#a8dc8b', '#f5d477', '#f58f8f', '#8fd4ec', '#5cc79c', '#ffa877', '#2dd4bf', '#fb7185'];
 
 /**
  * 图表的标题 / 提示框配色。
@@ -405,7 +462,7 @@ export const EChartsBlock = React.memo(({ optionJson }: { optionJson: string }) 
             </thead>
             <tbody>
               {tableData.data.map((row, i) => (
-                <tr key={i} className="border-t border-[var(--border-subtle)] hover:bg-sky-50/40 transition-colors">
+                <tr key={i} className="border-t border-[var(--border-subtle)] hover:bg-sky-50/40 dark:hover:bg-sky-500/10 transition-colors">
                   {tableData!.columns.map((col) => <td key={col} className="px-4 py-2.5 whitespace-nowrap">{String(row[col] ?? '')}</td>)}
                 </tr>
               ))}
@@ -436,14 +493,14 @@ export const PptArtifactCard = ({ message, onOpenArtifact }: { message: Message;
   return (
     <motion.div initial={{ opacity: 0, y: 8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }}
       className="mb-3 flex w-fit max-w-[34rem] items-center gap-3 rounded-3xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 shadow-lg backdrop-blur-xl">
-      <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-2xl bg-zinc-900 text-white">
+      <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-2xl bg-[var(--primary)] text-[var(--primary-foreground)]">
         <Presentation size={19} />
       </div>
       <div className="min-w-0">
         <div className="truncate text-sm font-semibold text-[var(--foreground)]">{title}</div>
         <div className="mt-0.5 text-[11px] font-medium text-[var(--muted-foreground)]">{`${slideCount} 页 · 可预览和导出 PPTX`}</div>
       </div>
-      {isReady && <button type="button" onClick={handleOpen} className="ml-2 flex-shrink-0 rounded-full bg-zinc-900 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-zinc-800 active:scale-95">打开 PPT</button>}
+      {isReady && <button type="button" onClick={handleOpen} className="ml-2 flex-shrink-0 rounded-full bg-[var(--primary)] px-3 py-1.5 text-[11px] font-semibold text-[var(--primary-foreground)] transition-opacity hover:opacity-90 active:scale-95">打开 PPT</button>}
     </motion.div>
   );
 };
@@ -461,14 +518,14 @@ export const WebsiteArtifactCard = ({ message, onOpenArtifact }: { message: Mess
   return (
     <motion.div initial={{ opacity: 0, y: 8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }}
       className="mb-3 flex w-fit max-w-[34rem] items-center gap-3 rounded-3xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 shadow-lg backdrop-blur-xl">
-      <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-2xl bg-zinc-900 text-white">
+      <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-2xl bg-[var(--primary)] text-[var(--primary-foreground)]">
         <Globe size={19} />
       </div>
       <div className="min-w-0">
         <div className="truncate text-sm font-semibold text-[var(--foreground)]">{title}</div>
         <div className="mt-0.5 text-[11px] font-medium text-[var(--muted-foreground)]">{`${stack} · ${slug}`}</div>
       </div>
-      {isReady && <button type="button" onClick={handleOpen} className="ml-2 flex-shrink-0 rounded-full bg-zinc-900 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-zinc-800 active:scale-95">预览</button>}
+      {isReady && <button type="button" onClick={handleOpen} className="ml-2 flex-shrink-0 rounded-full bg-[var(--primary)] px-3 py-1.5 text-[11px] font-semibold text-[var(--primary-foreground)] transition-opacity hover:opacity-90 active:scale-95">预览</button>}
     </motion.div>
   );
 };
@@ -479,7 +536,7 @@ export const ToolTimelineStep = ({ title, state, body }: { title: string; state:
       <div className={cn("mt-1 h-3 w-3 rounded-full border-2 transition-colors",
         state === 'done' && "border-emerald-500 bg-emerald-500",
         state === 'active' && "border-sky-500 bg-[var(--surface-1)] shadow-[0_0_0_4px_rgba(56,189,248,0.15)]",
-        state === 'idle' && "border-slate-300 bg-[var(--surface-1)]")} />
+        state === 'idle' && "border-[var(--border-subtle)] bg-[var(--surface-1)]")} />
       <div className={cn("mt-2 h-full min-h-5 w-px", state === 'done' ? "bg-emerald-300/80" : "bg-[var(--border-medium)]")} />
     </div>
     <div className="pb-3">
@@ -535,11 +592,11 @@ export const CodeBlock = ({ inline, className, children, onOpenArtifact, ...prop
                 <div><div className="text-sm font-semibold opacity-80 uppercase tracking-widest">{widgetData.data.city}</div><div className="text-5xl font-display font-semibold mt-1 tracking-tighter">{widgetData.data.temp}</div></div>
                 <div className="text-5xl drop-shadow-lg">{widgetData.data.icon}</div>
               </div>
-              <div className="mt-2 text-base font-semibold bg-white/20 backdrop-blur-md px-3 py-1 rounded-full w-fit">{widgetData.data.condition}</div>
+              <div className="mt-2 text-base font-semibold bg-[var(--surface-1)]/20 backdrop-blur-md px-3 py-1 rounded-full w-fit">{widgetData.data.condition}</div>
             </div>
           );
         }
-      } catch (e) { /* fallback to code block */ }
+      } catch { /* fallback to code block */ }
     }
 
     const isArtifactable = ['html', 'svg'].includes(match[1]) && config.enableArtifacts;
@@ -554,7 +611,7 @@ export const CodeBlock = ({ inline, className, children, onOpenArtifact, ...prop
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>预览</span>
               </button>
             )}
-            <button onClick={handleBlockCopy} className="flex items-center justify-center rounded-md p-1.5 text-[#a1a1aa] transition-colors hover:bg-white/10 hover:text-white" title={isBlockCopied ? '已复制' : '复制代码'}>
+            <button type="button" onClick={handleBlockCopy} aria-label={isBlockCopied ? '已复制代码' : '复制代码'} className="flex items-center justify-center rounded-md p-1.5 text-[#a1a1aa] transition-colors hover:bg-[var(--surface-1)]/10 hover:text-white" title={isBlockCopied ? '已复制' : '复制代码'}>
               <AnimatePresence mode="wait" initial={false}>
                 {isBlockCopied ? <motion.div key="ok" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><CheckIcon size={13} className="text-emerald-400" /></motion.div>
                   : <motion.div key="copy" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><CopyIcon size={13} /></motion.div>}
@@ -562,8 +619,8 @@ export const CodeBlock = ({ inline, className, children, onOpenArtifact, ...prop
             </button>
           </div>
         </div>
-        <div className="text-sm">
-          <SyntaxHighlighter style={vscDarkPlus} language={match[1]} PreTag="div" customStyle={{ margin: 0, padding: '1rem 1.1rem', background: 'transparent', fontSize: '13px', lineHeight: '1.7' }} {...props}>
+        <div className="max-w-full overflow-x-auto text-sm">
+          <SyntaxHighlighter style={vscDarkPlus} language={SUPPORTED_PRISM_LANGS.has(match[1].toLowerCase()) ? match[1].toLowerCase() : 'text'} PreTag="div" customStyle={{ margin: 0, padding: '1rem 1.1rem', background: 'transparent', fontSize: '13px', lineHeight: '1.7' }} {...props}>
             {codeString}
           </SyntaxHighlighter>
         </div>
@@ -616,7 +673,7 @@ export const SlidePreviewStrip = ({ message }: { message: Message }) => {
     '--bg': '#ffffff', '--bg-soft': '#f8fafc', '--surface': '#f1f5f9',
     '--surface-2': '#e2e8f0', '--border': '#e2e8f0', '--border-strong': '#cbd5e1',
     '--text-1': '#0f172a', '--text-2': '#475569', '--text-3': '#94a3b8',
-    '--accent': '#2563eb', '--accent-2': '#7c3aed', '--accent-3': '#0891b2',
+    '--accent': '#2563eb', '--accent-2': '#0d9488', '--accent-3': '#0891b2',
     '--good': '#16a34a', '--warn': '#d97706', '--bad': '#dc2626',
   } as React.CSSProperties;
   return (

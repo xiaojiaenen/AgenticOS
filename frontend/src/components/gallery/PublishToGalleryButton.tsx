@@ -24,6 +24,7 @@ export type PublishedItemRecord = {
 
 const STATUS_TEXT: Record<string, string> = {
   pending: '发布申请已提交，等待管理员审批',
+  pending_update: '更新申请已提交，等待管理员审批（旧版本仍可访问）',
   approved: '审批已通过，正在生成发布文件',
   deployed: '已发布到作品库',
   rejected: '发布申请已被拒绝',
@@ -48,6 +49,7 @@ export const PublishToGalleryButton: React.FC<{
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [status, setStatus] = React.useState<string | null>(null);
+  const [statusReason, setStatusReason] = React.useState<string | null>(null);
   const [itemTitle, setItemTitle] = React.useState(title);
   const [description, setDescription] = React.useState('');
   const [error, setError] = React.useState<string | null>(null);
@@ -55,8 +57,7 @@ export const PublishToGalleryButton: React.FC<{
   React.useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    // 轮询审批状态：申请是异步的（管理员审批 → 后端导出文件）
-    const timer = setInterval(async () => {
+    const refresh = async () => {
       try {
         const data = await apiFetch<{ items: PublishedItemRecord[] }>(
           '/api/v1/published-items',
@@ -64,19 +65,31 @@ export const PublishToGalleryButton: React.FC<{
           '查询发布状态失败',
         );
         if (cancelled) return;
-        const mine = data.items.find(
+        const mine = data.items.filter(
           (i) => i.kind === kind && i.source_ref === sourceRef,
         );
-        if (mine) {
-          setStatus(mine.status);
-          if (mine.status === 'deployed' || mine.status === 'rejected' || mine.status === 'failed') {
-            clearInterval(timer);
-            onPublished?.(mine);
+        // 同一产物可能残留多条历史记录（旧版本重复提交留下的）：优先展示
+        // 进行中的那条，其次是已上架，最后才是失败/被拒。
+        const picked =
+          mine.find((i) => i.status === 'pending' || i.status === 'pending_update' || i.status === 'approved') ??
+          mine.find((i) => i.status === 'deployed') ??
+          mine[0];
+        if (picked) {
+          setStatus(picked.status);
+          setStatusReason(picked.reason ?? null);
+          if (picked.status === 'deployed' || picked.status === 'rejected' || picked.status === 'failed') {
+            onPublished?.(picked);
           }
         }
       } catch {
         // 单次失败不打断
       }
+    };
+    // 打开弹窗立即查一次 —— 此前只等 5s 轮询，已发布作品在前 5 秒
+    // 仍显示「提交发布申请」按钮，可重复提交。
+    void refresh();
+    const timer = setInterval(() => {
+      void refresh();
     }, 5000);
     return () => {
       cancelled = true;
@@ -104,7 +117,20 @@ export const PublishToGalleryButton: React.FC<{
         '提交发布申请失败',
       );
       setStatus(record.status);
-      toast.success('发布申请已提交，等待管理员审批');
+      setStatusReason(record.reason ?? null);
+      // 提示必须跟着真实状态走 —— 此前硬编码「已提交，等待管理员审批」，
+      // 即使后端返回 deployed/failed 也照说等待审批（实测用户困惑）。
+      if (record.status === 'deployed') {
+        toast.success('该作品已发布，无需重复申请');
+      } else if (record.status === 'pending_update') {
+        toast.success('更新申请已提交，等待管理员审批（旧版本仍可访问）');
+      } else if (record.status === 'approved') {
+        toast.success('正在生成发布文件，请稍候');
+      } else if (record.status === 'failed' || record.status === 'rejected') {
+        toast.error(record.reason ? `发布${record.status === 'failed' ? '失败' : '被拒绝'}：${record.reason}` : STATUS_TEXT[record.status]);
+      } else {
+        toast.success('发布申请已提交，等待管理员审批');
+      }
       onPublished?.(record);
     } catch (err) {
       const msg = toastError(err, '提交发布申请失败');
@@ -121,6 +147,15 @@ export const PublishToGalleryButton: React.FC<{
       : status === 'rejected' || status === 'failed'
         ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-400'
         : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-400';
+  // 审批进行中（pending / pending_update / approved）不允许重复提交；
+  // deployed 仍可再次提交 —— 这是「更新已发布产物」的入口。
+  const approvalInFlight =
+    status === 'pending' || status === 'pending_update' || status === 'approved';
+  const submitLabel = approvalInFlight
+    ? '审批中'
+    : status === 'deployed'
+      ? '更新发布'
+      : '提交发布申请';
 
   return (
     <>
@@ -197,19 +232,25 @@ export const PublishToGalleryButton: React.FC<{
             </label>
 
             {status && (
-              <div
-                className={`mb-3 flex items-center gap-2 rounded-lg border px-3 py-2 text-[11px] font-semibold ${statusTone}`}
-              >
-                {status === 'deployed' ? (
-                  <CheckCircle2 size={13} />
-                ) : status === 'rejected' || status === 'failed' ? (
-                  <XCircle size={13} />
-                ) : (
-                  <Loader2 size={13} className="animate-spin" />
+              <div className={`mb-3 rounded-lg border px-3 py-2 text-[11px] font-semibold ${statusTone}`}>
+                <div className="flex items-center gap-2">
+                  {status === 'deployed' ? (
+                    <CheckCircle2 size={13} />
+                  ) : status === 'rejected' || status === 'failed' ? (
+                    <XCircle size={13} />
+                  ) : (
+                    <Loader2 size={13} className="animate-spin" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">
+                    {STATUS_TEXT[status] ?? status}
+                  </span>
+                </div>
+                {/* 失败/被拒时把后端原因显示出来，否则用户只看到「失败」无法定位 */}
+                {statusReason && (status === 'failed' || status === 'rejected') && (
+                  <p className="mt-1.5 max-h-24 overflow-y-auto break-words pl-[21px] font-normal leading-relaxed opacity-90">
+                    {statusReason}
+                  </p>
                 )}
-                <span className="min-w-0 flex-1 truncate">
-                  {STATUS_TEXT[status] ?? status}
-                </span>
               </div>
             )}
 
@@ -230,10 +271,10 @@ export const PublishToGalleryButton: React.FC<{
               <button
                 type="button"
                 onClick={() => void submit()}
-                disabled={busy || !itemTitle.trim() || status === 'deployed'}
+                disabled={busy || !itemTitle.trim() || approvalInFlight}
                 className="rounded-lg bg-[var(--primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--primary-foreground)] transition-colors hover:opacity-90 disabled:opacity-60"
               >
-                {busy ? '提交中…' : status === 'deployed' ? '已发布' : '提交发布申请'}
+                {busy ? '提交中…' : submitLabel}
               </button>
             </div>
           </motion.div>

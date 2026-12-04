@@ -101,7 +101,7 @@ const NoImageDeco: React.FC<{ theme: AnnouncementTheme }> = ({ theme }) => {
         initial={{ opacity: 0, y: 20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.5, delay: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="absolute bottom-6 right-6 left-6 rounded-[28px] border border-white/70 bg-white/72 p-6 shadow-lg backdrop-blur-xl"
+        className="absolute bottom-6 right-6 left-6 rounded-[28px] border border-white/70 bg-[var(--surface-1)]/72 p-6 shadow-lg backdrop-blur-xl"
       >
         <div className="mb-3 h-1.5 w-12 rounded-full bg-slate-300/80" />
         <div className="space-y-2.5">
@@ -114,8 +114,8 @@ const NoImageDeco: React.FC<{ theme: AnnouncementTheme }> = ({ theme }) => {
             <Sparkles size={16} />
           </div>
           <div>
-            <p className="text-sm font-semibold text-slate-800">AgenticOS</p>
-            <p className="text-[11px] font-semibold text-slate-400">Platform Notice</p>
+            <p className="text-sm font-semibold text-[var(--foreground)]">AgenticOS</p>
+            <p className="text-[11px] font-semibold text-[var(--muted-foreground)]">Platform Notice</p>
           </div>
         </div>
       </motion.div>
@@ -125,11 +125,11 @@ const NoImageDeco: React.FC<{ theme: AnnouncementTheme }> = ({ theme }) => {
         initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.45, delay: 0.35, ease: [0.16, 1, 0.3, 1] }}
-        className="absolute right-8 top-12 rounded-2xl border border-white/60 bg-white/68 px-4 py-3 shadow-md backdrop-blur-lg"
+        className="absolute right-8 top-12 rounded-2xl border border-white/60 bg-[var(--surface-1)]/68 px-4 py-3 shadow-md backdrop-blur-lg"
       >
         <div className="flex items-center gap-2.5">
           <div className={cn('h-2.5 w-2.5 rounded-full shadow-[0_0_7px_currentColor]', meta.accentClass)} />
-          <div className="text-[10px] font-semibold uppercase tracking-[0.2em] text-slate-400">Notice</div>
+          <div className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[var(--muted-foreground)]">Notice</div>
         </div>
         <div className="mt-2 flex gap-1.5">
           <div className="h-1 w-8 rounded-full bg-slate-300/70" />
@@ -243,7 +243,7 @@ export const GlobalAnnouncementLayer: React.FC = () => {
             exit={{ opacity: 0, y: 18, scale: 0.97 }}
             transition={{ duration: 0.30, ease: [0.16, 1, 0.3, 1] }}
             onClick={(event) => event.stopPropagation()}
-            className="relative w-full max-w-3xl overflow-hidden rounded-[34px] border text-slate-800"
+            className="relative w-full max-w-3xl overflow-hidden rounded-[34px] border text-[var(--foreground)]"
             style={{
               background: meta.bgGradient,
               borderColor: meta.borderColor,
@@ -261,7 +261,7 @@ export const GlobalAnnouncementLayer: React.FC = () => {
               <button
                 type="button"
                 onClick={handleClose}
-                className="absolute right-5 top-5 z-20 flex h-10 w-10 items-center justify-center rounded-2xl border border-slate-200/60 bg-white/70 text-slate-400 transition-all hover:bg-white hover:text-slate-600 hover:shadow-sm"
+                className="absolute right-5 top-5 z-20 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--border-subtle)]/60 bg-[var(--surface-1)]/70 text-[var(--muted-foreground)] transition-all hover:bg-[var(--surface-1)] hover:text-[var(--foreground)] hover:shadow-sm"
                 aria-label="关闭公告"
               >
                 <X size={17} />
@@ -281,12 +281,12 @@ export const GlobalAnnouncementLayer: React.FC = () => {
                   {item.eyebrow || '系统公告'}
                 </div>
 
-                <h2 className="mt-6 max-w-lg font-display text-3xl font-semibold leading-tight tracking-[-0.04em] text-slate-900 sm:text-4xl">
+                <h2 className="mt-6 max-w-lg font-display text-3xl font-semibold leading-tight tracking-[-0.04em] text-[var(--foreground)] sm:text-4xl">
                   {item.title}
                 </h2>
 
                 {item.subtitle && (
-                  <p className="mt-4 max-w-lg text-base font-semibold leading-8 text-slate-600">
+                  <p className="mt-4 max-w-lg text-base font-semibold leading-8 text-[var(--foreground)]">
                     {item.subtitle}
                   </p>
                 )}
@@ -294,11 +294,11 @@ export const GlobalAnnouncementLayer: React.FC = () => {
                 {item.body && (
                   item.content_format === 'html' ? (
                     <div
-                      className="mt-5 max-w-xl text-sm font-medium leading-7 text-slate-500 sm:text-[15px]"
+                      className="mt-5 max-w-xl text-sm font-medium leading-7 text-[var(--muted-foreground)] sm:text-[15px]"
                       dangerouslySetInnerHTML={{ __html: sanitizeHtml(item.body) }}
                     />
                   ) : (
-                    <div className="mt-5 max-w-xl text-sm font-medium leading-7 text-slate-500 sm:text-[15px] [&_strong]:text-slate-800 [&_h1]:text-slate-900 [&_h2]:text-slate-900 [&_h3]:text-slate-900 [&_pre]:bg-slate-100 [&_pre]:border [&_pre]:border-slate-200 [&_pre]:rounded-xl [&_pre]:p-4 [&_pre]:my-3 [&_pre]:overflow-x-auto [&_pre]:text-[13px] [&_code]:bg-slate-100 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded-md [&_code]:text-[0.9em] [&_code]:text-brand-700 [&_blockquote]:border-l-[3px] [&_blockquote]:border-brand-300 [&_blockquote]:pl-3.5 [&_blockquote]:my-2.5 [&_blockquote]:text-slate-500 [&_blockquote]:italic [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2.5 [&_ul]:space-y-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2.5 [&_ol]:space-y-1 [&_a]:text-brand-600 [&_a]:underline [&_hr]:border-t [&_hr]:border-slate-200 [&_hr]:my-4">
+                    <div className="mt-5 max-w-xl text-sm font-medium leading-7 text-[var(--muted-foreground)] sm:text-[15px] [&_strong]:text-[var(--foreground)] [&_h1]:text-[var(--foreground)] [&_h2]:text-[var(--foreground)] [&_h3]:text-[var(--foreground)] [&_pre]:bg-[var(--surface-2)] [&_pre]:border [&_pre]:border-[var(--border-subtle)] [&_pre]:rounded-xl [&_pre]:p-4 [&_pre]:my-3 [&_pre]:overflow-x-auto [&_pre]:text-[13px] [&_code]:bg-[var(--surface-2)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded-md [&_code]:text-[0.9em] [&_code]:text-brand-700 [&_blockquote]:border-l-[3px] [&_blockquote]:border-brand-300 [&_blockquote]:pl-3.5 [&_blockquote]:my-2.5 [&_blockquote]:text-[var(--muted-foreground)] [&_blockquote]:italic [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2.5 [&_ul]:space-y-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2.5 [&_ol]:space-y-1 [&_a]:text-brand-600 [&_a]:underline [&_hr]:border-t [&_hr]:border-[var(--border-subtle)] [&_hr]:my-4">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>
                         {item.body}
                       </ReactMarkdown>
@@ -322,7 +322,7 @@ export const GlobalAnnouncementLayer: React.FC = () => {
                     type="button"
                     onClick={handleClose}
                     className={cn(
-                      'inline-flex items-center gap-2 rounded-2xl border border-slate-200/70 bg-white/70 px-4 py-3 text-sm font-semibold text-slate-500 transition-all hover:bg-white hover:text-slate-700',
+                      'inline-flex items-center gap-2 rounded-2xl border border-[var(--border-subtle)]/70 bg-[var(--surface-1)]/70 px-4 py-3 text-sm font-semibold text-[var(--muted-foreground)] transition-all hover:bg-[var(--surface-1)] hover:text-[var(--foreground)]',
                     )}
                   >
                     稍后再看
@@ -342,7 +342,7 @@ export const GlobalAnnouncementLayer: React.FC = () => {
                     className="absolute bottom-6 right-6 z-10 w-[68%] cursor-pointer overflow-hidden rounded-2xl border border-white/60 shadow-xl shadow-black/8 transition-transform hover:scale-[1.03]"
                     onClick={() => setZoomImage(item.image_url!)}
                   >
-                    <div className="absolute -inset-2 rounded-2xl bg-white/30 blur-md" />
+                    <div className="absolute -inset-2 rounded-2xl bg-[var(--surface-1)]/30 blur-md" />
                     <img
                       src={item.image_url}
                       alt=""
@@ -350,7 +350,7 @@ export const GlobalAnnouncementLayer: React.FC = () => {
                       style={{ aspectRatio: '4/3' }}
                     />
                     <div className="absolute inset-0 rounded-2xl bg-[linear-gradient(35deg,rgba(0,0,0,0.08)_0%,transparent_45%,rgba(255,255,255,0.10)_100%)]" />
-                    <div className="absolute bottom-2 right-2 flex items-center gap-1 rounded-lg bg-white/80 px-2 py-1 text-[10px] font-semibold text-slate-500 backdrop-blur-sm shadow-sm">
+                    <div className="absolute bottom-2 right-2 flex items-center gap-1 rounded-lg bg-[var(--surface-1)]/80 px-2 py-1 text-[10px] font-semibold text-[var(--muted-foreground)] backdrop-blur-sm shadow-sm">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>
                       点击放大
                     </div>

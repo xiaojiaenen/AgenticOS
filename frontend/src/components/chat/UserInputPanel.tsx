@@ -14,27 +14,60 @@ export const UserInputPanel = ({ request, onSubmit, onDismiss }: UserInputPanelP
   const [values, setValues] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [minimized, setMinimized] = useState(false);
   const panelRef = useRef<HTMLFormElement>(null);
   const dismissRef = useRef<() => void>(onDismiss);
   dismissRef.current = onDismiss;
 
-  // 打开时聚焦第一个输入框；Esc 忽略；字段过多时限制高度内部滚动，
-  // 避免浮层无限向上膨胀遮挡整个消息流
+  // 新请求到达时清空上一轮填写缓存与错误，避免同名字段/密码回显串台
   useEffect(() => {
-    if (!request) return;
+    setValues({});
+    setError(null);
+    setMinimized(false);
+  }, [request]);
+
+  // 打开时聚焦第一个输入框；Esc 折叠收起（避免无入口恢复造成后端死等）；字段过多时内部滚动
+  useEffect(() => {
+    if (!request || minimized) return;
     const firstField = panelRef.current?.querySelector<HTMLInputElement>('input:not([type="hidden"])');
     firstField?.focus();
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        dismissRef.current();
+        setMinimized(true);
       }
     };
     document.addEventListener('keydown', handleKey);
     return () => document.removeEventListener('keydown', handleKey);
-  }, [request]);
+  }, [request, minimized]);
 
   if (!request) return null;
+
+  if (minimized) {
+    return (
+      <div className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-medium)] bg-[var(--surface-2)] px-3.5 py-2 text-xs">
+        <span className="truncate font-medium text-[var(--foreground)]">
+          AI 等待补充参数：{request.api_display_name || request.api_name}
+        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMinimized(false)}
+            className="rounded-lg bg-[var(--primary)] px-2.5 py-1 font-medium text-[var(--primary-foreground)] hover:opacity-90"
+          >
+            继续填写
+          </button>
+          <button
+            type="button"
+            onClick={onDismiss}
+            className="rounded-lg px-2 py-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-3)]"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,10 +112,10 @@ export const UserInputPanel = ({ request, onSubmit, onDismiss }: UserInputPanelP
         </div>
         <button
           type="button"
-          onClick={onDismiss}
+          onClick={() => setMinimized(true)}
           className="rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
         >
-          忽略
+          稍后填写
         </button>
       </div>
 

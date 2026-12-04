@@ -2,14 +2,22 @@ import React, { useMemo, useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Message } from '../../types';
 
+/** 时间轴上的一个「轮次」：一条 user 消息 + 它之后的第一条 assistant 消息。 */
+type TimelineRound = {
+  id: string;
+  index: number;
+  userMessage: Message | null;
+  aiMessage: Message | null;
+};
+
 export const ChatTimeline = ({ messages }: { messages: Message[] }) => {
-  const [hoveredRound, setHoveredRound] = useState<any>(null);
+  const [hoveredRound, setHoveredRound] = useState<TimelineRound | null>(null);
   const [tooltipTop, setTooltipTop] = useState(0);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   const rounds = useMemo(() => {
-    const r: Array<{ id: string; index: number; userMessage: Message | null; aiMessage: Message | null }> = [];
-    let currentRound: any = null;
+    const r: TimelineRound[] = [];
+    let currentRound: TimelineRound | null = null;
     
     messages.forEach((m) => {
       if (m.role === 'user') {
@@ -33,14 +41,14 @@ export const ChatTimeline = ({ messages }: { messages: Message[] }) => {
     : rounds;
   const hiddenRoundsCount = Math.max(0, rounds.length - visibleRounds.length);
 
-  const scrollToRound = (round: any) => {
+  const scrollToRound = (round: TimelineRound) => {
     const rowEl = document.getElementById(`msg-${round.id}`);
     if (rowEl) {
       rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   };
 
-  const showTooltipFor = (round: any, el: HTMLElement) => {
+  const showTooltipFor = (round: TimelineRound, el: HTMLElement) => {
     const wrapperRect = wrapperRef.current?.getBoundingClientRect();
     const dotRect = el.getBoundingClientRect();
     if (wrapperRect) {

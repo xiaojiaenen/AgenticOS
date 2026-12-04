@@ -31,6 +31,8 @@ interface SlideLivePreviewProps {
   sessionId: string | null;
   isStreaming: boolean;
   hasArtifact: boolean;
+  /** 有决策待用户确认时显示提示（PPT 计划确认期间 0 页，原来整个面板消失，用户看不到提示） */
+  hasPendingDecision?: boolean;
   /** 内嵌模式：铺满容器、去外层边框与宽度动画（侧栏标签用） */
   compact?: boolean;
 }
@@ -133,11 +135,15 @@ export const SlideLivePreview: React.FC<SlideLivePreviewProps> = ({
   sessionId,
   isStreaming,
   hasArtifact,
+  hasPendingDecision = false,
   compact = false,
 }) => {
   const { slides, refresh } = useSlideLiveData(sessionId, isStreaming, hasArtifact);
 
-  if (!isStreaming || slides.length === 0 || hasArtifact) return null;
+  // 决策期间 0 页是正常状态：面板必须保留并提示用户去聊天区确认，
+  // 否则用户盯着预览区看不到任何东西，300s 后超时 → PPT 生成失败。
+  if (!isStreaming || hasArtifact) return null;
+  if (slides.length === 0 && !hasPendingDecision) return null;
 
   const body = (
     <>
@@ -173,11 +179,23 @@ export const SlideLivePreview: React.FC<SlideLivePreviewProps> = ({
           onClick={() => void refresh()}
           className="ml-auto rounded-md p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
           title="刷新"
+          aria-label="刷新实时预览"
         >
           <RefreshCcw size={13} />
         </button>
       </div>
       <div className={cn('min-h-0 flex-1 overflow-y-auto', compact ? 'p-2.5' : 'p-4')}>
+        {hasPendingDecision && (
+          <div className="mb-3 rounded-lg border border-[var(--color-warning-500)]/60 bg-[var(--color-warning-50)] px-3 py-2 text-[11px] font-medium text-[var(--color-warning-700)] dark:border-[var(--color-warning-600)]/40 dark:bg-[var(--color-warning-700)]/10 dark:text-[var(--color-warning-200)]">
+            需要你确认页面规划才能继续生成 — 请到聊天区的确认卡片点「确认开始生成」。
+            {/* 2026-12-04 修正：原文案写「未确认将按默认同意继续」，与后端
+                实际行为**相反** —— 超时返回的是「未在规定时间内确认，请等待
+                用户回复」，不会默认同意（`decision_tools` 超时抛
+                InteractionTimeout，`ppt_tools` 据此返回等待提示）。
+                高价值操作（生成整套幻灯片）默认同意是危险的，文案必须如实说明。 */}
+            未确认时生成不会开始。
+          </div>
+        )}
         <SlideLiveList slides={slides} />
       </div>
     </>
@@ -189,11 +207,11 @@ export const SlideLivePreview: React.FC<SlideLivePreviewProps> = ({
 
   return (
     <motion.aside
-      initial={{ width: 0, opacity: 0 }}
-      animate={{ width: '32%', opacity: 1 }}
-      exit={{ width: 0, opacity: 0 }}
-      transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
-      className="relative z-20 flex h-full flex-col overflow-hidden border-l border-[var(--border-subtle)] bg-[var(--surface-1)]"
+      initial={{ x: 24, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      exit={{ x: 24, opacity: 0 }}
+      transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+      className="fixed inset-0 z-30 flex h-full w-full flex-col overflow-hidden border-l border-[var(--border-subtle)] bg-[var(--surface-1)] md:relative md:inset-auto md:z-20 md:w-[32%] md:shrink-0"
     >
       {body}
     </motion.aside>

@@ -106,7 +106,7 @@ export const DocSnapshotView: React.FC<{
               );
             }
             return (
-              <p key={index} className="mt-3 text-sm leading-relaxed text-zinc-700">
+              <p key={index} className="mt-3 text-sm leading-relaxed text-[var(--foreground)]">
                 {line.text}
               </p>
             );

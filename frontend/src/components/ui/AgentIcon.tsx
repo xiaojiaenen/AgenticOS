@@ -19,14 +19,14 @@ type IconComp = React.ComponentType<{ size?: number; className?: string; color?:
 
 /** 可选图标清单（新建智能体选择器用，带中文名便于搜索）。 */
 export const AGENT_ICON_CHOICES: { key: string; label: string; Icon: IconComp; tone: string }[] = [
-  { key: 'sparkles', label: '通用', Icon: Sparkles, tone: 'aos-tone-violet' },
+  { key: 'sparkles', label: '通用', Icon: Sparkles, tone: 'aos-tone-teal' },
   { key: 'presentation', label: '演示文稿', Icon: Presentation, tone: 'aos-tone-amber' },
   { key: 'globe', label: '网站', Icon: Globe, tone: 'aos-tone-sky' },
   { key: 'table', label: '表格', Icon: Table, tone: 'aos-tone-emerald' },
-  { key: 'mail', label: '邮件', Icon: Mail, tone: 'aos-tone-violet' },
+  { key: 'mail', label: '邮件', Icon: Mail, tone: 'aos-tone-teal' },
   { key: 'bot', label: '机器人', Icon: Bot, tone: 'aos-tone-slate' },
   { key: 'database', label: '数据', Icon: Database, tone: 'aos-tone-sky' },
-  { key: 'brain', label: '智能', Icon: Brain, tone: 'aos-tone-violet' },
+  { key: 'brain', label: '智能', Icon: Brain, tone: 'aos-tone-teal' },
   { key: 'code', label: '代码', Icon: Code, tone: 'aos-tone-slate' },
   { key: 'chart-bar', label: '图表', Icon: ChartBar, tone: 'aos-tone-emerald' },
   { key: 'chart-line', label: '趋势', Icon: ChartLine, tone: 'aos-tone-emerald' },
@@ -36,7 +36,7 @@ export const AGENT_ICON_CHOICES: { key: string; label: string; Icon: IconComp; t
   { key: 'shield', label: '安全', Icon: Shield, tone: 'aos-tone-emerald' },
   { key: 'rocket', label: '发布', Icon: Rocket, tone: 'aos-tone-amber' },
   { key: 'zap', label: '效率', Icon: Zap, tone: 'aos-tone-amber' },
-  { key: 'palette', label: '设计', Icon: Palette, tone: 'aos-tone-violet' },
+  { key: 'palette', label: '设计', Icon: Palette, tone: 'aos-tone-teal' },
   { key: 'book', label: '知识', Icon: BookOpen, tone: 'aos-tone-sky' },
 ];
 
