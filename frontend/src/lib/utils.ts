@@ -1,33 +1,20 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { copyText } from './copyText';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/**
+ * 复制文本到剪贴板（统一走 copyText：clipboard API 优先，失败降级 execCommand）。
+ *
+ * 旧实现用 `window.isSecureContext` 判断走哪条路，但内网 HTTP IP 下某些浏览器
+ * `navigator.clipboard` 存在却 writeText 失败、或 isSecureContext 判定不准，
+ * 导致复制静默失败。copyText 不依赖该判断：先试 API，任何失败都降级。
+ */
 export async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const textArea = document.createElement('textarea');
-      textArea.value = text;
-      textArea.style.position = 'fixed';
-      textArea.style.left = '-9999px';
-      textArea.style.opacity = '0';
-      document.body.appendChild(textArea);
-      textArea.focus();
-      textArea.select();
-      try {
-        document.execCommand('copy');
-      } finally {
-        document.body.removeChild(textArea);
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return copyText(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -81,4 +68,4 @@ export function ratio(value: number, total: number): number {
   return Math.max(0, Math.min(100, (value / total) * 100));
 }
 
-export const CHART_COLORS = ['#6366f1', '#0ea5e9', '#8b5cf6', '#10b981', '#f59e0b', '#f43f5e', '#14b8a6', '#ec4899'];
+export const CHART_COLORS = ['#6366f1', '#0ea5e9', '#14b8a6', '#10b981', '#f59e0b', '#f43f5e', '#14b8a6', '#0891b2'];

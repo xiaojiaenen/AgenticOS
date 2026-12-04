@@ -122,3 +122,12 @@ export async function registerWithCode(name: string, email: string, password: st
   setAuthSession(payload);
   return payload.user;
 }
+
+/** 平台登录模式（LDAP / 本地账号），用于决定哪些个人设置由用户自己配置。 */
+export async function getLoginMode(): Promise<{ mode: 'ldap' | 'local'; email_domain: string }> {
+  return apiFetch<{ mode: 'ldap' | 'local'; email_domain: string }>(
+    `${AUTH_ENDPOINT}/login-mode`,
+    {},
+    '获取登录模式失败',
+  );
+}

@@ -84,8 +84,46 @@ export function getAuthToken(): string | null {
   return readStorageValue(TOKEN_KEY);
 }
 
+/**
+ * 模块级缓存：raw string → 解析结果。
+ *
+ * 为什么需要（§5.3）：`getStoredUser()` 在渲染热路径上被反复调用
+ * （`canAccessAdminTab` 每次侧栏渲染、`usePermission` 的 snapshot、
+ * `useChatSessions` 的初始化）。每次都 `localStorage.getItem` + `JSON.parse`，
+ * 而 AppShell 在流式期间每帧重渲染。
+ *
+ * 用 **raw string 做缓存键**：写入时 localStorage 的值一定变，于是缓存自然
+ * 失效 —— 不需要额外的失效钩子，也不会读到陈旧数据。
+ */
+let _storedUserRaw: string | null | undefined;
+let _storedUserParsed: AuthUser | null = null;
+
 export function getStoredUser(): AuthUser | null {
-  return readJson<AuthUser>(readStorageValue(USER_KEY));
+  const raw = readStorageValue(USER_KEY);
+  if (raw === _storedUserRaw) return _storedUserParsed;
+  _storedUserRaw = raw;
+  _storedUserParsed = readJson<AuthUser>(raw);
+  return _storedUserParsed;
+}
+
+/** 清缓存（登出/测试用；正常路径靠 raw 比对自动失效）。 */
+export function invalidateStoredUserCache(): void {
+  _storedUserRaw = undefined;
+  _storedUserParsed = null;
+}
+
+/**
+ * 是否有某个细粒度权限点（同步版，供非 hook 场景如 useState 初始化 / 深链校验用）。
+ *
+ * 数据来自 /auth/me 下发的 permissions[]（后端已展开隐含关系，如 user:edit→user:view），
+ * 与后端 require_perm 同一口径。旧缓存无 permissions 时 fail-closed（拒绝），
+ * 重新登录后 /auth/me 会补齐。
+ * 响应式场景请用 usePermission().can()。
+ */
+export function hasPermissionPoint(point: string): boolean {
+  const user = getStoredUser();
+  if (!user) return false;
+  return user.permissions?.includes(point) ?? false;
 }
 
 export function isAuthenticated(): boolean {
@@ -184,5 +222,8 @@ export function clearAuthSession(): void {
   removeStorageValue(TOKEN_KEY);
   removeStorageValue(USER_KEY);
   removeStorageValue(ROLE_KEY);
+  // 缓存失效：上面读 user 时缓存了旧值，清完必须重置，
+  // 否则登出后 getStoredUser() 仍返回上一个用户（串号风险）。
+  invalidateStoredUserCache();
   notifyAuthChanged();
 }

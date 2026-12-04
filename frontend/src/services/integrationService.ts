@@ -10,6 +10,19 @@ export type CredentialField = {
   help_text?: string;
 };
 
+/** 后台管理员配置的凭据模板：字段列表（与 IntegrationSystemModal 保存结构一致）。 */
+export type CredentialTemplate = { fields: CredentialField[] };
+
+/**
+ * 凭据模板 → 可渲染字段数组。
+ * 后端预置（presets.py）与后台表单保存的都是 `{ fields: [...] }`，
+ * 这里只做一层防御性取值，空模板返回空数组（模态框显示「无需配置凭据」）。
+ */
+export function credentialFieldsOf(template: CredentialTemplate | null | undefined): CredentialField[] {
+  if (!template || !Array.isArray(template.fields)) return [];
+  return template.fields;
+}
+
 export type IntegrationSystem = {
   id: number;
   name: string;
@@ -17,7 +30,7 @@ export type IntegrationSystem = {
   category: string;
   base_url: string;
   auth_type: string;
-  credential_template: Record<string, CredentialField>;
+  credential_template: CredentialTemplate;
   oauth_auth_url: string | null;
   oauth_token_url: string | null;
   oauth_scope: string | null;
@@ -34,6 +47,7 @@ export type IntegrationSystem = {
   login_inject_mode: string | null;
   login_inject_header_name: string | null;
   published: boolean;
+  visibility: "public" | "private";
   headers: Record<string, string>;
   advanced_auth: Record<string, any>;
   enabled: boolean;
@@ -103,7 +117,7 @@ export type IntegrationSystemPayload = {
   description: string;
   base_url: string;
   auth_type: string;
-  credential_template: Record<string, CredentialField>;
+  credential_template: CredentialTemplate;
   oauth_client_id?: string;
   oauth_client_secret?: string;
   oauth_auth_url?: string;
@@ -122,6 +136,7 @@ export type IntegrationSystemPayload = {
   login_inject_mode?: string;
   login_inject_header_name?: string;
   published: boolean;
+  visibility?: "public" | "private";
   headers: Record<string, string>;
   advanced_auth?: Record<string, any>;
   default_credential_data?: Record<string, string> | null;
@@ -141,12 +156,6 @@ const USER_ENDPOINT = `${API_BASE_URL}/api/v1/integrations`;
 export async function listSystems(): Promise<{ items: IntegrationSystem[] }> {
   return apiFetch(
           ADMIN_ENDPOINT,
-          { }
-        );}
-
-export async function getSystem(systemId: number): Promise<IntegrationSystem> {
-  return apiFetch(
-          `${ADMIN_ENDPOINT}/${systemId}`,
           { }
         );}
 
@@ -236,6 +245,13 @@ export async function listIntegrations(): Promise<{ items: IntegrationSystem[] }
           { }
         );}
 
+/** 集成详情：返回最新的 credential_template，用于用户侧凭据配置表单。 */
+export async function getIntegration(systemId: number): Promise<IntegrationSystem> {
+  return apiFetch(
+          `${USER_ENDPOINT}/${systemId}`,
+          { }
+        );}
+
 export async function connectIntegration(systemId: number, credentialData: Record<string, string>): Promise<UserConnection> {
   return apiFetch(
           `${USER_ENDPOINT}/${systemId}/connect`,
@@ -250,12 +266,6 @@ export async function disconnectIntegration(systemId: number): Promise<void> {
   await apiFetch<unknown>(
           `${USER_ENDPOINT}/${systemId}/disconnect`,
           { method: "DELETE" }
-        );}
-
-export async function getConnectionStatus(systemId: number): Promise<UserConnection> {
-  return apiFetch(
-          `${USER_ENDPOINT}/${systemId}/status`,
-          { }
         );}
 
 export async function listMyConnections(): Promise<{ items: UserConnection[] }> {

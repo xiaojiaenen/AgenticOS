@@ -17,7 +17,7 @@ import {
 } from '../services/agentService';
 import { AgentProfile } from '../services/agentProfileService';
 import { uploadFiles } from '../services/fileService';
-import { useFileUploadStore } from '@/features/island/uploadStore';
+import { useActivityNoticeStore, useFileUploadStore } from '@/stores/activityStores';
 import { MODE_SYSTEM_PROMPTS } from '../constants/modePrompts';
 import { UserDecision, normalizeDecision } from '../components/chat/DecisionPanel';
 import { useChatStore } from '../stores/chatStore';
@@ -29,12 +29,50 @@ import { syncTextBlocks, syncReasoningBlocks, syncToolBlocks } from '../lib/mess
 // extracted helpers
 // ---------------------------------------------------------------------------
 
-function buildAttachments(files: File[], collectedUrls?: string[]): Attachment[] {
-  return files.map((file) => {
-    const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : '';
-    if (url && collectedUrls) collectedUrls.push(url);
-    return { name: file.name, type: file.type, url };
+/**
+ * 把「已上传的文件」转成消息附件。
+ *
+ * **不再用 `URL.createObjectURL`**（2026-12-04）：blob URL 的生命周期绑在
+ * 创建它的页面实例上，此前只在组件卸载时统一 revoke。用户切走页面再回来、
+ * 或刷新后从 localStorage 恢复消息时，blob 已失效而消息里还留着它 →
+ * 图片裂开。改成服务端 URL：由 `/sessions/{sid}/uploads/{filename}` 按会话
+ * 归属鉴权读盘，刷新/重挂载都能正常显示。
+ *
+ * 上传结果里的 `filename` 是服务端存储名（带 id 前缀），`name` 保留用户
+ * 原始文件名用于展示。
+ */
+function buildAttachments(
+  uploaded: { filename: string; file_path: string; rel_path?: string | null }[],
+  originalNames: string[],
+  sessionId: string,
+): Attachment[] {
+  return uploaded.map((r, index) => {
+    const original = originalNames[index] ?? r.filename;
+    const mime = guessMime(original);
+    return {
+      name: original,
+      type: mime,
+      // 非图片不需要预览，留空避免无意义的网络请求
+      url: mime.startsWith('image/')
+        ? `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(r.filename)}`
+        : '',
+    };
   });
+}
+
+/** 按扩展名猜 MIME（前端不读 File 对象了，只能从文件名推）。 */
+function guessMime(filename: string): string {
+  const ext = filename.toLowerCase().split('.').pop() ?? '';
+  const map: Record<string, string> = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    svg: 'image/svg+xml',
+    bmp: 'image/bmp',
+  };
+  return map[ext] ?? 'application/octet-stream';
 }
 
 /** 本轮「停止」后收尾会话消息：拒绝悬挂审批 + 给空气泡补占位文字。
@@ -96,16 +134,22 @@ async function prepareUploadedFiles(
   files: File[],
   onStatus: (label: string) => void,
   sessionId?: string | null,
+  signal?: AbortSignal,
+  onAbort?: () => void,
 ): Promise<{ filename: string; file_path: string; rel_path?: string | null }[]> {
   onStatus('正在上传文件');
-  // 上传岛：真实字节进度（XHR onprogress），多文件聚合
+  // 上传进度条：真实字节进度（XHR onprogress），多文件聚合，支持中止
   const uploadStore = useFileUploadStore.getState();
-  uploadStore.begin(files.map((f) => ({ name: f.name, total: f.size })));
+  uploadStore.begin(
+    files.map((f) => ({ name: f.name, total: f.size })),
+    onAbort,
+  );
   try {
     const results = await uploadFiles(
       files,
       (index, fraction) => uploadStore.setProgress(index, fraction),
       sessionId,
+      signal,
     );
     // rel_path 必须透传：作用域文件工具只接受工作区相对路径，
     // 丢了它模型拿到的就是容器绝对路径，file_to_md 等全部失败。
@@ -128,8 +172,6 @@ interface UseChatStreamDeps {
   visualStyle?: string;
   /** 会话级审批模式 */
   approvalMode: 'ask' | 'auto' | 'full';
-  /** 计划模式 */
-  planMode: boolean;
   selectedAgentProfileId: number | null;
   selectedAgent: AgentProfile | null;
   setSessions: React.Dispatch<React.SetStateAction<Session[]>>;
@@ -162,6 +204,31 @@ function mergeOrderedBlocks(
   return { blocks };
 }
 
+/**
+ * 跨组件实例存活的流控制器（模块级单例）。
+ *
+ * Chat 页面在用户切到别的路由时会卸载，但 AI 回复不该因此中断：
+ * 数据写的是全局 zustand（sessions / runStatus 都在 store），只要流继续跑，
+ * 切回来就能看到完整结果。把 abort 控制器/活跃流集合放到模块级，
+ * 新挂载的 Chat 能继续控制这些后台流（停止按钮仍有效）。
+ */
+const globalAbortControllers = new Map<string, AbortController>();
+const globalActiveStreamSessionIds = new Set<string>();
+const globalUserStoppedSessionIds = new Set<string>();
+
+/** 仅供测试隔离：清空模块级流状态（生产代码不要调用）。 */
+export function _resetGlobalStreamStateForTest(): void {
+  for (const controller of globalAbortControllers.values()) controller.abort();
+  globalAbortControllers.clear();
+  globalActiveStreamSessionIds.clear();
+  globalUserStoppedSessionIds.clear();
+  try {
+    useChatStore.getState().setActiveStreamIds(new Set());
+  } catch {
+    /* store 尚未初始化 */
+  }
+}
+
 export function useChatStream({
   sessions,
   currentSessionId,
@@ -169,7 +236,6 @@ export function useChatStream({
   chatMode,
   visualStyle = '',
   approvalMode,
-  planMode,
   selectedAgentProfileId,
   selectedAgent,
   setSessions,
@@ -200,12 +266,14 @@ export function useChatStream({
   const setRunStatus = useChatStore((s) => s.setRunStatus);
 
   // 按会话管理 AbortController：**切换会话不能 abort 正在跑的那一轮**。
-  // 之前是单个 ref，切到别的会话就把上一轮的流掐断 —— 后端收到
-  // CancelledError，整轮 LLM 生成作废，用户切回来只剩半截回复。
-  // 只有「停止」按钮与组件卸载才允许 abort。
-  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  // ref 指向模块级单例：Chat 切页卸载后流继续跑，重新挂载仍能控制后台流。
+  // 只有「停止」按钮才允许 abort —— 组件卸载不再中断（用户要求切页回来继续流式）。
+  const abortControllersRef = useRef<Map<string, AbortController>>(globalAbortControllers);
   // 当前活跃流对应的会话 ID 集合（含后端重命名前后的 ID）
-  const activeStreamSessionIdsRef = useRef<Set<string>>(new Set());
+  const activeStreamSessionIdsRef = useRef<Set<string>>(globalActiveStreamSessionIds);
+  // 用户主动点「停止」的会话：收尾时不再误报「连接意外中断」
+  // （中断是预期结果，只有非用户触发的 interrupted 才是真的网络问题）。
+  const userStoppedSessionsRef = useRef<Set<string>>(globalUserStoppedSessionIds);
   // 把「正在流式」的会话集合投影到全局 store：侧栏呼吸点 / 浏览器标题等
   // 环境感知 UI 消费。ref 负责同步读写（事件回调里要即时），store 只做投影。
   const setActiveStreamIds = useChatStore((s) => s.setActiveStreamIds);
@@ -219,15 +287,34 @@ export function useChatStream({
   useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
-  // 本轮创建的附件 blob URL：预览（消息气泡内的 <img>）直接使用该 URL，
-  // 因此不在流结束后立即 revoke（消息在整个页面生命周期内展示，提前 revoke 会导致切回会话后图片失效），
-  // 统一在卸载时释放，避免页面长期使用过程中的泄漏
-  const attachmentUrlsRef = useRef<string[]>([]);
 
-  // ── 流式 Delta 批量更新：合并高频 token 到每帧一次 setSessions ──
-  const latestDeltaRef = useRef<{ fullText: string; isPpt: boolean } | null>(null);
-  const latestReasoningRef = useRef<string | null>(null);
-  const deltaFlushRaf = useRef<number | null>(null);
+  // 组件卸载：abort 本 hook 实例发起的所有在途请求。
+  //
+  // 为什么需要（2026-12-04）：上面的「切换会话不打断流」只覆盖**会话切换**，
+  // 但组件真正卸载（离开 /chat 页面、登出）时在途请求必须清理 ——
+  // 否则 fetch 连接与 SSE 读循环会挂到页面生命周期之外，白白占着
+  // 后端并发槽位，且回调里 setState 会作用到已卸载的组件上。
+  //
+  // 只 abort 本实例登记的 controller：模块级 `globalAbortControllers` 里
+  // 可能还有其它页面实例（或后台）发起的流，不该被这个页面卸载连带杀掉。
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      for (const controller of controllers.values()) {
+        try {
+          controller.abort();
+        } catch {
+          /* 已 abort / 已释放：忽略 */
+        }
+      }
+      // **不要 clear()**：`abortControllersRef` 直接引用模块级的
+      // `globalAbortControllers`（多实例/多标签页共享），清空会把
+      // 其它实例仍在跑的流一起抹掉，后续实例也再也找不到自己的 controller。
+      // abort 已经让它们终止，条目由各自的收尾逻辑（finally）删除。
+    };
+  }, []);
+  // 流式 Delta 批量更新：每轮流内部自带节流槽位（见 handleSend），
+  // 不共享模块级 ref，多会话并发绝不串台。
 
   // A2UI 提交排队：界面在流式过程中就能点，此时不能并发起新 run
   // （同会话后端有锁，两条流还会互相覆盖同一条助手消息）。
@@ -238,18 +325,6 @@ export function useChatStream({
   >(null);
   /** 当前是否处于流式状态（供 handleSend 的守卫读取，避免闭包读到旧值）。 */
   const isLoadingRef = useRef(false);
-
-  // Cleanup rAF + 撤销本轮创建的附件 blob URL + abort 未完成请求 on unmount
-  useEffect(() => () => {
-    if (deltaFlushRaf.current != null) cancelAnimationFrame(deltaFlushRaf.current);
-    // 组件真正卸载才断开所有流（切会话不在此列）
-    for (const controller of abortControllersRef.current.values()) controller.abort();
-    abortControllersRef.current.clear();
-    for (const url of attachmentUrlsRef.current) {
-      URL.revokeObjectURL(url);
-    }
-    attachmentUrlsRef.current = [];
-  }, []);
 
   // 切换会话：**不打断任何正在运行的流**。
   //
@@ -269,10 +344,14 @@ export function useChatStream({
     });
   }, [currentSessionId]);
 
-  // isLoading：按会话隔离 — 仅当前会话处于加载中时为 true
+  // isLoading：按会话隔离 — 当前会话有活跃流时为 true。
+  // 除组件内 loadingSessionId 外，还看 zustand 的 activeStreamIds：
+  // 用户切走页面时 Chat 卸载、loadingSessionId 丢失，但后台流仍在跑且
+  // 已投影到 store；切回来时靠 store 恢复加载态，不会出现"流在跑却显示空闲"。
   const isLoading =
-    loadingSessionId !== null &&
-    (currentSessionId === null || currentSessionId === loadingSessionId || activeStreamSessionIdsRef.current.has(currentSessionId));
+    (loadingSessionId !== null &&
+      (currentSessionId === null || currentSessionId === loadingSessionId)) ||
+    (currentSessionId !== null && activeStreamIds.has(currentSessionId));
 
   // handleSend 会闭包捕获 isLoading，而排队 flush 用的可能是**上一帧**的
   // handleSend（effect 执行顺序早于 ref 更新 effect）。上一帧 isLoading 还是
@@ -318,7 +397,10 @@ export function useChatStream({
         }
       }
       const stoppedSet = new Set(stoppedKeys.length > 0 ? stoppedKeys : [stopKey]);
-      for (const key of stoppedSet) active.delete(key);
+      for (const key of stoppedSet) {
+        active.delete(key);
+        userStoppedSessionsRef.current.add(key);
+      }
       setActiveStreamIds(new Set(active));
 
       // 停在本轮待审批 / 待决策状态时，把悬挂状态清掉：
@@ -336,7 +418,7 @@ export function useChatStream({
       setLoadingSessionId((prev) => (prev !== null && stoppedSet.has(prev) ? null : prev));
     }
     setRunStatus({ phase: 'done', label: '正在停止请求' });
-  }, [loadingSessionId, currentSessionId, setSessions, setPendingDecisions, setActiveStreamIds]);
+  }, [loadingSessionId, currentSessionId, setSessions, setPendingDecisions, setActiveStreamIds, setRunStatus]);
 
   const handleApprovalDecision = useCallback(
     async (
@@ -419,7 +501,7 @@ export function useChatStream({
       }
       return true;
     },
-    [setSessions, currentSessionId],
+    [setSessions, currentSessionId, setError],
   );
 
   const handleSend = useCallback(
@@ -435,13 +517,21 @@ export function useChatStream({
      * 用户在这个窗口里填表、点提交时 isLoading 还是 true ——
      * 之前统一走 composer 路径，被守卫静默 return false，
      * 表现就是「点了提交按钮完全没反应」，连报错都没有。
+     * ``options.newSession``：强制开启一个新会话，忽略当前选中/恢复的旧会话。
+     * 首页「开始执行」必须带这个标记 —— 否则刷新页面后 store 里恢复的
+     * 旧 currentSessionId 会把新消息追加进老对话（连首页新选的智能体也
+     * 被写进老会话，用户看到的就是「改了智能体，老对话跟着变」）。
      */
     async (
       text: string,
       files?: File[],
       source: 'composer' | 'a2ui' = 'composer',
+      options?: { newSession?: boolean },
     ): Promise<boolean> => {
       if (!text.trim() && (!files || files.length === 0)) return false;
+      const forceNewSession = options?.newSession === true;
+      // 本轮实际写入的会话：强制新会话时视为 null（后续走新建分支）
+      const targetSessionId = forceNewSession ? null : currentSessionId;
       const streaming = isLoadingRef.current;
       if (source === 'composer' && streaming) return false;
       if (source === 'a2ui' && streaming) {
@@ -457,6 +547,11 @@ export function useChatStream({
         pendingA2uiRef.current.push({ text: text.trim(), files });
         const a2uiKey = currentSessionId ?? loadingSessionId;
         if (a2uiKey) {
+          // P1-27：这次 abort 是**程序主动**的（用户点了 A2UI 界面上的提交），
+          // 必须在 userStopped 集合里登记，否则收尾逻辑会把它当成
+          // 「连接意外中断」弹错误提示 —— 用户每提交一次表单就被吓一次。
+          // 与「停止」按钮走同一套登记语义（见 handleStopGeneration）。
+          userStoppedSessionsRef.current.add(a2uiKey);
           abortControllersRef.current.get(a2uiKey)?.abort();
           abortControllersRef.current.delete(a2uiKey);
           activeStreamSessionIdsRef.current.delete(a2uiKey);
@@ -469,9 +564,19 @@ export function useChatStream({
       setPendingDecisions([]);
 
       const currentText = text.trim();
-      let userMessage: Message | null = null;
-      let targetId: string | null = null;
-      let assistantMessageId: string | null = null;
+      const userMessage: Message = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        role: 'user',
+        text: currentText,
+        // 附件在**上传完成后**回填（见下方 buildAttachments 调用）：
+        // 预览 URL 要用服务端存储名，而存储名只有上传成功才有。
+        attachments: undefined,
+      };
+      const history = sessionsRef.current.find((s) => s.id === targetSessionId)?.messages || [];
+      let resolvedSessionId: string = targetSessionId || userMessage.id;
+      const getSid = () => resolvedSessionId;
+      const assistantMessageId = `${userMessage.id}-assistant`;
+
       let hasStreamedContent = false;
       let hasAssistantActivity = false;
       let receivedPptArtifact: AgentPptArtifact | undefined;
@@ -479,39 +584,119 @@ export function useChatStream({
       let receivedSheetArtifact: AgentSheetArtifact | undefined;
       let receivedDocumentArtifact: AgentDocumentArtifact | undefined;
       const abortController = new AbortController();
-      // 先按请求会话登记（targetId 可能在流中被后端重命名，见下方 rename 处理）
-      const initialStreamKey = currentSessionId ?? `pending-${Date.now()}`;
-      abortControllersRef.current.set(initialStreamKey, abortController);
+
+      // 本轮流局部节流槽位（不共享全局 ref，多会话并发绝不串台）
+      let pendingDelta: { fullText: string; isPpt: boolean } | null = null;
+      let pendingReasoning: string | null = null;
+      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      // 上一次真正落屏的时间：首包（或停顿后的下一包）立即渲染，
+      // 连续 token 则限制在约 12 fps —— Markdown 重解析很贵，逐帧渲染会
+      // 把主线程压满，表现成「SSE 早就到了，界面却迟迟不动」。
+      let lastFlushAt = 0;
+      const MIN_FLUSH_INTERVAL_MS = 80;
+
+      const flushStreamUpdates = () => {
+        if (streamFlushTimer !== null) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+        const delta = pendingDelta;
+        const reasoning = pendingReasoning;
+        if (!delta && reasoning == null) return;
+        pendingDelta = null;
+        pendingReasoning = null;
+        lastFlushAt = performance.now();
+        const activeSid = getSid();
+        setSessions((prev) =>
+          prev.map((session) =>
+            session.id === activeSid
+              ? {
+                  ...session,
+                  updatedAt: Date.now(),
+                  messages: session.messages.map((message) =>
+                    message.id === assistantMessageId
+                      ? {
+                          ...message,
+                          ...(delta ? { text: delta.fullText } : {}),
+                          ...(mergeOrderedBlocks(message, delta, reasoning)),
+                          ...(delta?.isPpt
+                            ? {
+                                pptArtifact:
+                                  message.pptArtifact?.status === 'ready' || receivedPptArtifact
+                                    ? message.pptArtifact?.status === 'ready'
+                                      ? message.pptArtifact
+                                      : {
+                                          status: 'ready' as const,
+                                          artifactId: receivedPptArtifact!.artifact_id,
+                                        }
+                                    : { status: 'generating' as const },
+                              }
+                            : {}),
+                          ...(reasoning != null ? { reasoningText: reasoning } : {}),
+                        }
+                      : message,
+                  ),
+                }
+              : session,
+          ),
+        );
+      };
+
+      const scheduleStreamFlush = () => {
+        if (streamFlushTimer !== null) return;
+        const wait = Math.max(0, MIN_FLUSH_INTERVAL_MS - (performance.now() - lastFlushAt));
+        if (wait === 0) {
+          // 距上次渲染已经足够久（首包 / 思考停顿后恢复）：立刻落屏，
+          // 不让用户先盯着空气泡等一个节流窗口。
+          flushStreamUpdates();
+          return;
+        }
+        streamFlushTimer = setTimeout(() => {
+          streamFlushTimer = null;
+          flushStreamUpdates();
+        }, wait);
+      };
+
+      // 先登记 abortController、loading 锁与活跃集合（上传大文件期间即可防重提交与点「停止」）
+      abortControllersRef.current.set(resolvedSessionId, abortController);
+      activeStreamSessionIdsRef.current.add(resolvedSessionId);
+      syncActiveStreams();
+      setLoadingSessionId(resolvedSessionId);
 
       try {
-        const attachments = files ? buildAttachments(files, attachmentUrlsRef.current) : [];
-
-        // id 保留可解析的时间戳前缀（ChatMessage 用 parseInt(message.id) 推时间戳，
-        // parseInt 在 '-' 处截断；backend-N 前缀判断不受影响），随机后缀避免同毫秒碰撞。
-        // 必须在上传之前确定 targetId：新会话时后端还没有分配 session_id，
-        // 这里客户端生成的 id 就是本轮 sendMessageStream 的 sessionId，上传带上它
-        // 才能落到同一个会话工作区并返回 rel_path（否则文档工具读到绝对路径报错）。
-        userMessage = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          role: 'user',
-          text: currentText,
-          attachments: attachments.length > 0 ? attachments : undefined,
-        };
-
-        const history = sessionsRef.current.find((s) => s.id === currentSessionId)?.messages || [];
-        targetId = currentSessionId || userMessage.id;
-        assistantMessageId = `${userMessage.id}-assistant`;
-
         const uploadedFiles = files && files.length > 0
           ? await prepareUploadedFiles(
-            files,
-            (label) => setRunStatus({ phase: 'thinking', label }),
-            targetId,
-          )
+              files,
+              (label) => setRunStatus({ phase: 'thinking', label }),
+              resolvedSessionId,
+              abortController.signal,
+              () => handleStopGeneration(),
+            )
           : [];
 
+        // 上传成功 → 用服务端 URL 回填消息附件（刷新/重挂载都能显示）。
+        if (uploadedFiles.length > 0) {
+          const builtAttachments = buildAttachments(
+            uploadedFiles,
+            files!.map((f) => f.name),
+            resolvedSessionId,
+          );
+          userMessage.attachments = builtAttachments;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === resolvedSessionId
+                ? {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.id === userMessage.id ? { ...m, attachments: builtAttachments } : m,
+                    ),
+                  }
+                : s,
+            ),
+          );
+        }
+
         queueMicrotask(() => {
-          setLoadingSessionId(targetId);
           const isPpt = chatMode === 'ppt';
           const isWebsite = chatMode === 'website';
           setRunStatus({
@@ -519,23 +704,22 @@ export function useChatStream({
             label: isPpt ? '正在生成 PPT 内容与版式' : '大模型正在思考',
           });
           setInputValue('');
+          const activeSid = getSid();
           setSessions((prev) => {
             const assistantMessage: Message = {
-              id: assistantMessageId!,
+              id: assistantMessageId,
               role: 'model',
               text: '',
-              // 显式带时间：ChatMessage 不再从 id 里抠（历史消息 id 是
-              // "backend-0"，抠出来是 NaN，刷新后时间会整块消失）
               createdAt: new Date().toISOString(),
               pptArtifact: isPpt ? { status: 'generating', mode: 'ppt' as const } : undefined,
               websiteArtifact: isWebsite ? { status: 'generating' } : undefined,
             };
 
-            if (!currentSessionId) {
+            if (!targetSessionId) {
               const newSession: Session = {
-                id: targetId!,
+                id: activeSid,
                 title: currentText.slice(0, 20) + (currentText.length > 20 ? '...' : ''),
-                messages: [userMessage!, assistantMessage],
+                messages: [userMessage, assistantMessage],
                 updatedAt: Date.now(),
                 mode: chatMode,
                 agentProfileId: selectedAgentProfileId,
@@ -544,21 +728,18 @@ export function useChatStream({
               return [newSession, ...prev];
             }
             return prev.map((s) =>
-              s.id === currentSessionId
-                ? { ...s, messages: [...s.messages, userMessage!, assistantMessage], updatedAt: Date.now() }
+              s.id === targetSessionId
+                ? { ...s, messages: [...s.messages, userMessage, assistantMessage], updatedAt: Date.now() }
                 : s,
             );
           });
 
-          if (!currentSessionId) {
-            setCurrentSessionId(targetId);
+          if (!targetSessionId) {
+            setCurrentSessionId(activeSid);
           }
         });
 
-        // 等一帧让界面先渲染消息（乐观更新落屏）再发起请求。
-        // 注意 rAF 在后台/被遮挡的标签页会饿死（浏览器暂停合成帧）——
-        // 只等 rAF 会把整轮流卡死在发送前（表现：一直"正在思考"、连请求
-        // 都没发出）。350ms 兜底保证任何窗口状态下发送都能落地。
+        // 等一帧让界面先渲染消息（乐观更新落屏）再发起请求，350ms 兜底防后台标签页 rAF 饿死。
         await new Promise<void>((resolve) => {
           let settled = false;
           const done = () => {
@@ -574,30 +755,27 @@ export function useChatStream({
           }, 350);
         });
 
-        // 注册活跃流会话（含可能的后端重命名）
-        if (targetId) {
-          activeStreamSessionIdsRef.current.add(targetId);
-          syncActiveStreams();
-        }
-
-        const stateSessionIdForInput = () => targetId ?? currentSessionId ?? null;
+        const stateSessionIdForInput = () => getSid() ?? targetSessionId ?? null;
         const response = await sendMessageStream(currentText, {
-          sessionId: targetId,
+          sessionId: getSid(),
           systemPrompt:
-            currentSession || selectedAgentProfileId ? undefined : MODE_SYSTEM_PROMPTS[chatMode],
+            (forceNewSession ? null : currentSession) || selectedAgentProfileId
+              ? undefined
+              : MODE_SYSTEM_PROMPTS[chatMode],
           responseMode: chatMode,
           visualStyle: visualStyle || undefined,
           agentProfileId: selectedAgentProfileId,
           approvalMode,
-          planMode,
           files: uploadedFiles.length > 0 ? uploadedFiles : undefined,
           signal: abortController.signal,
           onSessionState: (state) => {
-            applySessionState(targetId!, state);
-            // 后端可能重命名 session_id：登记到活跃集合，并把 abort controller
-            // 的 key 同步到新 ID —— 否则「停止」按新 ID 找不到 controller，
-            // 切会话后的按会话 abort 也会失效。
+            const prevSid = getSid();
+            applySessionState(prevSid, state);
             if (state.session_id) {
+              if (state.session_id !== prevSid) {
+                resolvedSessionId = state.session_id;
+                setLoadingSessionId((prev) => (prev === prevSid ? state.session_id : prev));
+              }
               activeStreamSessionIdsRef.current.add(state.session_id);
               syncActiveStreams();
               if (!abortControllersRef.current.has(state.session_id)) {
@@ -619,6 +797,7 @@ export function useChatStream({
           },
           onPptArtifact: (pptArtifact) => {
             receivedPptArtifact = pptArtifact;
+            const activeSid = getSid();
             const pptLanguage = 'ppt' as const;
             const nextArtifact: Artifact = {
               language: pptLanguage,
@@ -627,15 +806,12 @@ export function useChatStream({
               title: pptArtifact.title,
               slideCount: pptArtifact.slide_count,
               theme: pptArtifact.theme,
-              // sessionId 必须带上：面板里的「公开到作品库」按钮以
-              // `artifactId && sessionId` 为渲染条件（发布接口需要会话归属
-              // 校验）。漏了它按钮会凭空消失，用户以为没有发布功能。
-              sessionId: pptArtifact.session_id || targetId || undefined,
+              sessionId: pptArtifact.session_id || activeSid || undefined,
             };
             setArtifact(nextArtifact);
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       updatedAt: Date.now(),
@@ -643,7 +819,6 @@ export function useChatStream({
                         message.id === assistantMessageId
                           ? {
                               ...message,
-                              // 消息快照映射统一走 artifactSnapshots（与回源挂载同一份）
                               pptArtifact: pptMessageArtifact(pptArtifact),
                             }
                           : message,
@@ -653,13 +828,11 @@ export function useChatStream({
               ),
             );
           },
-          // A2UI 声明式界面：累积消息序列写进这条助手消息。
-          // 每条 a2ui 事件都可能只带一部分消息（先 createSurface 再补组件），
-          // 所以按序追加，交给渲染器的 MessageProcessor 顺序消费。
           onChartMessages: (charts) => {
+            const activeSid = getSid();
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       updatedAt: Date.now(),
@@ -674,9 +847,10 @@ export function useChatStream({
             );
           },
           onA2uiMessages: (messages) => {
+            const activeSid = getSid();
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       updatedAt: Date.now(),
@@ -691,7 +865,7 @@ export function useChatStream({
             );
           },
           onDocumentArtifact: (docArtifact) => {
-            if (docArtifact.session_id && docArtifact.session_id !== targetId) return;
+            if (docArtifact.session_id && docArtifact.session_id !== getSid()) return;
             receivedDocumentArtifact = docArtifact;
             setArtifact({
               language: 'document',
@@ -703,7 +877,7 @@ export function useChatStream({
             });
           },
           onSheetArtifact: (wsArtifact) => {
-            if (wsArtifact.session_id && wsArtifact.session_id !== targetId) return;
+            if (wsArtifact.session_id && wsArtifact.session_id !== getSid()) return;
             receivedSheetArtifact = wsArtifact;
             setArtifact({
               language: 'spreadsheet',
@@ -712,22 +886,13 @@ export function useChatStream({
               snapshot: wsArtifact.snapshot,
               sheetNames: wsArtifact.sheet_names ?? [],
               sheetCount: wsArtifact.sheet_count ?? 0,
-              // 必须带上 version：版本条依赖 currentReference 变化来重新拉列表，
-              // 缺了它同一会话里出新版本也不会刷新
               version: wsArtifact.version,
             });
           },
           onWebsiteArtifact: (wsArtifact) => {
-            if (wsArtifact.session_id && wsArtifact.session_id !== targetId) return;
+            const activeSid = getSid();
+            if (wsArtifact.session_id && wsArtifact.session_id !== activeSid) return;
             receivedWebsiteArtifact = wsArtifact;
-            // 刻意**不**把 wsArtifact.preview_url 带进 artifact：预览令牌只有
-            // 15 分钟 TTL，存进内存后用户切走再切回（或点「重新打开产物」）
-            // 时早已过期，iframe 会直接渲染 403 错误页。首帧走 preview_html
-            // 内联 srcDoc（自包含、永不过期）；带签名的实时 URL 只在两个入口
-            // 现用现签：「刷新」/会话恢复（GET /sessions/{id}/artifacts 每次都
-            // 签新 token）和「重新打开产物」按钮（ChatMainArea 会先调
-            // issueWebsitePreviewUrl 现签再打开）。切勿把这里的旧 token 复用进
-            // 内存态 artifact。
             const nextArtifact: Artifact = {
               language: 'website',
               artifactId: wsArtifact.artifact_id,
@@ -740,7 +905,7 @@ export function useChatStream({
             setArtifact(nextArtifact);
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       updatedAt: Date.now(),
@@ -748,8 +913,6 @@ export function useChatStream({
                         message.id === assistantMessageId
                           ? {
                               ...message,
-                              // 流式路径不落 previewUrl（令牌 15 分钟 TTL，见上）；
-                              // 快照映射统一走 artifactSnapshots（与回源挂载同一份）
                               websiteArtifact: websiteMessageArtifact(wsArtifact),
                             }
                           : message,
@@ -774,91 +937,21 @@ export function useChatStream({
                 ? prev
                 : { phase: 'streaming', label: '大模型正在输出' },
             );
-            // 批量更新：存储最新值，rAF 合并到每帧一次 setSessions
-            latestDeltaRef.current = { fullText, isPpt: chatMode === 'ppt' };
-            if (deltaFlushRaf.current == null) {
-              deltaFlushRaf.current = requestAnimationFrame(() => {
-                deltaFlushRaf.current = null;
-                const delta = latestDeltaRef.current;
-                const reasoning = latestReasoningRef.current;
-                if (!delta && !reasoning) return;
-                setSessions((prev) =>
-                  prev.map((session) =>
-                    session.id === targetId
-                      ? {
-                          ...session,
-                          updatedAt: Date.now(),
-                          messages: session.messages.map((message) =>
-                            message.id === assistantMessageId
-                              ? {
-                                  ...message,
-                                  ...(delta ? { text: delta.fullText } : {}),
-                                  ...(mergeOrderedBlocks(message, delta, reasoning)),
-                                  ...(delta?.isPpt ? {
-                                    pptArtifact:
-                                      message.pptArtifact?.status === 'ready' || receivedPptArtifact
-                                        ? (message.pptArtifact?.status === 'ready' ? message.pptArtifact : { status: 'ready' as const, artifactId: receivedPptArtifact!.artifact_id })
-                                        : { status: 'generating' as const },
-                                  } : {}),
-                                  ...(reasoning != null ? { reasoningText: reasoning } : {}),
-                                }
-                              : message,
-                          ),
-                        }
-                      : session,
-                  ),
-                );
-                latestDeltaRef.current = null;
-                latestReasoningRef.current = null;
-              });
-            }
+            pendingDelta = { fullText, isPpt: chatMode === 'ppt' };
+            scheduleStreamFlush();
           },
           onReasoningDelta: (_, fullReasoning) => {
             hasAssistantActivity = true;
-            // 批量更新：存储最新 reasoning，与 delta 共享同一个 rAF flush
-            latestReasoningRef.current = fullReasoning;
-            if (deltaFlushRaf.current == null) {
-              deltaFlushRaf.current = requestAnimationFrame(() => {
-                deltaFlushRaf.current = null;
-                const delta = latestDeltaRef.current;
-                const reasoning = latestReasoningRef.current;
-                if (!delta && !reasoning) return;
-                setSessions((prev) =>
-                  prev.map((session) =>
-                    session.id === targetId
-                      ? {
-                          ...session,
-                          updatedAt: Date.now(),
-                          messages: session.messages.map((message) =>
-                            message.id === assistantMessageId
-                              ? {
-                                  ...message,
-                                  ...(delta ? { text: delta.fullText } : {}),
-                                  ...(mergeOrderedBlocks(message, delta, reasoning)),
-                                  ...(delta?.isPpt ? {
-                                    pptArtifact:
-                                      message.pptArtifact?.status === 'ready' || receivedPptArtifact
-                                        ? (message.pptArtifact?.status === 'ready' ? message.pptArtifact : { status: 'ready' as const, artifactId: receivedPptArtifact!.artifact_id })
-                                        : { status: 'generating' as const },
-                                  } : {}),
-                                  ...(reasoning != null ? { reasoningText: reasoning } : {}),
-                                }
-                              : message,
-                          ),
-                        }
-                      : session,
-                  ),
-                );
-                latestDeltaRef.current = null;
-                latestReasoningRef.current = null;
-              });
-            }
+            pendingReasoning = fullReasoning;
+            scheduleStreamFlush();
           },
           onToolCalls: (toolCalls) => {
             hasAssistantActivity = true;
+            flushStreamUpdates();
+            const activeSid = getSid();
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       messages: session.messages.map((message) =>
@@ -882,22 +975,16 @@ export function useChatStream({
           onUserDecision: (decision: unknown) => {
             const d = normalizeDecision(decision);
             if (!d) return;
-            // 打上来源会话：流结束 / 出错 / 停止时按会话精准清理悬挂卡片，
-            // 不误伤其它并行会话的决策。
-            const tagged: UserDecision = { ...d, session_id: targetId ?? d.session_id };
+            const tagged: UserDecision = { ...d, session_id: getSid() ?? d.session_id };
             setPendingDecisions((prev) => {
-              // 避免重复添加
               if (prev.some((item) => item.decision_id === tagged.decision_id)) return prev;
               return [...prev, tagged];
             });
           },
           onUserInputRequired: (input) => {
-            // 带上来源会话：后台流（用户已切走）触发的人工输入必须只在
-            // 它自己的会话里显示/提交，否则会提交到用户当前所在的错误会话。
             const base = input as unknown as UserInputRequest;
             const tagged: UserInputRequest = {
               ...base,
-              // 后端已带 session_id 时优先用它；否则用本流的目标会话兜底
               session_id: base.session_id || stateSessionIdForInput() || '',
             };
             onUserInputRequired?.(tagged);
@@ -907,21 +994,35 @@ export function useChatStream({
           },
         });
 
-        // 截断提示
+        flushStreamUpdates();
+
+        const finalSidForStop = getSid();
         if (response.finishReason === 'length') {
           toast.warning('回复被截断：输出达到 token 上限，内容可能不完整。可以发送「继续」接续，或精简需求后重试。', {
             duration: 8000,
           });
+        } else if (response.finishReason === 'interrupted') {
+          // 用户主动点停止是预期行为，不弹「连接意外中断」误导；
+          // 只有非用户触发的中断（网络断开等）才警告。
+          const userStopped = finalSidForStop
+            ? userStoppedSessionsRef.current.delete(finalSidForStop)
+            : false;
+          if (!userStopped) {
+            toast.warning('连接意外中断，当前回复可能不完整，请刷新或重试。', { duration: 6000 });
+          }
         }
 
         const pptArtifact = response.pptArtifact || receivedPptArtifact;
         const websiteArtifact = response.websiteArtifact || receivedWebsiteArtifact;
         const sheetArtifact = response.sheetArtifact || receivedSheetArtifact;
         const documentArtifact = response.documentArtifact || receivedDocumentArtifact;
+        const finalSid = getSid();
+        const prevSessionBeforeFinal = sessionsRef.current.find((s) => s.id === finalSid);
+        const wasCompressedBefore = Boolean(prevSessionBeforeFinal?.contextCompressed);
 
         setSessions((prev) =>
           prev.map((session) =>
-            session.id === targetId
+            session.id === finalSid
               ? {
                   ...session,
                   updatedAt: Date.now(),
@@ -931,6 +1032,11 @@ export function useChatStream({
                           ...message,
                           text: response.text,
                           toolCalls: response.toolCalls,
+                          blocks: syncToolBlocks(
+                            syncTextBlocks(message.blocks || [], response.text, (message.text || '').length),
+                            response.toolCalls || [],
+                            message.toolCalls || [],
+                          ),
                           pptArtifact: pptArtifact
                             ? {
                                 status: 'ready',
@@ -951,11 +1057,6 @@ export function useChatStream({
                                 html: websiteArtifact.preview_html,
                               }
                             : undefined,
-                          // 表格 / 文档也必须回写到消息上：面板收起后
-                          // ChatMainArea 靠这个字段判断「有没有可重新打开的
-                          // 产物」。只 setArtifact 不写消息的话，一收起就
-                          // 再也找不到入口了（用户报的正是这个）。
-                          // snapshot 体量大，这里只记引用，重开时回源。
                           sheetArtifact: sheetArtifact
                             ? {
                                 status: 'ready',
@@ -987,6 +1088,14 @@ export function useChatStream({
               : session,
           ),
         );
+
+        if (!wasCompressedBefore && response.sessionState?.context_compressed) {
+          useActivityNoticeStore.getState().push({
+            kind: 'context_compressed',
+            title: '上下文已压缩',
+            detail: response.sessionState.summary?.split('\n').find((l) => l.trim()) || '更早的对话已总结为要点',
+          });
+        }
 
         const htmlMatch = /```html\n([\s\S]*?)\n```/.exec(response.text);
         const svgMatch = /```svg\n([\s\S]*?)\n```/.exec(response.text);
@@ -1031,7 +1140,18 @@ export function useChatStream({
         else if (htmlMatch) setArtifact({ code: htmlMatch[1], language: 'html' });
         else if (svgMatch) setArtifact({ code: svgMatch[1], language: 'svg' });
 
-        setRunStatus({ phase: 'done', label: '本轮回复已完成' });
+        setRunStatus(
+          response.finishReason === 'interrupted'
+            ? { phase: 'error', label: '连接意外中断' }
+            : { phase: 'done', label: '本轮回复已完成' },
+        );
+        if (finalSid && finalSid !== useChatStore.getState().currentSessionId) {
+          useActivityNoticeStore.getState().push({
+            kind: response.finishReason === 'interrupted' ? 'run_error' : 'run_done',
+            title: response.finishReason === 'interrupted' ? '后台回复中断' : '后台回复已完成',
+            detail: response.text.slice(0, 60) || undefined,
+          });
+        }
 
         if (history.length === 0 || (history.length + 2) % 4 === 0) {
           generateTitle([
@@ -1045,8 +1165,9 @@ export function useChatStream({
             },
           ])
             .then((title) => {
+              const sid = getSid();
               setSessions((prev) =>
-                prev.map((s) => (s.id === targetId ? { ...s, title } : s)),
+                prev.map((s) => (s.id === sid ? { ...s, title } : s)),
               );
             })
             .catch((err) => {
@@ -1056,14 +1177,15 @@ export function useChatStream({
         }
         return true;
       } catch (err) {
+        const activeSid = getSid();
         if (
           abortController.signal.aborted ||
           (err instanceof DOMException && err.name === 'AbortError')
         ) {
-          if (targetId && assistantMessageId) {
+          if (activeSid && assistantMessageId) {
             setSessions((prev) =>
               prev.map((session) =>
-                session.id === targetId
+                session.id === activeSid
                   ? {
                       ...session,
                       updatedAt: Date.now(),
@@ -1083,7 +1205,7 @@ export function useChatStream({
             );
 
             // 中断时保留已有的 artifact（PPT / Website）
-            const currentSession = sessionsRef.current.find(s => s.id === targetId);
+            const currentSession = sessionsRef.current.find(s => s.id === activeSid);
             const currentMessage = currentSession?.messages.find(m => m.id === assistantMessageId);
             if (currentMessage?.pptArtifact?.status === 'ready' && currentMessage.pptArtifact.html) {
               setArtifact({
@@ -1108,10 +1230,10 @@ export function useChatStream({
           return true; // 用户主动停止：消息已入列，附件可清理
         }
         console.error('Send error:', err);
-        if (targetId && assistantMessageId) {
+        if (activeSid && assistantMessageId) {
           setSessions((prev) =>
             prev.map((session) =>
-              session.id === targetId
+              session.id === activeSid
                 ? {
                     ...session,
                     messages: session.messages.filter(
@@ -1123,14 +1245,20 @@ export function useChatStream({
             ),
           );
         }
-        setError(err instanceof Error ? err.message : '发送消息失败，请检查后端服务或网络连接。');
+        const errMsg = err instanceof Error ? err.message : '发送消息失败，请检查后端服务或网络连接。';
+        setError(errMsg);
         setRunStatus({ phase: 'error', label: '本轮回复失败' });
+        if (activeSid && activeSid !== useChatStore.getState().currentSessionId) {
+          useActivityNoticeStore.getState().push({
+            kind: 'run_error',
+            title: '后台对话出错',
+            detail: errMsg,
+          });
+        }
         return false; // 失败：让调用方保留用户输入（如未上传成功的附件）
       } finally {
-        // 按 controller **实例身份**清理（会话可能已被后端重命名，key 不一定是
-        // 发起时那个）。绝不按裸 ID 清理：同会话若已开启新流，旧流的 finally
-        // 会把新流的 loading / active 标记一起抹掉（表现为「新流发出去却瞬间
-        // 显示已完成、侧栏呼吸点消失」）。
+        flushStreamUpdates();
+        const activeSid = getSid();
         const removedKeys: string[] = [];
         for (const [key, ctrl] of abortControllersRef.current) {
           if (ctrl === abortController) {
@@ -1138,7 +1266,6 @@ export function useChatStream({
             removedKeys.push(key);
           }
         }
-        // 还有别的活跃 controller 占用该会话 key ⇒ 同会话新流已接管，别清它的状态
         const hasOtherStream = (sessionId: string): boolean =>
           [...abortControllersRef.current.entries()].some(
             ([key, ctrl]) => key === sessionId && !ctrl.signal.aborted,
@@ -1155,13 +1282,11 @@ export function useChatStream({
         if (activeChanged) setActiveStreamIds(new Set(active));
 
         setLoadingSessionId((prev) => {
-          if (prev !== targetId && prev !== null) return prev;
+          if (prev !== activeSid && prev !== null) return prev;
           if (prev !== null && hasOtherStream(prev)) return prev; // 新流接管了 loading
           return null;
         });
-        // 流结束（正常/出错/停止）后清掉本会话悬挂的决策卡片；
-        // 若同会话已有新流接管，则保留（避免抹掉新流刚下发的决策）。
-        if (targetId && !hasOtherStream(targetId)) clearDecisionsForSession(targetId);
+        if (activeSid && !hasOtherStream(activeSid)) clearDecisionsForSession(activeSid);
       }
     },
     [
@@ -1169,9 +1294,7 @@ export function useChatStream({
       currentSessionId,
       currentSession,
       chatMode,
-      // 这两个值在回调里直接读取（sendMessageStream 的 plan_mode / visual_style），
-      // 必须以依赖纳入闭包，否则「只切换计划模式后发送」会用旧值（无 ref 同步）。
-      planMode,
+      // visual_style 在回调里直接读取，必须以依赖纳入闭包（无 ref 同步）。
       visualStyle,
       approvalMode,
       selectedAgentProfileId,
@@ -1201,16 +1324,15 @@ export function useChatStream({
   }, [handleSend]);
 
   const handleDecisionMade = useCallback(
-    async (decisionId: string, answer: string) => {
-      // 乐观移除已回答的决策；先捕获原对象，失败时回滚放回面板供重试
+    async (decisionId: string, answer: string): Promise<boolean> => {
       let removedDecision: UserDecision | undefined;
       setPendingDecisions((prev) => {
         removedDecision = prev.find((d) => d.decision_id === decisionId);
         return prev.filter((d) => d.decision_id !== decisionId);
       });
-      // 调用 API 解析决策（后端工具正在阻塞等待）
       try {
         await submitUserDecision(decisionId, answer);
+        return true;
       } catch (err) {
         console.error('Decision submit error:', err);
         if (removedDecision) {
@@ -1219,9 +1341,10 @@ export function useChatStream({
           );
         }
         setError('决策提交失败，请重试或检查后端服务。');
+        return false;
       }
     },
-    [setError],
+    [setError, setPendingDecisions],
   );
 
   return {

@@ -72,10 +72,6 @@ export async function requestDeploy(
   }, 'Deploy request failed')
 }
 
-export async function getDeployStatus(deployId: number): Promise<DeployRecord> {
-  return apiFetch<DeployRecord>(`${API_BASE_URL}/api/v1/website/deploy/${deployId}`)
-}
-
 export async function getDeployByProject(projectSlug: string): Promise<DeployRecord> {
   return apiFetch<DeployRecord>(`${API_BASE_URL}/api/v1/website/deploy/project/${projectSlug}`)
 }

@@ -3,7 +3,7 @@ import { apiFetch } from '../apiClient';
 import { mapBackendMessages } from '../backendMessageMapper';
 import {
   AGENT_ENDPOINT,
-  AgentApproval, AgentSessionState,
+  AgentApproval,
   AgentWebsiteArtifact, AgentSheetArtifact, AgentDocumentArtifact, AgentPptArtifact,
   createTitleFromText,
 } from './shared';
@@ -85,14 +85,6 @@ export async function submitUserDecision(
   );
 }
 
-export async function getAgentSessionState(sessionId: string): Promise<AgentSessionState> {
-  return apiFetch<AgentSessionState>(
-    `${AGENT_ENDPOINT}/sessions/${sessionId}`,
-    {},
-    '会话状态读取失败',
-  );
-}
-
 /** 后端消息原始格式（映射逻辑见 backendMessageMapper.ts） */
 type BackendMessage = import('../backendMessageMapper').BackendMessage;
 
@@ -112,12 +104,54 @@ export type SessionArtifacts = {
 };
 
 /** 从后端加载会话关联的最新制品（PPT/网站） */
+/**
+ * 会话制品请求去重（§5.3）。
+ *
+ * 为什么需要：切换会话时 `useChatSessions.loadSessionMessages` 与
+ * `Chat.tsx` 的产物恢复 effect 会**各打一次**同一个
+ * `GET /sessions/{id}/artifacts` —— 两次请求返回完全相同的数据。
+ *
+ * 用「in-flight 复用 + 极短 TTL（1.5s）」而不是长期缓存：制品在生成过程中
+ * 会变（用户可能刚生成完一张表），长 TTL 会让面板显示旧数据；1.5s 足够
+ * 覆盖同一次会话切换里的两次调用，又不会延迟感知新产物。
+ */
+const _artifactsInFlight = new Map<string, Promise<SessionArtifacts>>();
+const _artifactsCache = new Map<string, { at: number; data: SessionArtifacts }>();
+const ARTIFACTS_TTL_MS = 1_500;
+
 export async function getSessionArtifacts(sessionId: string): Promise<SessionArtifacts> {
-  return apiFetch<SessionArtifacts>(
+  const cached = _artifactsCache.get(sessionId);
+  if (cached && Date.now() - cached.at < ARTIFACTS_TTL_MS) {
+    return cached.data;
+  }
+  const inFlight = _artifactsInFlight.get(sessionId);
+  if (inFlight) return inFlight;
+
+  const promise = apiFetch<SessionArtifacts>(
     `${AGENT_ENDPOINT}/sessions/${sessionId}/artifacts`,
     {},
     '加载会话制品失败',
-  );
+  )
+    .then((data) => {
+      _artifactsCache.set(sessionId, { at: Date.now(), data });
+      return data;
+    })
+    .finally(() => {
+      _artifactsInFlight.delete(sessionId);
+    });
+  _artifactsInFlight.set(sessionId, promise);
+  return promise;
+}
+
+/** 产物变更后主动失效（生成新产物 / 删除会话时调用）。 */
+export function invalidateSessionArtifacts(sessionId?: string): void {
+  if (sessionId) {
+    _artifactsCache.delete(sessionId);
+    _artifactsInFlight.delete(sessionId);
+  } else {
+    _artifactsCache.clear();
+    _artifactsInFlight.clear();
+  }
 }
 
 /** 按 artifactId 获取 PPT 预览 HTML（用于懒加载） */
@@ -410,4 +444,3 @@ export async function rethemePpt(artifactId: string, theme: string): Promise<Age
     '主题切换失败',
   );
 }
-

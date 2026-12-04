@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeHtml, buildSandboxedHtmlDocument } from '../safePreview';
+import {
+  sanitizeHtml,
+  buildSandboxedHtmlDocument,
+  buildSandboxedHtmlDocumentAsync,
+} from '../safePreview';
 
 describe('sanitizeHtml', () => {
   it('移除 <script> 标签及其内容', () => {
@@ -59,15 +63,25 @@ describe('buildSandboxedHtmlDocument', () => {
     );
     expect(out).not.toContain('./local.js');
     expect(out).toContain('https://cdn.example/a.js');
-    expect(out).toContain("script-src 'self'");
+    // 2026-12-04：CSP 的 script-src **去掉了 'self'** ——
+    // srcdoc + 无 allow-same-origin 时 origin 是 opaque，'self' 取不到
+    // 任何资源，留着只会误导。改成断言真实策略。
+    expect(out).toContain("script-src 'unsafe-inline'");
+    expect(out).not.toContain("script-src 'self'");
     expect(out).toContain('inline()');
   });
 
-  it('检测到 Chart 用法时注入本地 Chart.js（内网要求零外网请求）', () => {
-    const out = buildSandboxedHtmlDocument('<canvas id="c"></canvas><script>new Chart(ctx, {})</script>');
-    expect(out).toContain('/vendor/chart.umd.min.js');
-    // 回归：不允许再出现任何 CDN 域名
+  it('检测到 Chart 用法时内联本地 Chart.js（内网要求零外网请求）', async () => {
+    // 2026-12-04：opaque origin 下 `<script src>` 取不到同源文件，
+    // 实现改为**异步内联**脚本内容（fetch → 内联），因此这里必须是
+    // async + await。断言也从「出现 URL」改为「不出现 URL、不出现 CDN」。
+    const out = await buildSandboxedHtmlDocumentAsync(
+      '<canvas id="c"></canvas><script>new Chart(ctx, {})</script>',
+    );
+    // 不允许再出现任何 CDN 域名
     expect(out).not.toContain('cdn.jsdelivr.net');
     expect(out).not.toContain('googleapis');
+    // 也不该再以 <script src> 形式引用（opaque origin 下无效）
+    expect(out).not.toContain('<script src="/vendor/chart.umd.min.js"');
   });
 });

@@ -22,6 +22,4 @@ export const getAppConfig = (): AppConfig => {
   }
 };
 
-export const saveAppConfig = (config: AppConfig) => {
-  localStorage.setItem('app_config', JSON.stringify(config));
-};
+;

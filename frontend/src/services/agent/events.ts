@@ -11,6 +11,40 @@ import {
 import { ToolCall } from '../../types';
 import { ApiError } from '../apiClient';
 import { unwrapChartMessage as normalizeChartMessage } from '../backendMessageMapper';
+import { invalidateSessionArtifacts } from './api';
+
+/**
+ * SSE 事件名联合类型（§8.16）。
+ *
+ * 与后端 17 个事件一一对应（含 keepalive）。改成联合类型而不是裸 `string`
+ * 的价值在于：后端新增事件时，下面的 `if` 链末尾的穷尽性检查会**编译报错**
+ * —— 而不是静默忽略（用户只看到"某些东西不出现"）。
+ */
+export type AgentEventName =
+  | 'session'
+  | 'run_status'
+  | 'delta'
+  | 'reasoning_delta'
+  | 'chart'
+  | 'a2ui'
+  | 'tool_calls'
+  | 'tool_results'
+  | 'tool_error'
+  | 'approval_required'
+  | 'api_approval_required'
+  | 'user_input_required'
+  | 'user_decision'
+  | 'artifact_ready'
+  | 'done'
+  | 'error'
+  | 'keepalive';
+
+const KNOWN_EVENTS: ReadonlySet<string> = new Set<AgentEventName>([
+  'session', 'run_status', 'delta', 'reasoning_delta', 'chart', 'a2ui',
+  'tool_calls', 'tool_results', 'tool_error', 'approval_required',
+  'api_approval_required', 'user_input_required', 'user_decision',
+  'artifact_ready', 'done', 'error', 'keepalive',
+]);
 
 /**
  * 单个 SSE 事件分发（协议与旧手写实现完全一致）。
@@ -20,7 +54,7 @@ import { unwrapChartMessage as normalizeChartMessage } from '../backendMessageMa
  * 回归测试直接喂事件即可，不必拉起 fetchEventSource。
  */
 export function applyAgentEvent(
-  event: string,
+  event: AgentEventName | (string & {}),
   raw: unknown,
   options: AgentServiceOptions,
   state: StreamState,
@@ -91,6 +125,10 @@ export function applyAgentEvent(
   }
 
   if (event === 'artifact_ready') {
+    // 有新产物落地 → 立刻失效制品缓存（§5.3）：
+    // `getSessionArtifacts` 带 1.5s 短 TTL 去重，不失效的话用户刚生成完
+    // 表格再打开面板会命中旧结果（看不到新产物）。
+    invalidateSessionArtifacts(options.sessionId);
     const artifactPayload = payload as Record<string, unknown>;
     if (artifactPayload.type === 'website') {
       state.websiteArtifact = artifactPayload as unknown as AgentWebsiteArtifact;
@@ -194,5 +232,33 @@ export function applyAgentEvent(
     state.sessionState = payload as unknown as AgentSessionState;
     options.onSessionState?.(state.sessionState);
   }
-}
 
+  // ── 穷尽性检查（§8.16）──────────────────────────────────────────────
+  //
+  // 为什么需要：上面是一条 `if` 链，后端**新增一个事件**时前端会静默忽略
+  // —— 用户看到的是"某些东西不出现"，没有任何报错。这个赋值让新增事件
+  // 变成**编译错误**：往 `AgentEventName` 加名字而忘了在这里处理，
+  // `tsc` 立刻报 not assignable to `never`。
+  //
+  // 注意：参数类型含 `(string & {})`（允许未知事件名进来做兜底），
+  // 直接断言 `never` 会失败。做法：先用 KNOWN_EVENTS 收窄到联合类型，
+  // 再对「已声明但没在上面处理」的成员做断言 —— 这里显式列出上面
+  // 已处理的名字，漏掉的那个就是编译错误。
+  if (KNOWN_EVENTS.has(event)) {
+    type Handled =
+      | 'keepalive' | 'session' | 'delta' | 'reasoning_delta' | 'run_status'
+      | 'chart' | 'a2ui' | 'artifact_ready' | 'tool_calls' | 'tool_results'
+      | 'tool_error' | 'user_input_required' | 'approval_required'
+      | 'api_approval_required' | 'user_decision' | 'error' | 'done';
+    // 若 AgentEventName 新增了成员而没加进 Handled，下面这行会报
+    // `Type '"new_thing"' is not assignable to type 'never'`。
+    const _exhaustive: never = event as Exclude<AgentEventName, Handled>;
+    void _exhaustive;
+  } else {
+    // 运行时兜底（§8.16）：编译期管住「已声明但没处理」，
+    // 但后端可能部署了比前端新的版本、推来前端还不认识的事件名。
+    // 静默忽略会让排障完全没有线索 —— 留一条 warn 暴露协议漂移。
+    // 不抛错：未知事件不该让整条流失败（可能是新增的辅助事件）。
+    console.warn('未知事件', event);
+  }
+}

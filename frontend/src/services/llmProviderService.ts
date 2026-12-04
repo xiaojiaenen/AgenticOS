@@ -20,7 +20,6 @@ export type ProviderType = 'openai_compatible' | 'enterprise_cookie';
  *
  * 已移除 reasoner / vision：没有任何运行时消费方，绑了不生效。
  * 后端 MODEL_ROLES 是权威来源，这里只做类型标注。 */
-export type ModelRole = 'chat' | 'fast' | 'image' | 'embedding';
 
 export interface ProviderTypeOption {
   value: ProviderType;
@@ -229,6 +228,8 @@ export interface DiscoveryResult {
   removed: number;
   /** 因模型下架而被清空的用途绑定，需要提示用户 */
   cleared_roles?: string[];
+  /** 主模型已下架时被自动替换掉的旧名字（后端已切换到目录里的第一个文本模型） */
+  primary_replaced?: string | null;
 }
 
 export interface AccountListResponse {

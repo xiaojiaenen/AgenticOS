@@ -113,15 +113,35 @@ export interface PublishStatus {
   published: boolean;
   slug: string | null;
   chat_url: string | null;
-  config: { title: string; welcome: string; has_access_code: boolean };
+  config: {
+    title: string;
+    welcome: string;
+    has_access_code: boolean;
+    suggestions?: string[];
+    theme?: 'auto' | 'light' | 'dark';
+    allow_upload?: boolean;
+    show_branding?: boolean;
+    daily_quota?: number;
+  };
 }
 
 export const getPublishStatus = (profileId: number) =>
   apiFetch<PublishStatus>(`${API}/agent/profiles/${profileId}/publish`, {}, '获取发布状态失败');
 
+export interface PublishPayload {
+  title?: string;
+  welcome?: string;
+  access_code?: string;
+  suggestions?: string[];
+  theme?: 'auto' | 'light' | 'dark';
+  allow_upload?: boolean;
+  show_branding?: boolean;
+  daily_quota?: number;
+}
+
 export const publishProfile = (
   profileId: number,
-  payload: { title?: string; welcome?: string; access_code?: string },
+  payload: PublishPayload,
 ) =>
   apiFetch<{ success: boolean; slug: string; chat_url: string; widget_url: string }>(
     `${API}/agent/profiles/${profileId}/publish`,
@@ -131,6 +151,24 @@ export const publishProfile = (
 
 export const unpublishProfile = (profileId: number) =>
   apiFetch<{ success: boolean }>(`${API}/agent/profiles/${profileId}/publish`, { method: 'DELETE' }, '下线失败');
+
+/** 公开应用用量看板（Batch 7.5） */
+export interface PublishedAgentStats {
+  profile_id: number;
+  slug: string | null;
+  days: number;
+  runs: number;
+  conversations: number;
+  tokens: number;
+  daily: Array<{ date: string; runs: number; conversations: number; tokens: number }>;
+}
+
+export const getPublishedAgentStats = (profileId: number, days = 7) =>
+  apiFetch<PublishedAgentStats>(
+    `${API}/agent/profiles/${profileId}/publish/stats?days=${days}`,
+    {},
+    '加载发布统计失败',
+  );
 
 // ── 评测 ──
 

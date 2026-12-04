@@ -230,16 +230,42 @@ export function useChatSessions() {
     };
   }, []);
 
-  // Persist to localStorage with throttle during streaming
+  // Persist to localStorage asynchronously during idle frames to avoid main-thread jank
   useEffect(() => {
     if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    let idleHandle: number | null = null;
     persistTimerRef.current = setTimeout(() => {
-      saveSessionsToCache(sessions);
+      const w = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      if (typeof w.requestIdleCallback === 'function') {
+        idleHandle = w.requestIdleCallback(() => saveSessionsToCache(sessions), { timeout: 2000 });
+      } else {
+        saveSessionsToCache(sessions);
+      }
     }, 800);
     return () => {
       if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+      const w = window as Window & { cancelIdleCallback?: (id: number) => void };
+      if (idleHandle !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleHandle);
+      }
     };
   }, [sessions]);
+
+  // 跨标签页登录态同步：另一个标签页登出或切换账号时立即重置本页会话缓存
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'auth_token' || e.key === 'auth_user') {
+        if (!e.newValue || e.oldValue !== e.newValue) {
+          useChatStore.getState().reset();
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   const loadMoreSessions = useCallback(() => {
     setVisibleSessionsCount(prev => prev + 10);
@@ -250,14 +276,13 @@ export function useChatSessions() {
   }, []);
 
   /**
-   * 可靠删除：先乐观移除本地，调用后端 DELETE；失败时回滚本地状态。
+   * 可靠删除：先乐观移除本地，调用后端 DELETE；失败时仅恢复被删条目（不覆盖后续操作）。
    * 返回 true=成功，false=失败（已回滚）。
    */
   const deleteSession = useCallback(async (id: string): Promise<boolean> => {
-    // 快照用于失败回滚（在 updater 外读取，避免 StrictMode 下 updater 双调用污染快照）
-    const snapshot = sessions;
-    // 记录被删会话是否正是当前会话：失败回滚时一并恢复 currentSessionId，
-    // 否则 UI 层（Chat.deleteSession）虽恢复了 mode/agent，会话本身仍是空的。
+    const prevList = useChatStore.getState().sessions;
+    const deletedIndex = prevList.findIndex((s) => s.id === id);
+    const deletedItem = deletedIndex >= 0 ? prevList[deletedIndex] : undefined;
     const wasCurrent = useChatStore.getState().currentSessionId === id;
     setSessions(prev => prev.filter(s => s.id !== id));
     setCurrentSessionId(prev => (prev === id ? null : prev));
@@ -267,12 +292,18 @@ export function useChatSessions() {
       return true;
     } catch (error) {
       console.error('Failed to delete session from backend:', error);
-      // 后端失败 → 回滚本地删除（列表 + 当前会话指针）
-      setSessions(snapshot);
+      if (deletedItem) {
+        setSessions((prev) => {
+          if (prev.some((s) => s.id === id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(Math.max(deletedIndex, 0), next.length), 0, deletedItem);
+          return next;
+        });
+      }
       if (wasCurrent) setCurrentSessionId(id);
       return false;
     }
-  }, [sessions]);
+  }, [setSessions, setCurrentSessionId]);
 
   const applySessionState = useCallback((targetId: string, state: {
     session_id: string;
@@ -337,21 +368,16 @@ export function useChatSessions() {
     } catch (error) {
       console.error('Failed to refresh sessions:', error);
     }
-  }, [sessions]);
+  }, [setSessions]);
+
+  /** 按会话记录最近一次 loadSessionMessages 序列号，防快速切换回源覆盖 */
+  const loadSeqRef = useRef<Record<string, number>>({});
 
   /** 从后端加载指定会话的完整消息历史（用于刷新后恢复） */
   const loadSessionMessages = useCallback(async (sessionId: string): Promise<boolean> => {
-    // ⚠️ 缓存只做「秒开」渲染层，内容一律以服务端为准回源覆盖：
-    // 本地缓存有截断（30k 字符/120 条上限）、可能落后于其他设备的对话、
-    // 也拿不到中断恢复钩子刚补挂的产物。此前"有缓存且 artifact 完整就
-    // 跳过回源"的捷径正是缓存漂移的来源。
+    const seq = (loadSeqRef.current[sessionId] ?? 0) + 1;
+    loadSeqRef.current[sessionId] = seq;
     try {
-      // 并行加载消息 + 会话最新制品（PPT/website），用于恢复预览面板。
-      // ⚠️ 不能在这里做「会话是否已知存在」的前置守卫：页面刷新恢复会话时，
-      // 本 effect 与 loadFromBackend 并发，列表请求未返回、登记集合还是空的，
-      // 守卫会误跳过回源 → 缓存剥离掉的 artifact HTML 永远补不回来，
-      // 预览面板无法恢复（实测回归过）。新建对话的本地 id 回源会得到 404，
-      // 在下方 catch 里静默处理即可。
       const [rawMessages, artifactsResp] = await Promise.all([
         getSessionMessages(sessionId),
         getSessionArtifacts(sessionId).catch(err => {
@@ -362,6 +388,10 @@ export function useChatSessions() {
           return null;
         }),
       ]);
+      if (loadSeqRef.current[sessionId] !== seq) return false;
+      // 若该会话当前正有活跃 SSE 流在运行，禁止用历史快照覆盖内存中正在流式生长的消息
+      if (useChatStore.getState().activeStreamIds.has(sessionId)) return true;
+
       let messages: Message[] = [...rawMessages];      // 产物可能存在但消息里没有可挂载的 model 消息（如生成被中断、
       // 或助手消息未落库）。此时构造一条占位消息承载产物，否则产物会被
       // 静默丢弃，用户表现为"生成过的网站打不开预览"。
@@ -426,7 +456,7 @@ export function useChatSessions() {
       console.error('Failed to load session messages:', error);
       return false;
     }
-  }, [sessions]);
+  }, [setSessions]);
 
   return {
     sessions,

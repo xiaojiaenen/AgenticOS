@@ -46,7 +46,6 @@ function Harness(props: { currentSessionId: string | null; onReady: (hook: Hook)
     currentSession: null,
     chatMode: 'general',
     approvalMode: 'auto',
-    planMode: false,
     selectedAgentProfileId: null,
     selectedAgent: null,
     sessions: [],
@@ -115,3 +114,4 @@ describe('handleStopGeneration 指向真正运行的会话', () => {
     container.remove();
   });
 });
+

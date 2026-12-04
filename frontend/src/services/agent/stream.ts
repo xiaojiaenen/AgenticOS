@@ -1,6 +1,6 @@
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 import { authHeaders } from '../authService';
-import { ApiError } from '../apiClient';
+import { ApiError, handleUnauthorized } from '../apiClient';
 import {
   AGENT_STREAM_ENDPOINT,
   AgentServiceOptions, StreamResult, StreamState,
@@ -79,7 +79,6 @@ export async function sendMessageStream(message: string, options: AgentServiceOp
         visual_style: options.visualStyle || undefined,
         // 不传时后端按 auto 处理：只读工具自动放行，写操作仍逐次确认
         approval_mode: options.approvalMode || 'auto',
-        plan_mode: options.planMode || false,
         files: options.files?.length ? options.files : undefined,
       }),
       signal: controller.signal,
@@ -91,6 +90,12 @@ export async function sendMessageStream(message: string, options: AgentServiceOp
         const response = await fetch(url, init);
         if (!response.ok) {
           const detail = await response.text().catch(() => '');
+          // SSE 的 401 此前只抛 ApiError，既不清 token 也不跳登录页 ——
+          // token 过期后用户卡在对话页，每次重试都是同样的失败。
+          // 与 apiFetch 的 401 处理保持一致（清会话 + 带 from 跳登录）。
+          if (response.status === 401) {
+            handleUnauthorized();
+          }
           // 非 2xx：保留 HTTP status，归一化 message（与 apiFetch 的 ApiError 语义一致）
           throw new ApiError(response.status, detail, normalizeAgentError(detail, String(response.status)));
         }
@@ -162,4 +167,3 @@ export async function sendMessageStream(message: string, options: AgentServiceOp
     documentArtifact: state.documentArtifact,
   };
 }
-

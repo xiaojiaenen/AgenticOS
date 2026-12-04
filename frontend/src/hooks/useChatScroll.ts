@@ -4,6 +4,7 @@ export function useChatScroll() {
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const lastScrollTopRef = useRef<number>(0);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     if (!scrollRef.current) return;
@@ -21,7 +22,15 @@ export function useChatScroll() {
   const handleScroll = useCallback(() => {
     if (!scrollRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
-    setIsUserScrolledUp(scrollHeight - scrollTop - clientHeight > 120);
+    const distFromBottom = scrollHeight - scrollTop - clientHeight;
+    const scrolledUpDelta = lastScrollTopRef.current - scrollTop;
+    lastScrollTopRef.current = scrollTop;
+
+    if (distFromBottom <= 24) {
+      setIsUserScrolledUp(false);
+    } else if (scrolledUpDelta > 4 || distFromBottom > 120) {
+      setIsUserScrolledUp(true);
+    }
   }, []);
 
   return {

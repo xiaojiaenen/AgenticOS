@@ -115,16 +115,6 @@ export async function createKnowledgeBase(payload: KnowledgeBasePayload): Promis
   }
         );}
 
-export async function updateKnowledgeBase(id: number, payload: Partial<KnowledgeBasePayload>): Promise<KnowledgeBase> {
-  return apiFetch<KnowledgeBase>(
-          `${KB_ENDPOINT}/bases/${id}`,
-          {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }
-        );}
-
 export async function deleteKnowledgeBase(id: number): Promise<void> {
   await apiFetch<unknown>(
           `${KB_ENDPOINT}/bases/${id}`,
@@ -181,13 +171,6 @@ export async function getWikiPages(kbId: number, pageType?: string, limit = 10, 
   return apiFetchPaged<WikiPage[]>(
           `${KB_ENDPOINT}/bases/${kbId}/wiki/pages?${params.toString()}`,
           {}
-        );}
-
-export async function getWikiPage(kbId: number, pageId: number): Promise<WikiPage> {
-  return apiFetch<WikiPage>(
-          `${KB_ENDPOINT}/bases/${kbId}/wiki/pages/${pageId}`,
-          {
-  }
         );}
 
 // ---------------------------------------------------------------------------

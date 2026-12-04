@@ -54,7 +54,6 @@ function mountHook(initialSessions: Session[]) {
       currentSession: sessions.find((s) => s.id === currentSessionId) ?? null,
       chatMode: 'general',
       approvalMode: 'auto',
-      planMode: false,
       selectedAgentProfileId: null,
       selectedAgent: null,
       applySessionState: () => {},
@@ -140,3 +139,4 @@ describe('A2UI 提交不被 isLoading 丢弃', () => {
     root.unmount();
   });
 });
+

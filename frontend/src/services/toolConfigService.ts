@@ -31,17 +31,8 @@ export type AgentModeConfig = {
   tools: AgentModeToolConfig[];
 };
 
-export type ToolConfigResponse = {
-  catalog: ToolCatalogItem[];
-  modes: AgentModeConfig[];
-};
-
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const TOOL_CONFIG_ENDPOINT = `${API_BASE_URL}/api/v1/tool-config`;
-
-export async function getToolConfig(): Promise<ToolConfigResponse> {
-  return apiFetch<ToolConfigResponse>(TOOL_CONFIG_ENDPOINT, {}, '工具配置加载失败');
-}
 
 /**
  * 工具名 → 中文标签。对话页显示的是内部工具名（read_text_file 之类），
@@ -68,28 +59,6 @@ export function loadToolLabels(): Promise<ToolLabelMap> {
       });
   }
   return toolLabelsPromise;
-}
-
-export async function updateModeToolConfig(
-  mode: AgentMode,
-  tools: AgentModeToolConfig[],
-): Promise<ToolConfigResponse> {
-  return apiFetch<ToolConfigResponse>(
-    `${TOOL_CONFIG_ENDPOINT}/modes/${mode}`,
-    {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        tools: tools.map((tool) => ({
-          tool_name: tool.tool_name,
-          enabled: tool.enabled,
-          requires_approval: tool.requires_approval,
-          approval_sub_tools: tool.approval_sub_tools,
-        })),
-      }),
-    },
-    '工具配置更新失败',
-  );
 }
 
 // ---------------------------------------------------------------------------

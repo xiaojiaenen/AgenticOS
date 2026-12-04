@@ -76,7 +76,7 @@ export function syncReasoningBlocks(
 export function syncToolBlocks(
   blocks: AnyBlock[],
   toolCalls: ToolCall[],
-  prevToolCalls: ToolCall[],
+  _prevToolCalls: ToolCall[],
 ): AnyBlock[] {
   const seen = new Set(
     blocks.filter((b): b is Extract<AnyBlock, { kind: 'tool' }> => b.kind === 'tool').map((b) => b.toolCallId),

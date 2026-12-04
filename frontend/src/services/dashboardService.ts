@@ -167,6 +167,12 @@ export type MyUsageData = {
   daily: MyUsageDailyPoint[];
   models: MyUsageModel[];
   sessions: MyUsageSession[];
+  /** 今日 token / 图片配额总览（-1 = 不限额） */
+  quota?: {
+    token: { quota: number; used: number; remaining: number; bonus_today: number };
+    image: { quota: number; used: number; remaining: number };
+    rewards: number;
+  };
 };
 
 export async function getMyUsage(days?: number): Promise<MyUsageData> {

@@ -42,9 +42,17 @@ export default {
   },
   credentials: {
     admin: {
+      // 不再内嵌默认弱口令：此前没配环境变量时 e2e 会用 tester@agenticos.dev
+      // / test123456 去登录，任何用默认 env 起的服务都会被这组凭据打开。
+      // 用函数延迟求值，未配置时在填表阶段明确失败而不是静默用弱口令。
       username: process.env.E2E_TEST_EMAIL ?? 'tester@agenticos.dev',
-      // 用函数延迟到填表时求值：没设环境变量也不会在加载配置时直接失败
-      password: () => process.env.E2E_TEST_PASSWORD ?? 'test123456',
+      password: () => {
+        const pwd = process.env.E2E_TEST_PASSWORD;
+        if (!pwd) {
+          throw new Error('E2E_TEST_PASSWORD 未设置：e2e 拒绝使用内嵌的默认弱口令');
+        }
+        return pwd;
+      },
     },
   },
   // 巡检类用例会依次点同一批导航项，串行避免互相干扰

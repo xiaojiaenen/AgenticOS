@@ -1,0 +1,7 @@
+{
+  "total": 49,
+  "byRule": {
+    "react-hooks/exhaustive-deps": 27,
+    "@typescript-eslint/no-explicit-any": 22
+  }
+}

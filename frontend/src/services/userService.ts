@@ -55,10 +55,6 @@ export async function listUsers(params: { search?: string; offset?: number; limi
   return apiFetch<UserListResponse>(`${USERS_ENDPOINT}?${query.toString()}`, {}, '用户列表加载失败');
 }
 
-export async function getUser(userId: number): Promise<AdminUser> {
-  return apiFetch<AdminUser>(`${USERS_ENDPOINT}/${userId}`, {}, '用户信息加载失败');
-}
-
 export async function createUser(payload: UserFormPayload): Promise<AdminUser> {
   return apiFetch<AdminUser>(
     USERS_ENDPOINT,

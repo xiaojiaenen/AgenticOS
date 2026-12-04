@@ -7,7 +7,7 @@
  * 子组件通过 useChat() 获取这些值。
  */
 import React, { createContext, useContext, type MutableRefObject, type RefObject } from 'react';
-import type { Artifact } from '../types';
+import type { Artifact, ToolCall } from '../types';
 import type { AgentProfile } from '../services/agentProfileService';
 import type { ChatInputHandle } from '../components/chat/ChatInput';
 import type { VirtuosoHandle } from 'react-virtuoso';
@@ -54,7 +54,8 @@ export interface ChatContextValue {
   // ── 派生 ──
   isStreamingResponse: boolean;
   isWideConversation: boolean;
-  pendingApprovals: any[];
+  /** 待审批的工具调用（与 ToolCall 同构：approval_required 事件落成的形态） */
+  pendingApprovals: ToolCall[];
   isModeLocked: boolean;
   isAdmin: boolean;
 

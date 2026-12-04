@@ -64,7 +64,6 @@ function Harness(props: {
     currentSession: null,
     chatMode: 'general',
     approvalMode: 'auto',
-    planMode: false,
     selectedAgentProfileId: null,
     selectedAgent: null,
     sessions: [],
@@ -172,3 +171,4 @@ describe('useChatStream：切换会话不打断后台流', () => {
     await view.unmount();
   });
 });
+

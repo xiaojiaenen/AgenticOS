@@ -13,7 +13,7 @@
  *    预先导出的快照（无后端运行时）
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,6 +25,7 @@ const snapshot = resolve(frontendRoot, "../backend/openapi.json");
 const args = process.argv.slice(2);
 const urlIndex = args.indexOf("--url");
 const source = urlIndex >= 0 ? args[urlIndex + 1] : snapshot;
+const checkMode = args.includes("--check");
 
 if (!source || !existsSync(source)) {
   if (urlIndex < 0) {
@@ -38,8 +39,34 @@ if (!source || !existsSync(source)) {
 }
 
 mkdirSync(dirname(outFile), { recursive: true });
-execFileSync("npx", ["openapi-typescript", source, "-o", outFile], {
+// --check：生成到临时文件，与现有文件比对；漂移则退出 1（CI 门禁）。
+// 不 --check：正常写出到 outFile。
+const target = checkMode ? `${outFile}.check.tmp` : outFile;
+// 跨平台：Windows 上 npx/.cmd 需要 shell，而 execFileSync + shell 在 Windows
+// 又有引号坑。最稳的是直接用当前 node 进程跑 openapi-typescript 的 cli.js
+// （按包实际路径拼，不走 exports 解析）。
+const otsBin = resolve(frontendRoot, "node_modules", "openapi-typescript", "bin", "cli.js");
+if (!existsSync(otsBin)) {
+  console.error("[gen-api-types] openapi-typescript 未安装，请先 npm install");
+  process.exit(1);
+}
+execFileSync(process.execPath, [otsBin, source, "-o", target], {
   stdio: "inherit",
   cwd: frontendRoot,
 });
-console.log(`[gen-api-types] generated ${outFile}`);
+if (checkMode) {
+  const existing = existsSync(outFile) ? readFileSync(outFile, "utf8") : "";
+  const generated = readFileSync(target, "utf8");
+  unlinkSync(target);
+  if (existing !== generated) {
+    console.error(
+      "[gen-api-types] FAIL: src/types/api-schema.ts 与 OpenAPI 源不一致。\n" +
+        `  数据源: ${source}\n` +
+        "  请运行 `npm run gen:api` 并提交更新后的类型文件。",
+    );
+    process.exit(1);
+  }
+  console.log("[gen-api-types] OK — api-schema.ts 与 OpenAPI 源一致");
+} else {
+  console.log(`[gen-api-types] generated ${outFile}`);
+}

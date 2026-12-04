@@ -10,7 +10,13 @@
  *   <Permission point="kb:delete"><DangerButton/></Permission>
  */
 import { useCallback, useSyncExternalStore } from 'react';
-import { getStoredUser, subscribeAuth } from '../services/authTokenStore';
+import {
+  canEnterAdmin,
+  getStoredUser,
+  hasCapability,
+  isAdmin,
+  subscribeAuth,
+} from '../services/authTokenStore';
 
 export interface PermissionApi {
   /** 是否拥有单个权限点 */
@@ -59,6 +65,30 @@ export function usePermission(): PermissionApi {
   );
 
   return { can, hasAny, hasAll, permissions };
+}
+
+/**
+ * 粗粒度权限的响应式版本。
+ *
+ * `hasCapability()` / `canEnterAdmin()` / `isAdmin()` 原本是同步读 localStorage
+ * 的普通函数，组件挂载后权限变更不会重渲染（usePermission 却会）。这三个 hook
+ * 走同一个 subscribeAuth 订阅，保证「矩阵改完 → 前端立刻跟随」。
+ * getSnapshot 返回 boolean / string，引用天然稳定，不会触发 #185 无限循环。
+ */
+export function useCapability(capability: string): boolean {
+  return useSyncExternalStore(
+    subscribeAuth,
+    () => hasCapability(capability),
+    () => hasCapability(capability),
+  );
+}
+
+export function useCanEnterAdmin(): boolean {
+  return useSyncExternalStore(subscribeAuth, canEnterAdmin, canEnterAdmin);
+}
+
+export function useIsAdmin(): boolean {
+  return useSyncExternalStore(subscribeAuth, isAdmin, isAdmin);
 }
 
 export default usePermission;

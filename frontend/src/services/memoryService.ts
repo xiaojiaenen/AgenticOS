@@ -46,14 +46,36 @@ export async function getMemories(params: MemoryListParams | number = {}): Promi
   return apiFetch<MemoryResponse>(`${MEMORY_ENDPOINT}${qs ? `?${qs}` : ''}`, {}, '记忆列表加载失败');
 }
 
-export async function searchMemories(query: string, limit = 5, userId?: number): Promise<MemoryResponse> {
-  let url = `${MEMORY_ENDPOINT}/search?q=${encodeURIComponent(query)}&limit=${limit}`;
-  if (userId) url += `&user_id=${userId}`;
-  return apiFetch<MemoryResponse>(url, {}, '记忆搜索失败');
-}
-
 export async function deleteMemory(memoryId: number): Promise<void> {
   await apiFetch<void>(`${MEMORY_ENDPOINT}/${memoryId}`, { method: 'DELETE' }, '删除记忆失败');
+}
+
+export type MemoryPatch = {
+  content?: string;
+  memory_type?: string;
+  importance?: number;
+  tags?: string[];
+};
+
+/**
+ * 编辑一条记忆（内容 / 类型 / 重要度 / 标签）。
+ *
+ * 用来纠正蒸馏错的历史记忆、以及前后矛盾的两条里保留正确的那条 ——
+ * 比删掉再手动新建更轻，且保留原始时间线。
+ */
+export async function updateMemory(
+  memoryId: number,
+  patch: MemoryPatch,
+): Promise<{ success: boolean; item: MemoryItem }> {
+  return apiFetch<{ success: boolean; item: MemoryItem }>(
+    `${MEMORY_ENDPOINT}/${memoryId}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    '更新记忆失败',
+  );
 }
 
 /** 批量删除：部分成功优于整批失败（越界/他人 id 记在 missing 里返回） */

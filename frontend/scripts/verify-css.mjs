@@ -101,3 +101,56 @@ console.log(
   `[verify:css] OK — ${cssFiles.length} css file(s) checked. ` +
   `No unguarded oklch/oklab/lab/color-mix. ${totalGuarded} color-mix occurrence(s) inside @supports guards (Chrome 85 uses hex fallbacks).`,
 );
+
+// ── 源码级规则（2026-12-04，决策 8）─────────────────────────────────────
+// 上面的检查只扫构建产物里的广色域函数，不覆盖"硬编码浅色类 + token 底色"
+// 这条项目约定。深色模式下把 `text-zinc-700` 落在 `bg-[var(--surface-1)]`
+// 上，对比度只有 1.76:1 —— 后台工具结果整块看不见（实测）。
+//
+// 规则：同一行 className 里同时出现 token 底色与硬编码 zinc/slate 文字，
+// 且该行没有 dark: 配对 → 失败。白名单用 `// css-guard-ignore: <理由>` 豁免。
+const SRC_ROOT = path.join(__dirname, '..', 'src');
+const HARDCODED_TEXT = /\b(?:text|border)-(?:zinc|slate|gray)-\d{2,3}\b/g;
+const TOKEN_BG = /bg-\[var\(--(?:surface|card|background)/;
+
+function walk(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walk(full));
+    else if (/\.(?:tsx|ts|jsx|js)$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+let srcFailures = 0;
+for (const file of walk(SRC_ROOT)) {
+  const text = fs.readFileSync(file, 'utf8');
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.includes('css-guard-ignore')) continue;
+    if (!TOKEN_BG.test(line)) continue;
+    HARDCODED_TEXT.lastIndex = 0;
+    let m;
+    let hasHardcoded = false;
+    while ((m = HARDCODED_TEXT.exec(line))) {
+      hasHardcoded = true;
+    }
+    if (hasHardcoded && !line.includes('dark:')) {
+      srcFailures++;
+      if (srcFailures <= 20) {
+        const rel = path.relative(path.join(__dirname, '..'), file);
+        console.error(`[verify:css] FAIL ${rel}:${i + 1}: token 底色 + 硬编码浅色文字，缺 dark: 配对`);
+        console.error(`  ${line.trim().slice(0, 180)}`);
+      }
+    }
+  }
+}
+
+if (srcFailures > 0) {
+  console.error(`[verify:css] ${srcFailures} 处 light-only 硬编码颜色（见上）`);
+  process.exit(1);
+}
+
+console.log('[verify:css] OK — 源码中无 token 底色 + light-only 硬编码文字组合。');

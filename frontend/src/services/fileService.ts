@@ -1,9 +1,13 @@
-import { apiFetch, ApiError } from './apiClient';
-import { authHeaders } from './authTokenStore';
+import {
+  apiFetch,
+  ApiError,
+  buildRequestHeaders,
+  settleResponse,
+  timeoutError,
+} from './apiClient';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const UPLOAD_ENDPOINT = `${API_BASE_URL}/api/v1/files/upload`;
-const PROBE_ENDPOINT = `${API_BASE_URL}/api/v1/files/probe`;
 
 export type UploadedFile = {
   filename: string;
@@ -34,7 +38,11 @@ export async function uploadFile(
   file: File,
   onProgress?: (fraction: number) => void,
   sessionId?: string | null,
+  signal?: AbortSignal,
 ): Promise<UploadedFile> {
+  if (signal?.aborted) {
+    throw new DOMException('Upload aborted', 'AbortError');
+  }
   const formData = new FormData();
   formData.append('file', file);
   if (sessionId) formData.append('session_id', sessionId);
@@ -45,6 +53,7 @@ export async function uploadFile(
       {
         method: 'POST',
         body: formData,
+        signal,
         timeoutMs: 120_000, // 大文件上传放宽超时
       },
       '文件上传失败',
@@ -53,26 +62,50 @@ export async function uploadFile(
 
   return new Promise<UploadedFile>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+
     xhr.open('POST', UPLOAD_ENDPOINT);
     xhr.timeout = 120_000;
-    // 鉴权与 apiFetch 对齐（Bearer token）；其余头交给浏览器（multipart 边界不能手写）
-    for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
+    // 鉴权头走共用构造函数（§5.4）：与 `apiFetch` 同一份实现，避免
+    // 「上传时登录过期」与「普通请求时登录过期」表现不一致。
+    // 其余头交给浏览器（multipart 边界不能手写）。
+    for (const [name, value] of Object.entries(buildRequestHeaders())) {
+      xhr.setRequestHeader(name, value);
+    }
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total);
     };
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          resolve(JSON.parse(xhr.responseText) as UploadedFile);
-        } catch {
-          reject(new ApiError(xhr.status, null, '文件上传失败：响应不是有效 JSON'));
-        }
+      cleanup();
+      // 401 / 非 2xx 的归一化交给共用函数（与 apiFetch 同一份实现）
+      try {
+        settleResponse(xhr.status, xhr.responseText, {
+          fallbackMessage: '文件上传失败，请稍后重试',
+        });
+      } catch (err) {
+        reject(err);
         return;
       }
-      reject(new ApiError(xhr.status, xhr.responseText || null, '文件上传失败，请稍后重试'));
+      try {
+        resolve(JSON.parse(xhr.responseText) as UploadedFile);
+      } catch {
+        reject(new ApiError(xhr.status, null, '文件上传失败：响应不是有效 JSON'));
+      }
     };
-    xhr.onerror = () => reject(new ApiError(0, null, '文件上传失败：网络错误'));
-    xhr.ontimeout = () => reject(new ApiError(0, null, '文件上传超时，请重试'));
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, null, '文件上传失败：网络错误'));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(timeoutError(120_000));
+    };
     xhr.send(formData);
   });
 }
@@ -81,6 +114,7 @@ export async function uploadFiles(
   files: File[],
   onProgress?: (fileIndex: number, fraction: number) => void,
   sessionId?: string | null,
+  signal?: AbortSignal,
 ): Promise<UploadedFile[]> {
   return Promise.all(
     files.map((file, index) =>
@@ -88,6 +122,7 @@ export async function uploadFiles(
         file,
         onProgress ? (fraction) => onProgress(index, fraction) : undefined,
         sessionId,
+        signal,
       ),
     ),
   );
@@ -97,39 +132,6 @@ export async function uploadFiles(
 // 透明加密诊断
 // ---------------------------------------------------------------------------
 
-export type ProbeVerdict = {
-  filename: string;
-  size: number;
-  /** plain = 明文（链路正常）；cipher = 密文（客户端读不到明文）；empty = 空文件 */
-  kind: 'plain' | 'cipher' | 'empty';
-  detail: string;
-  /** 前 16 字节 hex，便于人工核对 */
-  head: string;
-  advice: string;
-};
-
-/**
- * 上传前诊断：判断客户端（浏览器）读到的是明文还是密文。
- *
- * 透明加密环境下，若浏览器在白名单内，读到的就是明文，服务端也会收到明文。
- * 若返回 cipher，说明浏览器不在白名单，普通 Web 上传拿不到明文。
- *
- * 不落盘，只在内存里看文件头，开销极小。可在首次上传时调一次。
- */
-export async function probeEncryption(file: File): Promise<ProbeVerdict> {
-  const formData = new FormData();
-  formData.append('file', file);
-
-  return apiFetch<ProbeVerdict>(
-    PROBE_ENDPOINT,
-    {
-      method: 'POST',
-      body: formData,
-      timeoutMs: 30_000,
-    },
-    '加密诊断失败',
-  );
-}
 
 /** 文件头魔数判定（纯前端版本，不发网络请求，用于即时反馈） */
 const PLAIN_MAGIC: { bytes: number[]; label: string }[] = [

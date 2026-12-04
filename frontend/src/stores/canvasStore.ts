@@ -105,9 +105,9 @@ export function buildStudioPosterSvg(opts: {
 
 export const STUDIO_PALETTES: [string, string, string][] = [
   ['#1d4ed8', '#3b82f6', '#0f172a'],
-  ['#4f46e5', '#7c3aed', '#1e1b4b'],
+  ['#0f766e', '#0d9488', '#1e1b4b'],
   ['#0f766e', '#0ea5e9', '#0f172a'],
-  ['#b45309', '#e11d48', '#1f1629'],
+  ['#b45309', '#e11d48', '#1e293b'],
 ];
 
 // 画布初始为空：作品由 AI 生成或从工作区加载，不再内置演示海报。
@@ -156,7 +156,7 @@ export const useCanvasStore = create<CanvasState>()(
               label: '参考关联',
               style: { stroke: '#6366f1', strokeWidth: 2 },
               labelStyle: { fill: '#ffffff', fontSize: 10, fontWeight: 600 },
-              labelBgStyle: { fill: '#4f46e5', fillOpacity: 0.92 },
+              labelBgStyle: { fill: '#0f766e', fillOpacity: 0.92 },
               labelBgPadding: [6, 3],
               labelBgBorderRadius: 10,
             },

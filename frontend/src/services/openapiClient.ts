@@ -11,6 +11,7 @@
 import createClient, { type Middleware } from 'openapi-fetch';
 import type { paths } from '../types/api-schema';
 import { authHeaders } from './authService';
+import { handleUnauthorized } from './apiClient';
 
 const authMiddleware: Middleware = {
   async onRequest({ request }) {
@@ -20,11 +21,26 @@ const authMiddleware: Middleware = {
     }
     return request;
   },
+  async onResponse({ response }) {
+    if (response.status === 401) {
+      handleUnauthorized();
+    }
+    return response;
+  },
+};
+
+const fetchWithTimeout: typeof globalThis.fetch = (input, init) => {
+  if (init?.signal) return globalThis.fetch(input, init);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 30_000);
+  return globalThis.fetch(input, { ...init, signal: controller.signal }).finally(() => {
+    window.clearTimeout(timer);
+  });
 };
 
 export const apiV1 = createClient<paths>({
   baseUrl: '',
-  fetch: globalThis.fetch.bind(globalThis),
+  fetch: fetchWithTimeout,
 });
 
 apiV1.use(authMiddleware);
