@@ -27,7 +27,7 @@ AgenticOS 是一个前后端分离的智能体平台。它把「大模型 + 工�
 
 ### 关键能力
 
-- **多智能体编排** —— Leader-Worker 并行分解复杂任务
+- **异步子代理** —— 通过 DeepAgents `task()` 与自研后台任务并行分解复杂任务（无 Leader-Worker 角色编排）
 - **HITL 人工审批** —— 工具调用按粒度授权，危险操作必须人工确认后才执行
 - **会话级工作区** —— 每个会话独立文件沙箱，AI 只能读写自己的 `uploads/` 与 `outputs/`
 - **知识库 + 知识图谱** —— 混合检索（字面 + 语义 + 重排），Wiki 化沉淀
@@ -122,7 +122,7 @@ AgenticOS/
 │   │   ├── services/         # Agent / Skill / 知识库 / PPT 等
 │   │   └── tools/            # 工具实现
 │   ├── alembic/              # 数据库迁移
-│   └── tests/                # 679 个测试
+│   └── tests/                # 1800+ 个测试（以 `uv run pytest --collect-only -q` 为准）
 ├── frontend/                 # React 19 + Vite + Tailwind 4
 │   └── src/
 │       ├── pages/            # 路由页面
@@ -157,7 +157,7 @@ cd frontend && npm run build
 - 圆角：控件 8px / 卡片 12px / 弹层 16px
 - 阴影：双层叠加，`shadow-sm` 到 `shadow-xl`
 
-详见 [DESIGN.md](DESIGN.md)。
+设计约定详见 [AGENTS.md](AGENTS.md) 的「Frontend design system」章节。
 
 ---
 

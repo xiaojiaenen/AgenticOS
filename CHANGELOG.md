@@ -10,6 +10,66 @@
 
 ## [Unreleased]
 
+### Security — 全量优化方案攻坚（2026-12-04 ~ 2026-12-05）
+
+按 `docs/design/2026-12-04-全量优化方案.md` 执行的一轮系统性质量攻坚。
+P0 十条全部关闭、P1 四十条全部修复、9 项用户决策全部落地。
+
+**P0 安全（会被打穿的）**
+
+- **私密站点令牌可当登录令牌**（提权）：分享链接里的 30 天令牌带
+  `sub=<部署者>` 但不带 `sid`，会话吊销检查整段跳过 → 拿到链接等于拿到
+  站点所有者全站凭证。`deps.py` 现在拒绝任何带 `scope` 的令牌。
+- **公开对话端点无鉴权 + 零配额 + 客户端可控 session_id**：匿名调用者传
+  他人 `session_id` 可载入对方全量历史、回传 `user_email`、并写入受害者
+  会话。现在 session_id 由服务端签发（token 绑定 slug）、配额归属发布者、
+  `max_steps` 收敛到 profile 上限、访问码常量时间比较。
+- **模型生成的 HTML 在同源 iframe 执行**：可读走 `auth_token` = 账号接管。
+  预览 iframe 去掉 `allow-same-origin` + 收紧 CSP。
+- **审批改参越权**：改参在 schema 校验之后替换 kwargs，审批人可把
+  `workspace` 改成 `/etc` 读宿主机任意文件。现在改参执行前重跑 jsonschema
+  + `signature.bind`，并禁止绝对路径/`..` 穿越。
+- **子代理绕过 HITL**：`task()` 可零审批执行 `run_python_script` 等写工具。
+  子代理现在只暴露只读工具。
+
+**P0 功能失效**
+
+- **所有内置工具下发的 parameters 是空对象**：`getattr(tool, "schema")` 在
+  pydantic v2 下取到废弃绑定方法，异常被吞后降级成空 schema → 模型看不到
+  `ls`/`read_file`/`glob`/`grep` 的任何参数名。团队为此写了三层补偿
+  （参数名别名修复 + 中文长描述 + 默认值注入），全部删除。
+- **PPT 导出时所有网络图片被静默丢弃**（两个独立成因：相对路径在临时目录
+  失效 + 实体修复排在图片内联之后）。
+- **质量门关键词永不命中** → `<script>`/事件属性全部降级为警告。
+- **深色模式下工具结果与 Wiki 正文对比度 1.76:1**（不可读）。
+- **迁移链与模型互相矛盾**（生产起不来）：删除 `stamp head` 兜底
+  （它把 40 个迁移标记为已应用却从未执行），迁移失败一律 raise，
+  新增启动 schema 自检。
+- **前端运行态是全局单值** → 跨会话串台。
+
+**架构收敛**
+
+- `AuditColumnsMixin` 从 `Base` 摘出：52 张表删除 4 个软删列，11 个业务
+  实体显式继承（迁移 0045，不兼容老数据）。
+- `message_json` 双写收敛：指纹改结构化列 → 停止写 blob → 0044 清空存量，
+  存储减半。
+- 令牌 `typ`/`aud` 声明：5 处签发写入、7 处校验，三种令牌不再能跨用途混用。
+- 归属校验统一到 `services/ownership.py`（此前四处各写一遍、口径互不相同）。
+- 能力清单从 `TOOL_CATALOG` 自动派生（旧手写 6 类完全不知道 `analyze_data` /
+  生图 / MCP 工具）。
+- 工具失败判定改用 `ToolMessage.status` 结构化信号，英文文本匹配降级为兜底。
+- 前端 SSE 事件穷尽性门禁：`AgentEventName` 联合类型 + `never` 断言，
+  后端新增事件变编译错误。
+
+**新增迁移**：0034-0045（12 个）。**新增回归测试文件 66 个**。
+**删除死代码**：`design_craft.py`、`svg_layouts.py`(95KB)、`cache_service`
+5 方法、`session_storage` 2 方法、灵动岛引擎（30+ 文件）、
+`seed_workflow_canvas_e2e.py`，约 2600 行。
+
+**验证**：后端 2103 passed / 7 skipped；前端 399 passed / 65 文件；
+tsc 0 错误、eslint 0 error（49 warning 未超基线）、verify:css OK、
+gen:api:check OK、vite build 成功。
+
 ### Feat — 作品库增强 + 登录宽限期借池（2026-11-20）
 
 **企业网关登录宽限期（LLM）**

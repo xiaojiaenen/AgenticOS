@@ -360,11 +360,13 @@ HTTP + 工具层实测后发现并修复 4 个真问题：
 ### Permission matrix（统一权限系统）
 
 权限系统是「角色 × 权限点矩阵 + 三层落地」（主流 SaaS 形态），`app/core/roles.py` 的
-5 角色 / 14 capability 是粗粒度分组，`app/core/permission_catalog.py` 定义 40 个细粒度
-权限点（`资源:动作`，如 `user:create` / `kb:delete` / `ppt:export`）：
+5 角色 / 14 capability 是粗粒度分组，`app/core/permission_catalog.py` 定义 42 个细粒度
+权限点（`资源:动作`，如 `user:view` / `user:create` / `kb:delete` / `ppt:export`）：
 
 - **存储**：`RoleModel.permissions_json`（角色自定义权限点；null = 用内置角色默认展开）+ `UserRoleModel`（用户 ↔ 角色多对多，支持多角色并集；`users.role` 保留为主角色兼容存量）
 - **判定**：`app/services/permission_checker.py` 是唯一运行时入口（`permissions_for_user` / `has_permission` / `can_enter_admin_by_permissions`）；`deps.require_perm(point)` 给端点用；Casbin 退守 KB 行级 ACL（各司其职，不再双轨割裂）
+- **最小权限与隐含关系（2026-12-02）**：`user:view` 是只读点，查询用户走它、写操作走 `user:create/edit/delete/role`；`permission_catalog.IMPLIED_PERMISSIONS` 定义「写权限隐含 `user:view`」，`permissions_for_user` 统一展开——存量矩阵只勾 `user:edit` 的角色无需迁移就仍能看用户列表，反过来只给 `user:view` 可实现只读审计员。`llmops` 的 traces/feedback/evals 不再用 `is_admin_like` 角色硬编码看全量，改按 `audit:logs` / `audit:metrics` 权限点（无点仍看自己的）；审批中心聚合端点改为 `require_any_perm(approval:review, gallery:approve, settings:edit)`，激活原本无消费方的 `approval:review`。
+- **前后端口径一致（2026-12-02）**：后台导航项（`frontend/src/config/adminNav.ts`）声明 `point`/`points`（=后端实际 `require_perm` 的点），`canAccessAdminTab()` 是侧栏/卡片网格/深链校验共用的唯一判定；无 point 的自服务面板才退回 capability。管理组件增删改按钮按 `usePermission().can(point)` 隐藏。旧缓存无 `permissions[]` 时退回 capability，避免升级瞬间把人挡在门外。
 - **API**：`/api/v1/permission-matrix/{catalog,roles,roles/{slug},users/{id}/roles,me}`，管理员可勾选角色权限点、给用户分配额外角色、一键恢复角色默认
 - **三层落地**：路由（can_enter_admin 后端统一下发）→ 按钮（前端 `usePermission` hook + `<Permission>` 组件）→ 后端（`require_perm` 兜底；前端隐藏只是体验）
 - **下发**：登录响应与 `/auth/me` 都带 `permissions[]` + `can_enter_admin`（`UserPublic`），前端不再自己重算口径；旧缓存兜底收紧为按角色的明确能力表
@@ -378,7 +380,7 @@ HTTP + 工具层实测后发现并修复 4 个真问题：
 - **权限矩阵假开关修复**：7 个原本无消费方的权限点全部接入——KB 类通过 `require_kb_access(permission_point=...)` 参与行级判定（全局点放行 + 资源归属并存，不破坏普通用户自管）；`agent:delete` 走 require_perm + 服务层归属校验；`agent:publish` 纳入 user:manage 分组并参与上架校验。
 - **知识库编译可恢复**：失败时写 `error_message`（含原因），新增 `POST /bases/{kb_id}/documents/{doc_id}/recompile`（需 kb:upload），前端文档列表显示失败原因 + 一键重试。
 - **智能体配置完整性**：MCP 工具提示文案改为真实语义；还原默认补齐 visibility/audience/external_systems；版本回滚恢复 skills 绑定与 approval_sub_tools；slug 并发冲突捕获 IntegrityError 换 slug 重试；Skill 绑定拒绝已停用项；智能体可绑定知识库白名单（agent_profiles.knowledge_base_ids_json，知识库工具按会话 profile 取交集过滤）；公开会话用发布者身份检索知识库。
-- **计划模式（先规划后执行）**：`plan_mode` 经前端开关 → service → runtime_profile → orchestrator（追加 PLAN_MODE_PROMPT_SUFFIX）+ factory（工具过滤）全链路打通。修复了两个真 bug：① 工具过滤原先只作用于 builtin 插件，app/tools/*.py（发邮件/部署/生图/写文件）与 MCP 工具仍注册 —— 现在注册表构建后按只读白名单统一过滤（实测计划模式仅剩 4 个只读工具）；② 原先"批准后才动手"是空承诺 —— 现在计划输出后前端显示「批准并执行」按钮，点击后关闭计划模式并把计划文本回灌模型执行。
+- **计划模式已下线（2026-12-02 用户决策）**：曾经的 `plan_mode`（先规划后执行）全链路已整体删除——前端开关/store/hook/「批准并执行」气泡、后端 schema/service/runtime_profile/orchestrator 的 PLAN_MODE_PROMPT_SUFFIX、factory 的只读工具过滤、approval_policy 的 `plan_mode_blocked_tools`、OpenAI 兼容端点的 `plan_mode` 参数，以及对应测试。审批三档（ask/auto/full）保留不变；PPT 自己的 `ppt_phase`（planning/confirming/generating）是另一套生成阶段，与此无关、仍在使用。
 - **刷新后气泡分裂修复**：后端把 ReAct 每一轮 LLM 步骤各存一条 assistant（先给正文、中间轮发起工具、最后一轮再给正文），实时流式时所有 delta 累积到一条消息所以只显示一个气泡；历史映射此前只合并「空壳」行、最后一条有正文的另起气泡 → 刷新后分裂成两个。`backendMessageMapper` 改为以 user 消息为轮次分界，同一轮后续 assistant 全部并入同一气泡（正文/工具/reasoning/产物/块都追加），测试断言同步更新。
 - **Admin tab keep-alive**：24 个面板用 `visitedTabs` + `hidden` 保留挂载，切回不重挂载、筛选/滚动状态不丢、自管 fetch 不重复请求
 - **长列表分页（全服务端）**：知识库文档/Wiki 端点用 `X-Total-Count` 响应头 + limit/offset，前端 `apiFetchPaged` 读取并配统一 `<Pagination>`；审批中心 `/admin/approvals/pending?limit&offset` 返回 `pagination` 元信息（每类 total/pages/current）。所有分页按钮统一组件，无手写上一页/下一页。
@@ -505,7 +507,7 @@ frontend/src/
     useChatScroll.ts, useChatSearch.ts, useDragAndDrop.ts
     useInputSuggest.ts             # input suggestions
     useTheme.ts                    # theme management
-    useConfirm.tsx                 # confirmation dialog
+    useConfirm.tsx                 # （文档曾列此文件，实际不存在；确认弹窗统一用 shadcn AlertDialog）
   stores/
     chatStore.ts                   # zustand: chat UI state + session DATA (sessions,
                                    #   currentSessionId, runStatus, pendingDecisions).
@@ -548,11 +550,11 @@ Vite config: `@` path alias resolves to `frontend/src`. Production build splits 
 
 Default SQLite at `./data/agenticos.db`. Configurable to MySQL via `DATABASE_URL`. Tables: users, auth_sessions, agent_sessions, agent_messages, agent_usage_events, agent_tool_configs, agent_profiles, agent_profile_tools, skills, agent_profile_skills, user_installed_agents, agent_approvals, ppt_artifacts, video_artifacts (legacy, mode removed), user_email_credentials, announcements, external_systems (+external_apis/params/credentials), memory entries, knowledge base tables (kb_*), system_settings, agent_run_traces, api_keys, email_verification_codes.
 
-Schema evolution is two-stage on startup: `Base.metadata.create_all()` creates missing tables, then `_apply_pending_migrations()` runs alembic (`backend/alembic/versions/`, 30 migrations) — `upgrade head` if `alembic_version` exists, fresh DB replay via `upgrade head` then fallback `stamp head` (development only; production re-raises and blocks startup); migration failure logs but does not block startup in dev. The baseline migration must be kept in sync with `models.py` by hand (see `baseline_20260930.py`). `seed_tool_configs()` and `seed_agent_profiles()` run on every startup (idempotent upserts). The first registered user automatically becomes admin.
+Schema evolution is two-stage on startup: `Base.metadata.create_all()` creates missing tables, then `_apply_pending_migrations()` runs alembic (`backend/alembic/versions/`, 45 migrations) — `upgrade head` if `alembic_version` exists, else full-chain replay from an empty version table. **`stamp head` 兜底已删除**（2026-12-04）：它把 40 个迁移标记为已应用却从未执行，schema 从此永久残缺且不再重试（存量库实证 `agent_messages` 只有 3 列）。现在无论开发/生产，迁移失败都直接 raise；存量库对齐改用显式运维命令 `python -m alembic stamp head`。紧随其后有 `_assert_schema_matches_models()` 启动自检：对比 `models.py` 声明的列与库里实际列，缺失时生产阻断、开发告警。The baseline migration must be kept in sync with `models.py` by hand (see `baseline_20260930.py`). `seed_tool_configs()` and `seed_agent_profiles()` run on every startup (idempotent upserts). The first registered user automatically becomes admin.
 
 ### Tests
 
-Backend tests use pytest with `httpx` for async HTTP testing. The pytest config sets `pythonpath = ["."]` so tests can import directly from `app.*`. Run with `uv run pytest`. Current baseline: **1583 passed / 23 skipped, 0 failed**（workflow 下线后 81 个 workflow 测试随模块删除；2026-11-26 性能 / 功能缺陷 / 附件数据分析 / 产物展示排查累计新增 80+ 回归测试）. CI database matrix honors explicit `DATABASE_URL` so PG/MySQL jobs actually run against those dialects.
+Backend tests use pytest with `httpx` for async HTTP testing. The pytest config sets `pythonpath = ["."]` so tests can import directly from `app.*`. Run with `uv run pytest`. Current baseline: **2103 passed / 7 skipped, 2 failed**（2026-12-05 实测。2 个失败是本地缺 `sops` / `latex` 外部二进制，与代码无关；另有 `test_catalog_sync_prune` 全量跑偶发失败、单跑通过，属测试间状态污染的 flaky）。前端 `vitest run` 399 passed / 65 文件。CI database matrix honors explicit `DATABASE_URL` so PG/MySQL jobs actually run against those dialects；PG job 额外注入 `AGENTICOS_PG_TEST_URL`（`test_postgres_dualtrack.py` 读它，缺了就整文件 skip —— 此前 PG 双轨在 CI 里从未真正跑过）.
 
 Tests cover: auth, agent stream, tool config, users, dashboard, skills, agent profiles, agent service, langgraph engine contracts (`test_langgraph_engine.py` — 直答/工具/HITL/拒绝/审批元数据/流式累积 delta 回归), HITL phase 3 (`test_hitl_phase3.py` — 四决策/并发/过期/pub-sub), llm providers (native gateway retry/usage contracts), MCP, website mode defaults, local skill import, health, SVG to PPTX, theme token resolver, KB retrieval (LlamaIndex: hybrid score semantics / Chinese recall top-3 / retriever cache / ACL), artifact slug inference (website artifacts must be session-scoped — never a global "most recent dist" scan), alembic migration chain integrity (含新列登记清单 + 索引级联删除), task queue ops registry (test_task_queue_ops.py), pgvector probe/degrade contract (test_kb_pgvector.py), RAGAS dataset contract (test_eval_ragas_poc.py, fake-module), log request context (test_log_context.py).
 

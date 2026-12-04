@@ -8,7 +8,7 @@
 # 后端
 cd backend
 uv sync
-uv run pytest          # 679 个测试，提交前必须全绿
+uv run pytest          # 1800+ 个测试，提交前必须全绿（数量以 --collect-only 为准）
 
 # 前端
 cd frontend
@@ -45,7 +45,7 @@ refactor(ppt): 幻灯片目录并入会话工作区
 
 ### 后端（Python）
 
-- 遵循 PEP 8，行宽 100
+- 遵循 PEP 8，行宽 120（与 backend/pyproject.toml 的 ruff 配置一致）
 - 类型注解尽量完整（`from __future__ import annotations`）
 - **注释解释「为什么」，不解释「是什么」** —— 代码本身能说明是什么
 - 遇到上游缺陷/踩坑，把坑写进注释，避免下一个人重踩
@@ -53,7 +53,7 @@ refactor(ppt): 幻灯片目录并入会话工作区
 ### 前端（TypeScript / React）
 
 - 函数组件 + hooks，不写 class 组件
-- 样式用 Tailwind 工具类，遵循 `DESIGN.md` 的 token 约定
+- 样式用 Tailwind 工具类，遵循 `AGENTS.md`「Frontend design system」章节的 token 约定（禁止硬编码浅色类，深色必须 `dark:` 成对；`npm run verify:css` 会校验）
 - 组件文件超过 400 行考虑拆分
 - 交互元素必须有 `aria-label` 或可见文本
 
