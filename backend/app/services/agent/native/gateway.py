@@ -30,6 +30,9 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
+from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+
 from app.core.config import get_settings
 from app.services.agent.native.types import (
     FINISH_REASONS,
@@ -117,7 +120,26 @@ def tools_to_openai(tools: list[Tool] | None) -> list[dict] | None:
         if isinstance(tool, dict) and "type" in tool:
             out.append(tool)  # 已经是 OpenAI schema
             continue
-        schema = getattr(tool, "schema", None) or getattr(tool, "args_schema", None)
+        # LangChain BaseTool 优先走官方转换器。之前这里自己推断 schema：
+        # `getattr(tool, "schema", None)` 在 pydantic v2 下取到的是**绑定的废弃
+        # 方法** `BaseModel.schema`（真值），于是走 `callable(schema) → schema()`
+        # 分支抛 PydanticInvalidForJsonSchema，被 except 吞掉后降级成空参数 ——
+        # ls/read_file/glob/grep/task 的 parameters 全是 {}，模型看不到任何参数名，
+        # 只能靠描述里的中文提示猜。团队为此写了三层补偿（别名修复 middleware、
+        # 默认参数注入、长描述），本质是在补这一个 bug。
+        if isinstance(tool, BaseTool):
+            try:
+                out.append(convert_to_openai_tool(tool))
+                continue
+            except Exception:  # noqa: BLE001 —— 转换器失败再退回下方通用推断
+                logger.warning(
+                    "convert_to_openai_tool failed for %s",
+                    getattr(tool, "name", "unknown"),
+                    exc_info=True,
+                )
+        # 非 LangChain 工具（自研 Tool dataclass 等）：用 args_schema 推断。
+        # 注意不要碰 `tool.schema` —— 见上面的注释。
+        schema = getattr(tool, "args_schema", None)
         if schema is not None:
             try:
                 if hasattr(schema, "model_json_schema"):
@@ -127,6 +149,11 @@ def tools_to_openai(tools: list[Tool] | None) -> list[dict] | None:
                 else:
                     params = schema
             except Exception:  # Pydantic CallableSchema 等不可序列化字段 → 降级
+                logger.warning(
+                    "schema inference failed for tool %s",
+                    getattr(tool, "name", "unknown"),
+                    exc_info=True,
+                )
                 params = {"type": "object", "properties": {}}
             out.append({
                 "type": "function",
@@ -500,9 +527,14 @@ class NativeLLMGateway:
             emitted = False
             try:
                 async for chunk in self._stream_once(messages, tools, **kwargs):
-                    if chunk.content or chunk.reasoning_content or chunk.tool_calls_complete:
-                        emitted = True
                     yield chunk
+                    # 已下发的**任何**帧都算"已产出"，绝不能重试。
+                    #
+                    # 此前只统计 content / reasoning_content / tool_calls_complete，
+                    # 漏了 tool_calls_delta：一次"参数吐了一半、上游断流"会触发
+                    # 整段重试，LangChain 侧把两次的 args 前后拼接 → 非法 JSON
+                    # 或错位参数（docstring 明明写着"已产出内容绝不重试"）。
+                    emitted = True
                 return
             except Exception as exc:  # noqa: BLE001 —— 分类由 _is_retryable 决定
                 last_error = exc

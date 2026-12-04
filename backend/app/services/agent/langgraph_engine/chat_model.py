@@ -10,6 +10,7 @@ LangChain 生态没有任何等价物。这里不做"替换"，做**挂接**：L
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 from typing import Any, Iterator, Optional
@@ -21,6 +22,15 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from pydantic import ConfigDict, PrivateAttr
 
 _logger = logging.getLogger("agenticos.langgraph.chat_model")
+_usage_tracker_var: contextvars.ContextVar[Any] = contextvars.ContextVar("_usage_tracker", default=None)
+
+
+def set_usage_tracker(tracker: Any) -> contextvars.Token[Any]:
+    return _usage_tracker_var.set(tracker)
+
+
+def reset_usage_tracker(token: contextvars.Token[Any]) -> None:
+    _usage_tracker_var.reset(token)
 
 
 def _args_to_dict(arguments: Any) -> dict:
@@ -135,51 +145,57 @@ class GatewayChatModel(BaseChatModel):
 
     # ── 同步 generate（LangGraph 同步节点在 executor 线程里跑，无运行循环）──
 
-    def _generate(
+    async def _collect_generation(self, native_msgs, tools) -> tuple[str, str, list, dict | None, str | None]:
+        """把网关的流式块收成一次性 ChatResult 所需的数据。
+
+        _generate（同步）与 _agenerate（异步）此前各写了一份完全相同
+        的 30 行 `_collect`，漂移风险高（改一处漏一处）。统一到这里。
+        """
+        response = await self.gateway.generate(messages=native_msgs, tools=tools, stream=True)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        usage: dict[str, Any] | None = None
+        finish_reason: str | None = None
+        async for chunk in response:
+            if chunk.content:
+                content_parts.append(chunk.content)
+            reasoning = getattr(chunk, "reasoning_content", None)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+            complete = getattr(chunk, "tool_calls_complete", None)
+            if complete:
+                tool_calls = [
+                    {
+                        "name": getattr(call.function, "name", ""),
+                        "args": _args_to_dict(getattr(call.function, "arguments", {})),
+                        "id": getattr(call, "id", None),
+                    }
+                    for call in complete
+                ]
+            chunk_usage = getattr(chunk, "usage", None)
+            if isinstance(chunk_usage, dict) and chunk_usage.get("total_tokens"):
+                usage = chunk_usage
+            if getattr(chunk, "finish_reason", None):
+                finish_reason = chunk.finish_reason
+        return "".join(content_parts), "".join(reasoning_parts), tool_calls, usage, finish_reason
+
+    def _build_result(
         self,
-        messages: list[BaseMessage],
-        stop: Optional[list[str]] = None,
-        run_manager: Optional[CallbackManagerForLLMRun] = None,
-        **kwargs: Any,
+        collected: tuple[Any, Any, Any, Any, Any],
+        started: float,
+        tracker: Any,
     ) -> ChatResult:
+        """把 `_collect_generation` 的返回值组装成 `ChatResult`（单一实现）。
+
+        **为什么提取**（§8.8）：`_generate` 与 `_agenerate` 此前是逐行重复的
+        两份代码（只有 `asyncio.run(...)` vs `await ...` 的区别）。任何对
+        结果组装逻辑的修改都要记得改两处 —— 漏一处就会出现"同步路径与异步
+        路径行为不同"的隐蔽 bug（例如 reasoning 字段只在一边透传）。
+        """
         import time
 
-        native_msgs = lc_to_native_messages(messages)
-        tools = kwargs.get("tools")
-        tracker = self._usage_tracker
-        started = time.monotonic()
-
-        async def _collect():
-            response = await self.gateway.generate(messages=native_msgs, tools=tools, stream=True)
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            tool_calls: list[dict[str, Any]] = []
-            usage: dict[str, Any] | None = None
-            finish_reason: str | None = None
-            async for chunk in response:
-                if chunk.content:
-                    content_parts.append(chunk.content)
-                reasoning = getattr(chunk, "reasoning_content", None)
-                if reasoning:
-                    reasoning_parts.append(reasoning)
-                complete = getattr(chunk, "tool_calls_complete", None)
-                if complete:
-                    tool_calls = [
-                        {
-                            "name": getattr(call.function, "name", ""),
-                            "args": _args_to_dict(getattr(call.function, "arguments", {})),
-                            "id": getattr(call, "id", None),
-                        }
-                        for call in complete
-                    ]
-                chunk_usage = getattr(chunk, "usage", None)
-                if isinstance(chunk_usage, dict) and chunk_usage.get("total_tokens"):
-                    usage = chunk_usage
-                if getattr(chunk, "finish_reason", None):
-                    finish_reason = chunk.finish_reason
-            return "".join(content_parts), "".join(reasoning_parts), tool_calls, usage, finish_reason
-
-        content, reasoning, tool_calls, usage, finish_reason = asyncio.run(_collect())
+        content, reasoning, tool_calls, usage, finish_reason = collected
         if tracker is not None:
             tracker.record_llm_call(
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -197,8 +213,28 @@ class GatewayChatModel(BaseChatModel):
             tool_calls=tool_calls,
             response_metadata={"finish_reason": finish_reason, "model": self.model_name},
         )
-        generation = ChatGeneration(message=message, generation_info={"finish_reason": finish_reason})
+        generation = ChatGeneration(
+            message=message, generation_info={"finish_reason": finish_reason}
+        )
         return ChatResult(generations=[generation])
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: Optional[list[str]] = None,
+        run_manager: Optional[CallbackManagerForLLMRun] = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        import time
+
+        tracker = _usage_tracker_var.get() or self._usage_tracker
+        started = time.monotonic()
+        collected = asyncio.run(
+            self._collect_generation(
+                lc_to_native_messages(messages), kwargs.get("tools")
+            )
+        )
+        return self._build_result(collected, started, tracker)
 
     async def _agenerate(
         self,
@@ -210,61 +246,12 @@ class GatewayChatModel(BaseChatModel):
         """原生异步生成（避免默认走 executor 线程调 _generate → asyncio.run）。"""
         import time
 
-        wuwei_msgs = lc_to_native_messages(messages)
-        tools = kwargs.get("tools")
-        tracker = self._usage_tracker
+        tracker = _usage_tracker_var.get() or self._usage_tracker
         started = time.monotonic()
-
-        async def _collect():
-            response = await self.gateway.generate(messages=wuwei_msgs, tools=tools, stream=True)
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            tool_calls: list[dict[str, Any]] = []
-            usage: dict[str, int] | None = None
-            finish_reason: str | None = None
-            async for chunk in response:
-                if chunk.content:
-                    content_parts.append(chunk.content)
-                reasoning = getattr(chunk, "reasoning_content", None)
-                if reasoning:
-                    reasoning_parts.append(reasoning)
-                complete = getattr(chunk, "tool_calls_complete", None)
-                if complete:
-                    tool_calls = [
-                        {
-                            "name": getattr(call.function, "name", ""),
-                            "args": _args_to_dict(getattr(call.function, "arguments", {})),
-                            "id": getattr(call, "id", None),
-                        }
-                        for call in complete
-                    ]
-                chunk_usage = getattr(chunk, "usage", None)
-                if isinstance(chunk_usage, dict) and chunk_usage.get("total_tokens"):
-                    usage = chunk_usage
-                if getattr(chunk, "finish_reason", None):
-                    finish_reason = chunk.finish_reason
-            return "".join(content_parts), "".join(reasoning_parts), tool_calls, usage, finish_reason
-
-        content, reasoning, tool_calls, usage, finish_reason = await _collect()
-        if tracker is not None:
-            tracker.record_llm_call(
-                latency_ms=int((time.monotonic() - started) * 1000),
-                usage_emitted=usage is not None,
-            )
-
-        additional: dict[str, Any] = {}
-        if reasoning:
-            additional["reasoning_content"] = reasoning
-        if isinstance(usage, dict):
-            additional["usage"] = usage
-        message = AIMessage(
-            content=content,
-            additional_kwargs=additional,
-            tool_calls=tool_calls,
-            response_metadata={"finish_reason": finish_reason, "model": self.model_name},
+        collected = await self._collect_generation(
+            lc_to_native_messages(messages), kwargs.get("tools")
         )
-        generation = ChatGeneration(message=message, generation_info={"finish_reason": finish_reason})
-        return ChatResult(generations=[generation])
+        return self._build_result(collected, started, tracker)
 
     # ── 流式 ─────────────────────────────────────────────────────────────
 
@@ -279,7 +266,7 @@ class GatewayChatModel(BaseChatModel):
 
         native_msgs = lc_to_native_messages(messages)
         tools = kwargs.get("tools")
-        tracker = self._usage_tracker
+        tracker = _usage_tracker_var.get() or self._usage_tracker
         started = time.monotonic()
 
         response = await self.gateway.generate(messages=native_msgs, tools=tools, stream=True)

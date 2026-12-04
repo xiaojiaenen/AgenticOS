@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+
 from langchain_core.tools import StructuredTool
 from langgraph.prebuilt import ToolRuntime
 
@@ -76,24 +77,24 @@ def _validate_modified_arguments(tool: Any, arguments: dict[str, Any]) -> None:
     if not isinstance(arguments, dict):
         raise ValueError("修改后的参数必须是 JSON 对象")
 
-    # 1) 原生 schema + 签名校验（与原 Tool.invoke 路径一致）
+    # 1) workspace 越权防护（前置拦截，避免 schema 报错掩盖清晰的安全拒绝提示）
+    if "workspace" in arguments:
+        from pathlib import Path, PurePosixPath
+
+        ws = str(arguments.get("workspace") or "")
+        if Path(ws).is_absolute() or PurePosixPath(ws).is_absolute() or ws.startswith(("/", "\\")):
+            raise ValueError("禁止通过审批改参指定绝对路径 workspace（越权读宿主机文件）")
+        parts = [p for p in ws.replace("\\", "/").split("/") if p]
+        if ".." in parts:
+            raise ValueError("workspace 禁止包含 .. 路径穿越")
+
+    # 2) 原生 schema + 签名校验（与原 Tool.invoke 路径一致）
     try:
         cache = tool._validation_cache()  # noqa: SLF001 —— 同包适配层
         cache["validator"].validate(arguments)
         cache["signature"].bind(**arguments)
     except Exception as exc:  # ValidationError / TypeError 等
         raise ValueError(f"修改后的参数未通过校验：{exc}") from exc
-
-    # 2) workspace 越权防护
-    if "workspace" in arguments:
-        from pathlib import Path
-
-        ws = str(arguments.get("workspace") or "")
-        if Path(ws).is_absolute():
-            raise ValueError("禁止通过审批改参指定绝对路径 workspace（越权读宿主机文件）")
-        parts = [p for p in ws.replace("\\", "/").split("/") if p]
-        if ".." in parts:
-            raise ValueError("workspace 禁止包含 .. 路径穿越")
 
 
 @dataclass(frozen=True)
@@ -166,10 +167,15 @@ class EngineApprovalPolicy:
             return self.interrupt_on[tool_name]
         if "*" in self.auto_approve_tools or tool_name in self.auto_approve_tools:
             return None
-        # 不在任何放行名单（interrupt_on / auto_approve）→ 需要审批
-        # （与阶段 2 的 auto_approve 反推语义一致）
-        if self.approval_manager is not None:
-            return InterruptOnConfig()
+        # 未在 interrupt_on 中声明 → **放行**（决策 6，2026-12-04 修正）。
+        #
+        # 曾经这里回退成"默认拦截"（`return InterruptOnConfig()`），于是
+        # interrupt_on 变成纯装饰：管理员在后台按工具勾选的"需要审批"完全
+        # 不起作用，ask 档下连 calc/time 都会弹审批面板（默认档位，用户第一
+        # 分钟就遇到），approval_sub_tools_json 的子工具粒度也没有运行时消费方。
+        #
+        # 现在 interrupt_on 是唯一真源：只有它（以及 factory 依据
+        # Tool.execution.requires_approval 补进来的项）会让工具中断。
         return None
 
     def allowed_decisions_for(self, tool_name: str) -> tuple[str, ...]:
@@ -243,6 +249,14 @@ class EngineApprovalPolicy:
             _logger.warning(
                 "审批等待超过 %.0f 秒，按拒绝处理：tool=%s", self.approval_timeout, tool_name_of(tool)
             )
+            decide_fn = getattr(self.approval_manager, "decide", None)
+            if callable(decide_fn):
+                try:
+                    await decide_fn(
+                        request.id, status="rejected", reason="approval timed out"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             return None
 
 
@@ -272,7 +286,11 @@ def _convert_tool(tool: Any, approval_policy: EngineApprovalPolicy | None, rejec
         import uuid as _uuid
 
         real_tool_call_id = (getattr(runtime, "tool_call_id", None) if runtime is not None else None) or f"lg-{_uuid.uuid4().hex[:12]}"
-        original_arguments = dict(kwargs)  # 改参前快照，用于判断是否需要重校验
+        # 无论是否经过审批或改参，执行前均强制过服务端安全校验
+        try:
+            _validate_modified_arguments(tool, kwargs)
+        except ValueError as exc:
+            return _serialize_output({"ok": False, "error": str(exc)})
         # 有审批策略时先过审批（拒绝 → 走注册表里的 __tool_rejected__ 工具，
         # 与原路径共用同一个 handler，语义/输出一致；respond → 人工代答）
         if approval_policy is not None:
@@ -286,14 +304,11 @@ def _convert_tool(tool: Any, approval_policy: EngineApprovalPolicy | None, rejec
                 })
                 return _serialize_output(result)
             kwargs = outcome.arguments
-            # 审批改参必须在执行前重新过一遍服务端校验（schema + workspace
-            # 越权防护），否则用户可把 file 工具的 workspace 改成 /etc 等任意
-            # 宿主机路径，绕过工作区隔离。校验失败按工具错误处理。
-            if kwargs != original_arguments:
-                try:
-                    _validate_modified_arguments(tool, kwargs)
-                except ValueError as exc:
-                    return _serialize_output({"ok": False, "error": str(exc)})
+            # 审批改参后再次执行服务端校验，防止人工改参绕过约束
+            try:
+                _validate_modified_arguments(tool, kwargs)
+            except ValueError as exc:
+                return _serialize_output({"ok": False, "error": str(exc)})
         try:
             result = await _invoke_handler(tool, kwargs)
         except Exception as exc:  # noqa: BLE001 —— 工具抛异常必须转成 tool_error，不能冒泡
@@ -345,3 +360,9 @@ async def _invoke_rejected(rejected_tool: Any, arguments: dict[str, Any]) -> Any
         "original_tool": arguments.get("original_tool", ""),
         "message": arguments.get("reason", ""),
     }
+
+
+# 注：这里曾有 ToolArgRepairMiddleware（read_file 的 path→file_path 别名 +
+# ls 默认 path="/"）。它是在补 gateway.tools_to_openai 把内置工具参数 schema
+# 降级成 {} 的 bug —— schema 修好后（改用官方 convert_to_openai_tool）已删除。
+# 回归：tests/test_langgraph_engine.py::test_builtin_tools_have_non_empty_parameters

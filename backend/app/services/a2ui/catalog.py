@@ -34,7 +34,10 @@ COMPONENT_SPECS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
             "横向排列。children 是 id 数组；justify/align 取值同 Column"),
     "Card": (("child",), (), "卡片容器。child 是单个子组件 id"),
     "List": (("children",), ("direction", "align"),
-             "列表。children 是 id 数组；direction 取 vertical/horizontal"),
+              "列表。children 是 id 数组；direction 取 vertical/horizontal。"
+              "横向列表（direction=horizontal）用于展示 3-8 个同类候选项"
+              "（模板/风格/配色），前端会渲染成可左右滑动的轮播；"
+              "每项建议是一个 Card，内含图片/标题/一个 CTA"),
     "Divider": ((), ("axis",), "分隔线。axis 取 horizontal/vertical"),
     "Button": (("child", "action"), ("variant",),
                "按钮。child 是 Text 组件 id；action 是**必填对象**，"
@@ -173,7 +176,35 @@ def catalog_prompt() -> str:
 
 
 class A2uiValidationError(ValueError):
-    """组件树校验失败。消息要能让模型自我纠正。"""
+    """组件树校验失败。消息要能让模型自我纠正。
+
+    带结构化字段（code/element/fix），供生成期 lint 返回给模型就地修：
+    - ``code``：稳定的机器可读错误码（如 TOO_MANY_PRIMARY_ACTIONS）
+    - ``element``：出问题的组件 id
+    - ``fix``：具体修法
+    旧调用方只读 str(e) 不受影响。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        element: str | None = None,
+        fix: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.element = element
+        self.fix = fix
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code or "INVALID_COMPONENT",
+            "message": str(self),
+            "element": self.element or "",
+            "fix": self.fix or "",
+        }
 
 
 def _collect_child_refs(comp: dict[str, Any]) -> list[str]:
@@ -493,6 +524,65 @@ def validate_components(components: list[dict[str, Any]]) -> None:
         visited.add(node)
 
     _walk("root")
+
+    # ── 展示模式版式约束（2026-12-04，对标 ChatGPT UI guidelines）────────
+    # 目标：卡片自包含、动作克制、不做深层导航。这里只拦**明确违规**，
+    # 避免误伤合法界面：
+    # - 一个容器里超过 2 个 primary Button → 认知过载
+    # - 组件总数超过 40 → 卡片变成"应用"，应改用 fullscreen 模式
+    # 不做"禁止 Tabs" 之类硬约束（Tabs 有合法用途，已在官方 schema 里）。
+    validate_display_layout(components)
+
+
+def validate_display_layout(components: list[dict[str, Any]]) -> None:
+    """卡片版式约束：动作数上限 + 组件规模上限。
+
+    违规抛 ``A2uiValidationError``（带 code/element/fix 结构化字段），
+    生成期 lint 可直接把 ``to_dict()`` 回给模型就地修。
+    """
+    MAX_PRIMARY_ACTIONS_PER_CARD = 2
+    MAX_COMPONENTS_PER_SURFACE = 40
+
+    if len(components) > MAX_COMPONENTS_PER_SURFACE:
+        raise A2uiValidationError(
+            f"界面包含 {len(components)} 个组件，超过单屏上限 {MAX_COMPONENTS_PER_SURFACE}。"
+            "请把内容拆成多张卡，或改用 fullscreen 展示模式。",
+            code="TOO_MANY_COMPONENTS",
+            element="root",
+            fix=f"将组件数控制在 {MAX_COMPONENTS_PER_SURFACE} 以内；复杂界面用 fullscreen 模式。",
+        )
+
+    # 按父容器统计 primary Button（Button 的 variant == 'primary'）
+    primary_count: dict[str, int] = {}
+    parent_of: dict[str, str] = {}
+    for comp in components:
+        cid = comp.get("id")
+        if not isinstance(cid, str):
+            continue
+        for child in _collect_child_refs(comp):
+            parent_of[child] = cid
+
+    for comp in components:
+        if comp.get("component") != "Button":
+            continue
+        variant = comp.get("variant")
+        # 默认按钮也算主操作：没显式标 borderless 的都算
+        is_primary = variant in (None, "primary", "default")
+        if not is_primary:
+            continue
+        cid = comp.get("id") or ""
+        parent = parent_of.get(cid, "root")
+        primary_count[parent] = primary_count.get(parent, 0) + 1
+
+    for parent, count in primary_count.items():
+        if count > MAX_PRIMARY_ACTIONS_PER_CARD:
+            raise A2uiValidationError(
+                f"容器「{parent}」里有 {count} 个主操作按钮，超过上限 {MAX_PRIMARY_ACTIONS_PER_CARD}。"
+                "一张卡最多 1 个主 CTA + 1 个次操作。",
+                code="TOO_MANY_PRIMARY_ACTIONS",
+                element=parent,
+                fix="保留 1 个主按钮 + 最多 1 个次按钮（variant=borderless），其余移到下一轮对话。",
+            )
 
 
 def extract_initial_data(components: list[dict[str, Any]]) -> dict[str, Any]:

@@ -15,7 +15,9 @@ DEFAULT_OUTPUT_LIMIT = 4_000
 
 
 def _resolve_workspace_path(path: str, *, workspace: str = ".") -> Path:
-    root = Path(workspace).resolve()
+    from app.core.data_path import enforce_session_workspace
+
+    root = enforce_session_workspace(workspace)
     target = (root / path).resolve()
     if target != root and root not in target.parents:
         raise ValueError(f"路径必须位于 workspace 内: {path}")
@@ -67,7 +69,9 @@ def setup(ctx: PluginContext) -> None:
         :param max_output_chars: stdout/stderr 最大返回字符数
         :param workspace: 工作区根目录，默认当前目录
         """
-        root = Path(workspace).resolve()
+        from app.core.data_path import enforce_session_workspace
+
+        root = enforce_session_workspace(workspace)
         target = _resolve_workspace_path(script_path, workspace=workspace)
 
         if not target.is_file():

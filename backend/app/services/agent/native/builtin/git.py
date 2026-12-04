@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -9,9 +10,32 @@ from app.services.agent.native.plugins import PluginContext  # wuwei 退役 A5-3
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_OUTPUT_LIMIT = 12_000
 
+# revision 允许的字符集：commit hash / tag / branch / HEAD~2 / HEAD^ / @{u} 等。
+# 不允许以 `-` 开头 —— 否则模型可控的字符串会变成 git 的**选项**，
+# 例如 `git show --output=/etc/cron.d/x` 会把内容写到任意可写路径
+# （git_show 声明为无副作用、免审批，且暴露给子代理，提示注入可直接借它落文件）。
+_REVISION_RE = re.compile(r"^[A-Za-z0-9._/@^~{}\-]{1,120}$")
+
+
+def _validate_revision(revision: str) -> str:
+    """校验 git revision 参数，拒绝选项注入与非法字符。"""
+    value = (revision or "").strip()
+    if not value:
+        raise ValueError("revision 不能为空")
+    if value.startswith("-"):
+        raise ValueError(f"非法的 revision（不得以 - 开头）: {revision}")
+    if not _REVISION_RE.match(value):
+        raise ValueError(f"非法的 revision: {revision}")
+    if ".." in value and value.count("..") > 1:
+        # 允许 A..B，但拒绝更复杂的注入式表达式
+        raise ValueError(f"非法的 revision: {revision}")
+    return value
+
 
 def _resolve_workspace(workspace: str = ".") -> Path:
-    root = Path(workspace).resolve()
+    from app.core.data_path import enforce_session_workspace
+
+    root = enforce_session_workspace(workspace)
     if not root.exists():
         raise FileNotFoundError(f"workspace 不存在: {workspace}")
     if not root.is_dir():
@@ -146,7 +170,8 @@ def setup(ctx: PluginContext) -> None:
         :param workspace: Git 仓库目录
         :param max_output_chars: 最大返回字符数
         """
-        args = ["show", "--stat", revision] if stat_only else ["show", revision]
+        safe_revision = _validate_revision(revision)
+        args = ["show", "--stat", safe_revision] if stat_only else ["show", safe_revision]
         return _run_git(args, workspace=workspace, max_output_chars=max_output_chars)
 
     @ctx.tool_registry.tool(

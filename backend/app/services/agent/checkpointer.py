@@ -63,3 +63,19 @@ async def get_async_checkpointer() -> Any | None:
         _logger.warning("LangGraph checkpointer 初始化失败，降级为无 checkpointer: %s", exc)
         _instances[loop] = None
         return None
+
+
+async def close_async_checkpointers() -> None:
+    """应用关闭时释放各事件循环持有的 checkpointer 数据库连接。"""
+    for cp in list(_instances.values()):
+        conn = getattr(cp, "conn", None)
+        if conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if close_fn is not None:
+                try:
+                    res = close_fn()
+                    if hasattr(res, "__await__"):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+    _instances.clear()

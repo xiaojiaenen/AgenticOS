@@ -14,7 +14,9 @@ DEFAULT_OUTPUT_LIMIT = 12_000
 
 
 def _resolve_workspace(workspace: str = ".") -> Path:
-    root = Path(workspace).resolve()
+    from app.core.data_path import enforce_session_workspace
+
+    root = enforce_session_workspace(workspace)
     if not root.exists():
         raise FileNotFoundError(f"workspace 不存在: {workspace}")
     if not root.is_dir():

@@ -37,12 +37,14 @@ def setup(ctx: PluginContext) -> None:
         import json
 
         from httpx import AsyncClient
+        from app.services.intranet_policy import guard_url
 
+        guard_url(url)
         headers_dict = json.loads(headers) if headers else {}
 
         # 失败不吞：异常交给执行器转成结构化错误（status=error），
         # 而不是把"请求失败: ..."当成功内容喂给模型。
-        async with AsyncClient(timeout=30) as client:
+        async with AsyncClient(timeout=30, follow_redirects=False) as client:
             resp = await client.get(url, headers=headers_dict)
             return _format_response(resp.status_code, resp.text)
 
@@ -62,10 +64,12 @@ def setup(ctx: PluginContext) -> None:
         import json
 
         from httpx import AsyncClient
+        from app.services.intranet_policy import guard_url
 
+        guard_url(url)
         headers_dict = json.loads(headers) if headers else {}
         data_dict = json.loads(data) if data else {}
 
-        async with AsyncClient(timeout=30) as client:
+        async with AsyncClient(timeout=30, follow_redirects=False) as client:
             resp = await client.post(url, json=data_dict, headers=headers_dict)
             return _format_response(resp.status_code, resp.text)

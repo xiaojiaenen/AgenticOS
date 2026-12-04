@@ -26,8 +26,8 @@ class ApprovalManager:
     def __init__(self, *, timeout_seconds: int = 300, session_factory=create_db_session) -> None:
         self.timeout_seconds = timeout_seconds
         self.session_factory = session_factory
-        # 本地会话事件队列：agent_service 通过 subscribe() 取到后 approval_queue.get()
-        self._queues: dict[str, asyncio.Queue] = {}
+        # 本地会话事件队列集合（支持断线重连瞬间的并发队列共存，不互相覆盖）
+        self._queues: dict[str, set[asyncio.Queue]] = {}
         # 跨进程 listener：外部 Redis 模式下把频道消息转发进本地队列
         self._listeners: dict[str, asyncio.Task] = {}
         # 审批决策本地等待队列（兼容 MemoryRedis 与 redis.asyncio）
@@ -85,10 +85,11 @@ class ApprovalManager:
         # approval_queue 依赖此路径（内存 Redis 的 publish 不会进入 _queues）。
         # 若该会话已启动跨进程 listener（外部 Redis），由 listener 转发即可，
         # 跳过本地直投以避免重复投递。
-        local_q = self._queues.get(request.session_id)
+        local_qs = list(self._queues.get(request.session_id) or ())
         listener = self._listeners.get(request.session_id)
-        if local_q is not None and (listener is None or listener.done()):
-            await local_q.put(event)
+        if local_qs and (listener is None or listener.done()):
+            for local_q in local_qs:
+                await local_q.put(event)
 
         # 决策等待：统一走本地 asyncio.Queue。
         # decide() 在本进程会直接 put；跨 worker 时由 Redis listener 转发。
@@ -196,6 +197,19 @@ class ApprovalManager:
                 row = db.get(ApprovalModel, approval_id)
                 if row is None:
                     raise KeyError(f"approval not found: {approval_id}")
+                if row.status != "pending":
+                    return self._serialize_row(row), row.session_id, False
+                # 决策集校验：工具只声明了部分决策时，拒绝其他 decision。
+                # 此前前端硬编码三个按钮、后端也不校验，只允许 approve/reject
+                # 的工具照样能收到 respond（人工代答）—— 语义不一致。
+                metadata = load_json(row.metadata_json, {}) or {}
+                allowed = metadata.get("allowed_decisions")
+                if isinstance(allowed, (list, tuple)) and allowed:
+                    allowed_set = {str(x) for x in allowed}
+                    if status not in allowed_set:
+                        raise ValueError(
+                            f"该审批不支持决策 {status!r}，允许的决策：{sorted(allowed_set)}"
+                        )
                 row.status = status
                 row.reason = reason
                 if modified_arguments is not None:
@@ -203,9 +217,11 @@ class ApprovalManager:
                 row.decided_at = app_now()
                 db.commit()
                 db.refresh(row)
-                return self._serialize_row(row), row.session_id
+                return self._serialize_row(row), row.session_id, True
 
-        record, session_id = await asyncio.to_thread(_run)
+        record, session_id, changed = await asyncio.to_thread(_run)
+        if not changed:
+            return record
 
         # 通过 Redis pub/sub 通知等待方
         redis = get_redis()
@@ -244,33 +260,36 @@ class ApprovalManager:
           频道，把 publish 的消息写入本地队列。
         """
         q: asyncio.Queue = asyncio.Queue()
-        self._queues[session_id] = q
+        self._queues.setdefault(session_id, set()).add(q)
 
-        # 重新订阅时替换旧 listener
-        old = self._listeners.pop(session_id, None)
-        if old is not None and not old.done():
-            old.cancel()
-
-        if not is_redis_memory():
+        old = self._listeners.get(session_id)
+        if not is_redis_memory() and (old is None or old.done()):
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
             if loop is not None:
                 self._listeners[session_id] = loop.create_task(
-                    self._forward_events(session_id, q)
+                    self._forward_events(session_id)
                 )
         return q
 
     def unsubscribe(self, session_id: str, queue: asyncio.Queue | None = None) -> None:
-        """取消订阅审批事件队列。"""
-        self._queues.pop(session_id, None)
-        task = self._listeners.pop(session_id, None)
-        if task is not None and not task.done():
-            task.cancel()
+        """取消订阅审批事件队列（仅移除指定队列，集合空时停掉 listener）。"""
+        queues = self._queues.get(session_id)
+        if queues is not None:
+            if queue is not None:
+                queues.discard(queue)
+            else:
+                queues.clear()
+            if not queues:
+                self._queues.pop(session_id, None)
+                task = self._listeners.pop(session_id, None)
+                if task is not None and not task.done():
+                    task.cancel()
 
-    async def _forward_events(self, session_id: str, queue: asyncio.Queue) -> None:
-        """跨进程 listener：把 Redis 频道消息转发到本地会话队列。"""
+    async def _forward_events(self, session_id: str) -> None:
+        """跨进程 listener：把 Redis 频道消息转发到该会话当前全部本地队列。"""
         channel = f"{_APPROVAL_CHANNEL_PREFIX}{session_id}"
         redis = get_redis()
         pubsub = None
@@ -287,7 +306,8 @@ class ApprovalManager:
                     event = json.loads(data)
                 except (json.JSONDecodeError, TypeError):
                     continue
-                await queue.put(event)
+                for q in list(self._queues.get(session_id) or ()):
+                    await q.put(event)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -313,6 +333,11 @@ class ApprovalManager:
 
     async def _save_pending(self, request: ApprovalRequest) -> None:
         payload = request.payload or {}
+        # 把 allowed_decisions 一并落到 metadata_json：decide() 要靠它校验
+        # 决策集（只允许 approve/reject 的工具不能收到 respond）。
+        metadata = dict(request.metadata or {})
+        if "allowed_decisions" in payload:
+            metadata["allowed_decisions"] = payload["allowed_decisions"]
 
         def _run():
             with self.session_factory() as db:
@@ -329,13 +354,13 @@ class ApprovalManager:
                 row.arguments_json = dump_json(payload.get("arguments", {}))
                 row.status = "pending"
                 row.reason = None
-                row.metadata_json = dump_json(request.metadata or {})
+                row.metadata_json = dump_json(metadata)
                 db.commit()
         await asyncio.to_thread(_run)
 
     def _event_from_request(self, request: ApprovalRequest) -> dict[str, Any]:
         payload = request.payload or {}
-        return {
+        event = {
             "approval_id": request.id,
             "session_id": request.session_id,
             "tool_call_id": payload.get("tool_call_id"),
@@ -344,6 +369,14 @@ class ApprovalManager:
             "status": "pending",
             "metadata": request.metadata,
         }
+        # 决策集与描述要下发到前端：此前策略层把 allowed_decisions 写进
+        # request.payload，但这里只挑几个字段，前端只能硬编码决策按钮，
+        # 后端也不校验 —— 只允许 approve/reject 的工具照样能收到 respond。
+        if "allowed_decisions" in payload:
+            event["allowed_decisions"] = payload["allowed_decisions"]
+        if "description" in payload:
+            event["description"] = payload["description"]
+        return event
 
     def _serialize_row(self, row: ApprovalModel) -> dict[str, Any]:
         return {

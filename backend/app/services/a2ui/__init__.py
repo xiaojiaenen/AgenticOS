@@ -117,6 +117,7 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
         title: str,
         body: str,
         style: str = "simple",
+        display: str = "inline",
     ) -> str:
         """生成一块可视化界面展示给用户（标题 + 正文）。
 
@@ -129,12 +130,14 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
           title: 界面标题（一句话）
           body: 正文内容，支持简单 Markdown（不含 HTML/图片/链接）
           style: 展示样式，可选 simple（默认）
+          display: 展示容器，可选 inline（默认，消息内嵌）/ carousel（横向滑动卡片流，
+              适合 4–8 项并列候选）/ fullscreen（占满侧栏）/ pip（右下角悬浮）
 
         返回:
           生成结果说明
         """
         try:
-            messages = simple_page(title=title, body=body)
+            messages = simple_page(title=title, body=body, display=display)
         except A2uiBuildError as exc:
             return f"界面生成失败：{exc}\n请修正参数后重新调用 render_ui。"
         _emit(messages)
@@ -146,6 +149,7 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
         title: str,
         fields_json: str,
         submit_label: str = "提交",
+        display: str = "inline",
     ) -> str:
         """生成一个可交互表单，用户填完点击提交后数据会回传。
 
@@ -162,6 +166,7 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
 
             type 支持: text / choice / check / slider
           submit_label: 提交按钮文案
+          display: 展示容器，可选 inline（默认）/ carousel / fullscreen / pip。
 
         返回:
           生成结果说明
@@ -180,6 +185,7 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
                 title=title,
                 fields=fields,
                 submit_label=submit_label,
+                display=display,
             )
         except A2uiBuildError as exc:
             return f"表单生成失败：{exc}\n请修正字段后重新调用 render_form。"

@@ -83,6 +83,8 @@ _MODE_TOOL_REGISTRARS: dict[str, list[tuple[str, str]]] = {
         ("app.tools.website_file_tools", "register_website_file_tools"),
         # 网站 hero 图/banner 常需原创图
         ("app.tools.image_gen_tools", "register_image_gen_tools"),
+        # 应用后端（登录/数据）：自然语言描述 → manifest 审批 → SDK 接入
+        ("app.tools.app_platform_tools", "register_app_platform_tools"),
     ],
     "office": [
         ("app.tools.sheet_tools", "register_sheet_tools"),
@@ -197,6 +199,11 @@ def _build_default_mode_tools() -> dict[str, dict[str, dict[str, bool]]]:
             "memory": {"enabled": True, "requires_approval": False},
             "knowledge": {"enabled": True, "requires_approval": False},
             "build_website": {"enabled": True, "requires_approval": False},
+            # 应用后端：生成 manifest 并提交审批（真正的写入权限由管理员
+            # 在「网站应用化平台」批准后生效，这里不需要再套一层工具审批）
+            "request_app_backend": {"enabled": True, "requires_approval": False},
+            # 页脚免责声明需要开发者邮箱：只读，自动放行
+            "get_developer_contact": {"enabled": True, "requires_approval": False},
             # deploy_website **不走 HITL**：它执行时会自己创建一条部署审批单
             # （website_deploys.status=pending，管理员在部署队列里批）。
             # 再套一层工具审批就是同一个动作批两次 —— 用户点一次「部署」，
@@ -280,7 +287,11 @@ TOOL_CATALOG = {
         "label": "计算工具",
         "description": "执行受限的数学表达式计算，适合公式、估算和数值推导。",
         "builtin_name": "calc",
-        "approval_scope": ["calculate"],
+        # approval_scope 的语义是「**需要审批**的子工具」（与 file 一致：
+        # 只列写类）。calc 只有 calculate 一个子工具且是纯计算、无副作用，
+        # 列进来会让每次算数都弹审批。此前误列，导致 catalog 推导把 calc
+        # 判成"需要审批"（`test_readonly_catalog_consistency` 抓出来的）。
+        "approval_scope": [],
         "sub_tools": {
             "calculate": {"label": "计算", "description": "执行数学表达式计算"},
         },
@@ -289,7 +300,8 @@ TOOL_CATALOG = {
         "label": "时间工具",
         "description": "获取当前时间、时区和日期相关信息。",
         "builtin_name": "time",
-        "approval_scope": ["get_now"],
+        # 同上：get_now 是纯读取，不该逐次审批。
+        "approval_scope": [],
         "sub_tools": {
             "get_now": {"label": "获取当前时间", "description": "获取当前时间和时区信息"},
         },
@@ -298,13 +310,14 @@ TOOL_CATALOG = {
         "label": "文件工具",
         "description": "读取、转换、写入、追加、替换、列出或删除 workspace 内文件。",
         "builtin_name": "file",
+        # 只把**写类**子工具纳入默认审批。读取/列目录是非破坏性操作，
+        # 逐次确认只会制造噪声（实测用户读 js/main.js、列目录都要点批准，
+        # 审批弹窗刷屏）；管理员仍可在子工具开关里显式把读类加回审批。
         "approval_scope": [
-            "read_text_file",
             "write_text_file",
             "append_text_file",
             "replace_text_in_file",
             "delete_file",
-            "list_files",
         ],
         "sub_tools": {
             "read_text_file": {"label": "读取文件", "description": "读取文本文件内容"},
@@ -444,15 +457,11 @@ TOOL_CATALOG = {
         "builtin_name": "skill",
         "approval_scope": ["run_skill_python_script"],
         "sub_tools": {
-            # load_skill / list_skills 由 wuwei 的 skill 插件注册（见
-            # factory._build_tool_registry 里的 setup_skill_plugin）。
-            #
-            # 这两个名字**必须**列在 sub_tools 里：allowed_tools 白名单
-            # （AgentProfileService._compute_allowed_tools）只放行「某个已
-            # 启用 catalog 条目管辖的具体工具名」，没列进来就会被 factory
-            # 的白名单裁剪注销掉 —— 工具注册了但模型看不见，模型只能对着
-            # 提示词里写的 load_skill(...) 空喊（工具调用直接失败），
-            # 而提示词恰恰要求「生成前必须先 load_skill」。
+            # DeepAgents 迁移后：技能加载走 SkillsMiddleware 系统提示词 +
+            # 内置 read_file(file_path="/skills/<name>/SKILL.md")。
+            # 自研 load_skill/list_skills 工具已不再注册（历史插件删除）。
+            # 这里保留 sub_tools 声明只为兼容存量 profile 的白名单配置，
+            # 不代表运行时可用；新提示词一律用 read_file 加载技能。
             "load_skill": {"label": "加载技能", "description": "加载技能的完整指令正文"},
             "list_skills": {"label": "列出技能", "description": "列出当前可用的技能摘要"},
             "run_skill_python_script": {"label": "运行技能脚本", "description": "执行 Skill 中的 Python 脚本"},
@@ -606,6 +615,32 @@ TOOL_CATALOG = {
             "deploy_website": {"label": "部署网站", "description": "提交部署请求，等待管理员审批"},
         },
     },
+    "get_developer_contact": {
+        "label": "开发者联系方式",
+        "description": "读取当前网站开发者的姓名与邮箱，用于页脚免责声明（本网站由 AgenticOS 生成，问题联系开发者）。",
+        "builtin_name": None,
+        "approval_scope": ["get_developer_contact"],
+        "sub_tools": {
+            "get_developer_contact": {
+                "label": "读取开发者邮箱",
+                "description": "返回当前账号的姓名与邮箱",
+            },
+        },
+    },
+    "request_app_backend": {
+        "label": "接入应用后端",
+        "description": "网站应用化：按自然语言业务需求生成数据模型与权限声明，提交管理员审批，并返回登录/数据 SDK 接入说明。",
+        "builtin_name": None,
+        # 与 build_website 同一形态：把自己声明成 sub_tool，白名单才会
+        # 真正受这个条目开关控制（纯模式级工具会被发现逻辑无条件放行）。
+        "approval_scope": ["request_app_backend"],
+        "sub_tools": {
+            "request_app_backend": {
+                "label": "生成应用后端声明",
+                "description": "业务描述 → manifest → 提交审批，返回 SDK 用法",
+            },
+        },
+    },
     "email": {
         "label": "邮件工具",
         "description": "通过 IMAP/SMTP 管理邮件，支持读取、搜索和发送。",
@@ -641,12 +676,18 @@ TOOL_CATALOG = {
     },
     "memory": {
         "label": "记忆工具",
-        "description": "搜索和保存用户记忆（多层记忆 L0-L3），用于个性化服务。",
+        "description": "搜索、保存、修改和删除用户记忆（多层记忆 L0-L3），用于个性化服务。",
         "builtin_name": None,
-        "approval_scope": [],
+        # 删除记忆不可逆：一旦该工具组开启"需要审批"，删除默认走 HITL
+        # 写类子操作都要审批：save / update / delete 都会改用户的长期记忆。
+        # 此前只有 delete_memory 在名单里 —— save_memory / update_memory
+        # 被判成只读，模型可以不经确认往用户记忆里写内容（越权写入）。
+        "approval_scope": ["delete_memory", "save_memory", "update_memory"],
         "sub_tools": {
             "search_memory": {"label": "搜索记忆", "description": "搜索用户历史记忆（L1+L2 混合检索）"},
             "save_memory": {"label": "保存记忆", "description": "保存用户记忆（L1 atom）"},
+            "update_memory": {"label": "更新记忆", "description": "修改已有记忆（纠正记错 / 消解前后矛盾）"},
+            "delete_memory": {"label": "删除记忆", "description": "删除已有记忆（用户要求遗忘时）"},
             "get_user_persona": {"label": "获取用户画像", "description": "获取用户长期画像（L3 Persona）"},
             "list_memory_scenarios": {"label": "列出记忆场景", "description": "列出用户场景块（L2 Scenario）"},
         },
@@ -694,6 +735,10 @@ TOOL_CATALOG = {
         "label": "图片信息",
         "description": "获取图片的元数据信息（尺寸、格式、是否可用）。会向用户提供的 URL 发起 HTTP 请求，纳入审批。",
         "builtin_name": None,
+        # **保留在审批名单**（SSRF 防线）：该工具从用户提供的外部 URL 读取
+        # 图片元数据，是外发请求的入口（见 test_ssrf_egress.py 的
+        # test_get_image_info_approval_in_catalog）。虽然本身不落盘，
+        # 但逐次审批是这条 SSRF 路径的显式确认点，不能因为"只读"就免审。
         "approval_scope": ["get_image_info"],
         "sub_tools": {
             "get_image_info": {"label": "获取图片信息", "description": "访问外部 URL 读取图片元数据"},
@@ -889,10 +934,37 @@ class ToolConfigService:
                     )
                 )
                 changed = True
-        changed = self._upgrade_website_npm_default(db) or changed
-        changed = self._upgrade_ppt_skill_default(db) or changed
+        # 一次性默认值升级（历史能力补装）：必须用 system_settings 标记
+        # 保证只跑一次。此前每次启动都跑，管理员手动关掉的 website/npm、
+        # ppt/skill 会在下次重启被静默重新打开、审批要求被静默降级。
+        changed = self._run_one_time_upgrades(db) or changed
         if changed:
             db.commit()
+
+    # 一次性升级的标记键；值写 "1" 表示已执行
+    _UPGRADE_FLAG_PREFIX = "tool_config.upgraded."
+
+    @classmethod
+    def _run_one_time_upgrades(cls, db: Session) -> bool:
+        """执行一次性历史升级，每个只跑一次（用 system_settings 标记）。"""
+        from app.db.models import SystemSettingModel
+
+        changed = False
+        for key, fn in (
+            ("website_npm", cls._upgrade_website_npm_default),
+            ("ppt_skill", cls._upgrade_ppt_skill_default),
+        ):
+            flag_key = cls._UPGRADE_FLAG_PREFIX + key
+            if db.get(SystemSettingModel, flag_key) is not None:
+                continue
+            try:
+                did = fn(db)
+                if did:
+                    changed = True
+            finally:
+                # 无论是否命中（工具本就不存在也算"已处理"），写标记防重跑
+                db.add(SystemSettingModel(key=flag_key, value="1"))
+        return changed
 
     @staticmethod
     def _upgrade_website_npm_default(db: Session) -> bool:

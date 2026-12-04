@@ -34,7 +34,22 @@ _REJECTED_TOOL_NAME = "__tool_rejected__"
 
 # 上游 runner 达到步骤上限时写进上下文的原文。引擎在截断时写入这条合成回复，
 # 下一轮由 thinking-compat 剔除 —— 面向用户的说法在序列化层（agent.py）替换。
-MAX_STEPS_LIMIT_MESSAGE = "任务未完成，已达到最大步骤限制。"
+#
+# **单一来源**（2026-12-04，§5.1）：此前这里有第二份、且文案不同
+# （少了 `{max_steps}` 占位与「请提高 max_steps 或把任务拆小」的指引）。
+# `agent_service.py` re-export 的正是这一份，而 `engine.py` 用的是
+# `native/async_sub_agent.py` 那份 —— 两条路径给模型的提示不一致。
+# 现在统一从 native 层导入（那边有占位符，信息更完整）。
+from app.services.agent.native.engine_messages import (  # noqa: E402
+    MAX_STEPS_LIMIT_MESSAGE,
+)
+
+# 显式 re-export：`agent_service.py` 从这里导入该常量，
+# 而定义在 native 层（单一来源）。加 __all__ 让 ruff 知道这是有意的转出，
+# 而不是忘了用的导入。
+__all__ = ["AgentFactory", "MAX_STEPS_LIMIT_MESSAGE", "SKILL_INSTRUCTION"]
+
+from app.services.agent.presentation_strategy import build_presentation_strategy
 
 SKILL_INSTRUCTION = (
     "你有可用的 Skill（专门技能），它们是处理特定领域任务的增强能力。\n"
@@ -99,7 +114,7 @@ class AgentFactory:
             "请先到「管理后台 → 系统设置 → AI 提供商」配置后再调用 /agent/stream。"
         )
 
-    def _get_agent(self, profile: RuntimeAgentProfile) -> Any:
+    def _get_agent(self, profile: RuntimeAgentProfile, user_id: int | None = None) -> Any:
         injected = getattr(self, "_agent", None)
         if injected is not None:
             return injected
@@ -110,6 +125,14 @@ class AgentFactory:
             resolve_active_provider,
             resolve_model_for_role,
         )
+        # 集成工具按用户凭据注册（register_external_tools 依赖 ext_user_id ContextVar）。
+        # 缓存键必须含 user_id，否则先访问的用户构建的 agent（带/不带集成工具）
+        # 会被其他用户命中，导致集成工具凭空消失或串到别人的凭据。
+        from app.services.external_system_service import get_ext_user_id
+
+        # asyncio.to_thread 不传播 ContextVar，调用方必须显式传 user_id；
+        # 直接调用（同线程）时回退到 ContextVar。
+        ext_user_id = user_id if user_id is not None else get_ext_user_id()
 
         provider = resolve_active_provider()
         # 用途绑定会改变实际模型，而 provider.model 不反映这个映射 ——
@@ -121,8 +144,6 @@ class AgentFactory:
         rotation_bucket: int | None = None
         if provider.provider_type == _ENTERPRISE_COOKIE:
             rotation_bucket = self._credential_rotation_bucket()
-        # 工作流签名：启停/编辑工作流会改变工具集，必须进缓存键
-        workflows_sig = None  # workflow 已下线（签名机制保留给未来的动态工具源）
         prompt_hash = hashlib.md5((profile.system_prompt or "").encode()).hexdigest()[:8]
         skills_hash = hashlib.md5(str(profile.skills).encode()).hexdigest()[:8]
         cache_key = (
@@ -134,14 +155,15 @@ class AgentFactory:
             tuple(sorted(profile.approval_tools)),
             profile.signature,
             skills_hash,
+            # `context_compression_enabled` 已删除（2026-12-04）：它不进
+            # 缓存键是因为它本来就不改变 agent 行为（压缩由 DeepAgents
+            # SummarizationMiddleware 承担，不受该开关控制）。
             profile.external_system_ids,
-            self.settings.context_compression_enabled,
-            bool(getattr(profile, "plan_mode", False)),
+            ext_user_id,  # 集成工具按用户注册，缓存必须 per-user
             getattr(profile, "approval_mode", "auto"),
             bool(getattr(profile, "is_admin_actor", False)),
             provider.slug,
             effective_model,
-            workflows_sig,
             rotation_bucket,
             is_external_api_call(),
         )
@@ -160,13 +182,46 @@ class AgentFactory:
             model=None,
             role="chat",
         )
-        tools, ext_instruction = self._build_tool_registry(profile)
+        tools, ext_instruction = self._build_tool_registry(profile, ext_user_id=ext_user_id)
         self._sub_agent_llm = llm  # 子代理复用主对话网关
 
         # 追加外部系统指引到 system prompt
         system_prompt = profile.system_prompt
         if ext_instruction:
             system_prompt = f"{system_prompt}{ext_instruction}"
+
+        # 呈现形式选择策略（§7，2026-12-04）：
+        #
+        # A2UI 管道此前"通了但不发生" —— `catalog_prompt()` 从未被调用，
+        # 模型完全不知道有卡片工具，所以永远输出 Markdown 段落。
+        # 这里按**运行时实际注册的工具**注入策略：工具被管理员关掉后
+        # 策略里也不会提它（避免教模型调不存在的工具）。
+        registered_names = {getattr(t, "name", "") for t in tools}
+        a2ui_available = bool(
+            registered_names & {"render_ui", "render_form", "render_components", "update_interface"}
+        )
+        strategy = build_presentation_strategy(
+            a2ui_available=a2ui_available,
+            chart_available="render_chart" in registered_names,
+        )
+        if strategy:
+            system_prompt = f"{system_prompt}\n\n{strategy}"
+
+        # 组件目录（`catalog_prompt()`，约 1.5KB）：
+        #
+        # 这个函数此前**从未被调用过** —— 模型知道"可以用卡片"（上面刚注入
+        # 的策略），但不知道 18 个组件的必填字段、id 引用规则、Button 的
+        # action 写法。于是它要么不用，要么用错（渲染端 Validation failed）。
+        #
+        # 只在 A2UI 工具真的注册了才注入：管理员关掉工具后还塞组件目录，
+        # 只会让模型困惑"工具呢"。
+        if a2ui_available:
+            try:
+                from app.services.a2ui import catalog_prompt
+
+                system_prompt = f"{system_prompt}\n\n## 界面组件目录\n\n{catalog_prompt()}"
+            except Exception:  # noqa: BLE001 —— 目录生成失败不该阻断建 agent
+                pass
 
         from app.services.agent.langgraph_engine import LangGraphAgent
         from app.services.agent.langgraph_engine.tools_adapter import (
@@ -189,8 +244,18 @@ class AgentFactory:
             approval_mode = "auto" if approval_mode == "full" else approval_mode
             approval_tools = set(profile.approval_tools)
             auto_approve = set()
+            # interrupt_on 是审批的**唯一真源**（决策 6：未声明即放行）。
+            # 来源有两处，缺一不可：
+            #   1. 管理员在后台按工具勾选的 approval_tools；
+            #   2. 工具自身声明的 execution.requires_approval（危险操作的内建契约，
+            #      如 run_python_script / write_text_file）。
+            # 之前只取 (1)，且策略层"未声明即拦截"兜底，导致 (1) 形同虚设、
+            # (2) 也没被尊重 —— 现在两者都进 interrupt_on，策略层不再兜底。
             interrupt_on = {
-                t.name: InterruptOnConfig() for t in tools.list_tools() if t.name in approval_tools
+                t.name: InterruptOnConfig()
+                for t in tools.list_tools()
+                if t.name in approval_tools
+                or bool(getattr(getattr(t, "execution", None), "requires_approval", False))
             }
         policy = EngineApprovalPolicy(
             approval_manager=self.approval_manager,
@@ -243,9 +308,26 @@ class AgentFactory:
             # 中文描述：明确只读边界，引导模型把写操作交给自研 file 工具
             # （有 HITL 审批 + 会话级 workspace 隔离），避免误调用内置写工具。
             custom_tool_descriptions={
-                "ls": "列出会话数据目录中的文件和目录（只读）。路径须以 / 开头，如 /skills/。",
-                "read_file": "读取会话数据目录中的文本文件（只读）。路径为虚拟路径，如 /skills/xxx/SKILL.md。需要写文件时请改用 write_text_file 工具（有审批保护）。",
-                "glob": "按通配符模式查找会话数据目录中的文件（只读），如 /skills/**/SKILL.md。",
+                "ls": (
+                    "列出会话数据目录中的文件和目录（只读）。路径须以 / 开头，如 /skills/。"
+                    "这里看到的 /websites/... 虚拟路径可以直接交给 read_file，"
+                    "也可以交给 read_text_file（作用域工具同样接受这种写法）。"
+                ),
+                # 参数名不再写进描述：schema 修复后（gateway.tools_to_openai 改用
+                # convert_to_openai_tool），模型能直接看到 file_path 这个键，
+                # 在描述里重复"必须是 file_path 不是 path"属于对模型能力的补偿，
+                # 现已删除（见 docs/design/2026-12-04-全量优化方案.md §8.1）。
+                "read_file": (
+                    "读取会话数据目录中的文本文件（只读）。"
+                    '调用方式：read_file(file_path="/skills/xxx/SKILL.md", limit=1000)。'
+                    "路径须以 / 开头的虚拟路径。当前网站项目/会话工作区内的文件也可以用它读，"
+                    "但修改请用 write_text_file（有审批保护），不要用内置写工具。"
+                ),
+                "glob": (
+                    "按通配符模式查找会话数据目录中的文件（只读），如 /skills/**/SKILL.md。"
+                    "搜到的 /websites/... 路径可直接用于 read_file/read_text_file，"
+                    "不需要换成相对路径再试一遍。"
+                ),
                 "grep": "在会话数据目录中搜索文本内容（只读）。用于检索 SKILL.md 等文档内容。",
             },
         )
@@ -272,6 +354,13 @@ class AgentFactory:
 
         # 可选：DeepAgents RubricMiddleware（在线自评估达标循环）。默认关闭，
         # 开启后 grader 用同一网关独立评估，不达标则让 agent 再迭代一轮。
+        #
+        # 曾在此处挂 ToolArgRepairMiddleware（read_file 的 path→file_path 别名 +
+        # ls 默认 path="/"）。根因是 gateway.tools_to_openai 因 pydantic v2 的
+        # 废弃 `schema` 方法把内置工具的参数 schema 降级成 {}，模型看不到参数名，
+        # 只能靠猜 —— 别名修复是给这个 bug 打的补丁。schema 已修好（改用官方
+        # convert_to_openai_tool），补丁一并删除：留着反而有害（默认值会让 ls
+        # 永远列根目录，别名改写会掩盖模型真实的 schema 误解）。
         deep_middleware: list[Any] = [deep_fs_middleware]
         if getattr(self.settings, "deepagents_rubric_enabled", False):
             try:
@@ -410,7 +499,7 @@ class AgentFactory:
             return None
 
     @staticmethod
-    def _build_tool_registry(profile: RuntimeAgentProfile) -> tuple[ToolRegistry, str]:
+    def _build_tool_registry(profile: RuntimeAgentProfile, ext_user_id: int | None = None) -> tuple[ToolRegistry, str]:
         # "file" 一律排除内置插件：所有模式统一改用「作用域文件工具」
         # （见下方 register_website_file_tools）。内置插件的 workspace 默认是
         # "."，会被解析成进程 cwd（容器里 /app），导致 AI 看到源码与别人的数据。
@@ -419,16 +508,6 @@ class AgentFactory:
 
         registry = ToolRegistry()
         ctx = PluginContext(tool_registry=registry)
-
-        # 计划模式：只保留只读工具，从源头杜绝误操作（而非事后拦截）
-        if getattr(profile, "plan_mode", False):
-            from app.services.approval_policy import plan_mode_blocked_tools
-
-            blocked = set(plan_mode_blocked_tools(list(profile.builtin_tools)))
-            if blocked:
-                _logger.info("plan mode: blocking %d tools: %s", len(blocked), sorted(blocked))
-            builtin_tools = [name for name in builtin_tools if name not in blocked]
-            _exclude |= blocked
 
         # 按需加载内置插件（自有移植版本）
         from app.services.agent.native.builtin import PLUGIN_MAP
@@ -445,13 +524,16 @@ class AgentFactory:
 
         # 外部系统工具：根据 agent profile 关联的外部系统动态注册
         ext_instruction = ""
+        external_tool_names: set[str] = set()
         if profile.external_system_ids:
             from app.db.session import create_db_session
             from app.services.external_system_service import register_external_tools
+            from app.services.external_systems.serializers import _safe_name
 
             _db = create_db_session()
             try:
-                registered_names = register_external_tools(registry, list(profile.external_system_ids), _db)
+                registered_names = register_external_tools(registry, list(profile.external_system_ids), _db, user_id=ext_user_id)
+                external_tool_names = {_safe_name(n) for n in registered_names}
             finally:
                 _db.close()
             if registered_names:
@@ -486,7 +568,16 @@ class AgentFactory:
             description="用户拒绝了工具的执行。此工具由系统自动调用，不需要手动使用。",
         )
         async def _tool_rejected(original_tool: str = "", reason: str = "用户拒绝了此工具的执行") -> dict:
-            return {"rejected": True, "original_tool": original_tool, "message": reason}
+            message = reason
+            # 针对性引导：PPT 流程里 spec_lock 审批超时若只返回"已拒绝"，模型会
+            # 反复重试（实测连续 3 次，每次重发完整上下文，累计 46 万 input token），
+            # 耗尽资源后即使后续审批通过也没余力写 SVG → 0 页失败。
+            if original_tool in ("submit_spec_lock", "submit_slide_plan"):
+                message = (
+                    f"{reason}。请不要重试该工具；直接用现有规划信息继续调用后续工具"
+                    "（submit_slide_plan / save_slide），不要再请求同一审批。"
+                )
+            return {"rejected": True, "original_tool": original_tool, "message": message}
 
         # 数据可视化 / 数据分析 / A2UI / 文生图（所有模式可用）
         from app.tools.chart_render_tools import register_chart_render_tools as _register_chart_render
@@ -527,9 +618,14 @@ class AgentFactory:
             _register_image_tools(registry)
 
         if profile.response_mode == "website":
+            from app.tools.app_platform_tools import (
+                register_app_platform_tools as _register_app_backend,
+            )
             from app.tools.website_tools import register_website_tools as _register_website_tools
 
             _register_website_tools(registry)
+            # 应用后端：自然语言需求 → manifest 审批 → 站点接 SDK
+            _register_app_backend(registry)
 
         # 作用域文件工具：所有模式共用（workspace 解析到会话工作区）
         from app.tools.website_file_tools import register_website_file_tools as _register_scoped_file_tools
@@ -570,6 +666,10 @@ class AgentFactory:
                     continue
                 if tool_name.startswith("mcp_"):
                     continue
+                # 集成工具的可见性已由 profile.external_system_ids 控制，
+                # 不应再被 builtin 白名单裁掉（否则配了集成却调不到）。
+                if tool_name in external_tool_names:
+                    continue
                 _unregister_if_exists(registry, tool_name)
                 removed.append(tool_name)
             if removed:
@@ -578,27 +678,6 @@ class AgentFactory:
                     profile.slug,
                     len(removed),
                     "、".join(sorted(removed)[:8]),
-                )
-
-        # 计划模式兜底：所有工具注册完后，按「只读白名单」再过滤一遍注册表。
-        # 前面的 blocked 只作用于 builtin 插件循环，app/tools/*.py（发邮件/部署/
-        # 生图/写文档）与 MCP 工具仍会注册 —— 必须从注册表统一移除，否则计划模式
-        # 的「只做只读调研」承诺形同虚设。
-        if getattr(profile, "plan_mode", False):
-            from app.services.approval_policy import is_read_only_tool
-
-            plan_removed: list[str] = []
-            for tool_name, tool in list(registry._tools.items()):
-                args = {}
-                if tool_name == "file":
-                    args = {"action": "list_files"}  # file 组的只读子操作放行
-                if not is_read_only_tool(tool_name, args):
-                    _unregister_if_exists(registry, tool_name)
-                    plan_removed.append(tool_name)
-            if plan_removed:
-                _logger.info(
-                    "plan mode: 从注册表移除 %d 个非只读工具（%s）",
-                    len(plan_removed), "、".join(sorted(plan_removed)[:10]),
                 )
 
         # 统一工具执行层：同步 handler 包装成异步版本（防止事件循环阻塞）
@@ -613,7 +692,11 @@ class AgentFactory:
 
                 tool.handler = _async_wrapper
 
-        # 按**最终注册表**生成能力边界说明，拼进 system prompt
+        # 按**最终注册表**生成能力边界说明，拼进 system prompt。
+        # 评估过 §8.10 的"删除"建议，但 test_capability_hint.py 记录了
+        # 真实故障（模型在通用助手里硬调 save_slide → ToolNotFound 连错），
+        # 该提示虽然手工维护 6 类能力、确有漂移，但当前仍是有效的兜底。
+        # 保留；待能力映射改为从 TOOL_CATALOG 自动生成后再评估删除。
         try:
             from app.services.agent.capability_hint import build_capability_hint
 

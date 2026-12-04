@@ -32,15 +32,25 @@ from typing import Any, AsyncIterator
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
-from app.services.agent.native.async_sub_agent import MAX_STEPS_LIMIT_MESSAGE
+from app.services.agent.native.engine_messages import MAX_STEPS_LIMIT_MESSAGE
 from app.services.agent.native.budget import Budget, check_budget, estimate_cost
-from app.services.agent.native.context_compression import ContextCompressor
 from app.services.agent.native.tool_registry import ToolRegistry
 
-from app.services.agent.langgraph_engine.chat_model import GatewayChatModel
+from app.services.agent.langgraph_engine.chat_model import (
+    GatewayChatModel,
+    reset_usage_tracker,
+    set_usage_tracker,
+)
 from app.services.agent.langgraph_engine.tools_adapter import (
     MAX_TOOL_OUTPUT_CHARS,
     registry_to_langchain_tools,
+)
+
+# 上游只返回思考、正文为空时的兜底文案。必须落库并走 text_delta ——
+# 否则前端只看到一大段思考块，流以 done 收尾却没有任何回复，用户以为卡死。
+EMPTY_REPLY_FALLBACK = (
+    "这轮模型只输出了思考过程，没有生成正文（上游返回了空内容）。"
+    "请再发一次，或把问题拆小一点重试。"
 )
 
 _logger = logging.getLogger("agenticos.langgraph.engine")
@@ -107,10 +117,8 @@ class LangGraphAgent:
         default_parallel_tool_calls: bool = False,
         approval_policy: Any = None,
         model_name: str = "",
-        skill_toolbox: Any | None = None,  # deprecated: DeepAgents SkillsMiddleware 替代
         async_sub_agents: Any | None = None,  # deprecated: DeepAgents SubAgentMiddleware 替代
         budget: Budget | None = None,  # 保留：DeepAgents 无计费语义
-        compressor: ContextCompressor | None = None,  # deprecated: DeepAgents summarization 替代
         max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
         # DeepAgents 内置能力（backend / skills / subagents / summarization）
         deepagents_backend: Any | None = None,
@@ -127,10 +135,8 @@ class LangGraphAgent:
         self.default_parallel_tool_calls = bool(default_parallel_tool_calls)
         self.approval_policy = approval_policy
         self.model_name = model_name
-        self.skill_toolbox = skill_toolbox
         self.async_sub_agents = async_sub_agents
         self.budget = budget
-        self.compressor = compressor
         self.max_output_chars = int(max_output_chars)
         self._deepagents_backend = deepagents_backend
         self._deepagents_skills = deepagents_skills
@@ -139,7 +145,6 @@ class LangGraphAgent:
         self._deepagents_permissions = deepagents_permissions
         self._deepagents_middleware = deepagents_middleware
         self._sessions: dict[str, Any] = {}
-        self._skill_injected: set[str] = set()
 
         self._lc_tools = registry_to_langchain_tools(tools, approval_policy)
         self._chat_model = GatewayChatModel(gateway=llm, model_name=model_name)
@@ -219,7 +224,19 @@ class LangGraphAgent:
         parallel_tool_calls: bool | None = None,
     ) -> Any:
         if session_id and session_id in self._sessions:
-            return self._sessions[session_id]
+            session = self._sessions[session_id]
+            # 会话对象可能来自 storage.load()（DB 里的历史 system_prompt /
+            # max_steps），而调用方此刻解析出的运行时 profile 可能已经换了
+            # 智能体或模式。不刷新就会「工具集是通用助手、提示词还是网站
+            # 架构师」——模型照着旧提示词调 check_website_project 等不存在的
+            # 工具，连续失败后停在思考阶段。
+            if system_prompt is not None:
+                session.system_prompt = system_prompt
+            if max_steps is not None:
+                session.max_steps = max_steps
+            if parallel_tool_calls is not None:
+                session.parallel_tool_calls = bool(parallel_tool_calls)
+            return session
         return self.create_session(session_id, system_prompt, max_steps, parallel_tool_calls)
 
     def stream_events(
@@ -239,6 +256,15 @@ class LangGraphAgent:
     ) -> AsyncIterator[Any]:
         if session is None:
             session = self.create_or_get_session(session_id)
+        async with session.lock:
+            async for ev in self._stream_events_locked(user_input, session):
+                yield ev
+
+    async def _stream_events_locked(
+        self,
+        user_input: str,
+        session: Any,
+    ) -> AsyncIterator[Any]:
         sid = session.session_id
         step = 0
         tracker = _UsageTracker()
@@ -263,42 +289,37 @@ class LangGraphAgent:
         ]
         session.context.replace_messages(history)
 
-        # Skill 指令注入（每会话一次，并入首条 system 保持唯一性）
-        if self.skill_toolbox is not None:
-            instruction = self.skill_toolbox.instruction_text()
-            if instruction and sid not in self._skill_injected:
-                if not any(m.role == "system" for m in history):
-                    history.insert(0, session.context.get_messages()[0] if session.context.get_messages() else None)
-                    if history[0] is None:
-                        history.pop(0)
-                head = next((m for m in history if m.role == "system"), None)
-                if head is not None:
-                    head.content = f"{head.content}\n\n{instruction}" if head.content else instruction
-                else:
-                    from app.services.agent.native.types import SystemMessage
-
-                    history.insert(0, SystemMessage(content=instruction))
-                session.context.replace_messages(history)
-                self._skill_injected.add(sid)
-
-        # 上下文压缩（原 ContextCompressionMiddleware，压缩后再取历史）
-        if self.compressor is not None:
-            compressed = await self.compressor.compress_if_needed_full(
-                list(session.context.get_messages()), session, self.llm
-            )
-            session.context.replace_messages(compressed)
-
-        # 压缩后重建 lc 历史（含本轮用户输入）
-        lc_history = self._to_lc(list(session.context.get_messages()))
-        if not any(m.type == "system" for m in lc_history):
-            lc_history.insert(0, SystemMessage(content=session.system_prompt or self.default_system_prompt))
-        lc_history.append(HumanMessage(content=user_input))
-        # 本轮用户输入进会话上下文（持久化契约；压缩后的历史不含它）
+        # 先把本轮用户输入记入 session.context（带稳定 msg.id），再整体转 LC，
+        # 保证传入 checkpointer 的每一条消息均有固定 id，不会重复追加。
         self._append_user_message(session, user_input)
+        lc_history = self._to_lc(list(session.context.get_messages()))
+        # system prompt 的**唯一真源**是 session.system_prompt（它由
+        # create_or_get_session 在每轮用当前 profile 刷新）。
+        #
+        # 此前这里的判断是"没有 system 消息才插入"，但 session.context[0]
+        # （AgentSession.reset() 建的）**永远**是一条 system 消息 —— 于是
+        # 判断恒为 False，manager 改提示词 / 用户切智能体后，模型仍吃旧
+        # system prompt，还会去调已不存在的工具。
+        #
+        # 现在：剥掉 context 里所有 system 消息，永远 prepend 当前的真值。
+        lc_history = [m for m in lc_history if m.type != "system"]
+        lc_history.insert(
+            0,
+            SystemMessage(
+                content=session.system_prompt or self.default_system_prompt,
+                id=f"sys-{sid}",
+            ),
+        )
 
         graph, cp = await self._graph_for_current_loop()
         recursion_limit = max(8, int(getattr(session, "max_steps", self.default_max_steps)) * 2 + 4)
         config = {"recursion_limit": recursion_limit}
+        # 决策 7（2026-12-04）：用户确认"写也可以并行"，框架层 ToolNode
+        # 本就并发执行，不做会话级串行。``AGENT_PARALLEL_TOOL_CALLS``
+        # 现在真正生效的是**模型侧**：False 时请求模型一次只发一个工具调用
+        # （降低并发写同一资源的概率，但不牺牲跨文件并行能力）。
+        # DeepAgents 把 config 里的键透传给模型的 bind_tools 调用。
+        config["parallel_tool_calls"] = bool(getattr(session, "parallel_tool_calls", True))
         # 阶段 2A：checkpointer 用 thread_id 做会话隔离（官方约定）。
         if cp is not None:
             config["configurable"] = {"thread_id": session.session_id}
@@ -307,7 +328,7 @@ class LangGraphAgent:
         had_error = False
         produced: list[Any] = []
 
-        self._chat_model._usage_tracker = tracker  # noqa: SLF001 —— 每 run 挂 tracker
+        tracker_token = set_usage_tracker(tracker)
 
         try:
             async for mode, payload in graph.astream(
@@ -378,7 +399,10 @@ class LangGraphAgent:
                                         },
                                     )
                         elif isinstance(message, ToolMessage):
-                            ok_payload = self._parse_tool_status(message.content)
+                            # 传 status：ToolMessage 自带的结构化失败信号优先
+                            ok_payload = self._parse_tool_status(
+                                message.content, getattr(message, "status", None)
+                            )
                             data = {
                                 "tool_call_id": str(message.tool_call_id or ""),
                                 "tool_name": str(message.name or ""),
@@ -409,6 +433,8 @@ class LangGraphAgent:
                 step,
                 {"message": str(exc), "error_type": type(exc).__name__},
             )
+        finally:
+            reset_usage_tracker(tracker_token)
 
         # graph 产生的消息同步回自有会话上下文（持久化契约）
         self._sync_context(session, produced)
@@ -418,6 +444,34 @@ class LangGraphAgent:
             final_content = MAX_STEPS_LIMIT_MESSAGE.format(max_steps=max_steps)
             session.context.add_ai_message(final_content)
             yield _agent_event("text_delta", sid, step, {"content": final_content})
+
+        # 空正文兜底：上游（尤其思考型模型）偶尔 finish_reason=stop 但
+        # content 为空，只在 reasoning 里「想完了」。此前这种 run 以 done
+        # 收尾，前端只剩思考块、没有任何回复 —— 用户看到的就是「思考后
+        # 没有回复就停了」。这里补一条可见正文并落库，同时打 warning 便于
+        # 定位上游/模型。
+        if not had_error and not truncated:
+            last_ai = next((m for m in reversed(produced) if isinstance(m, AIMessage)), None)
+            last_text = ""
+            if last_ai is not None:
+                raw_content = last_ai.content
+                if isinstance(raw_content, str):
+                    last_text = raw_content.strip()
+                elif isinstance(raw_content, list):
+                    last_text = "".join(
+                        part if isinstance(part, str) else str((part or {}).get("text") or "")
+                        for part in raw_content
+                    ).strip()
+            if not last_text:
+                _logger.warning(
+                    "empty final reply: session=%s step=%s produced=%d finish_reason=%s",
+                    sid,
+                    step,
+                    len(produced),
+                    (getattr(last_ai, "response_metadata", {}) or {}).get("finish_reason"),
+                )
+                session.context.add_ai_message(EMPTY_REPLY_FALLBACK)
+                yield _agent_event("text_delta", sid, step, {"content": EMPTY_REPLY_FALLBACK})
 
         if not had_error:
             yield _agent_event(
@@ -441,9 +495,10 @@ class LangGraphAgent:
     # ── 会话上下文同步 ───────────────────────────────────────────────────
 
     def _to_lc(self, messages: list) -> list[Any]:
-        """自有消息 → LangChain 消息。"""
+        """自有消息 → LangChain 消息（保留稳定 id，防止 checkpointer 重复追加）。"""
         out: list[Any] = []
-        for msg in messages:
+        for idx, msg in enumerate(messages):
+            msg_id = getattr(msg, "id", None) or f"msg-{idx}-{msg.role}"
             if msg.role == "assistant":
                 tool_calls = [
                     {
@@ -453,7 +508,7 @@ class LangGraphAgent:
                     }
                     for call in msg.tool_calls
                 ]
-                ai = AIMessage(content=msg.content)
+                ai = AIMessage(content=msg.content, id=msg_id)
                 if tool_calls:
                     ai.tool_calls = tool_calls
                 if msg.reasoning_content:
@@ -461,12 +516,17 @@ class LangGraphAgent:
                 out.append(ai)
             elif msg.role == "tool":
                 out.append(
-                    ToolMessage(content=msg.content, tool_call_id=msg.tool_call_id or "", name=msg.name or "")
+                    ToolMessage(
+                        content=msg.content,
+                        tool_call_id=msg.tool_call_id or "",
+                        name=msg.name or "",
+                        id=msg_id,
+                    )
                 )
             elif msg.role == "system":
-                out.append(SystemMessage(content=msg.content))
+                out.append(SystemMessage(content=msg.content, id=msg_id))
             else:
-                out.append(HumanMessage(content=msg.content))
+                out.append(HumanMessage(content=msg.content, id=msg_id))
         return out
 
     def _sync_context(self, session: Any, produced: list[Any]) -> None:
@@ -510,7 +570,10 @@ class LangGraphAgent:
                 # 落库工具结果的成功/失败态：前端 mapper 按 metadata.tool_outcome
                 # 还原刷新后的工具状态。不带的话一律显示 success，刷新后红色
                 # 失败工具会"变绿"（实时 SSE 正常，掩盖了这个写入端遗漏）。
-                outcome = self._parse_tool_status(msg.content)
+                # 传 status：ToolMessage 自带的结构化失败信号优先（§8.9）
+                outcome = self._parse_tool_status(
+                    msg.content, getattr(msg, "status", None)
+                )
                 context._messages.append(
                     NativeToolMessage(
                         content=msg.content if isinstance(msg.content, str) else str(msg.content),
@@ -559,11 +622,26 @@ class LangGraphAgent:
     )
 
     @staticmethod
-    def _parse_tool_status(content: Any) -> str:
-        """ok:false / 纯文本工具错误 → error（orchestrator 同口径）。"""
+    def _parse_tool_status(content: Any, status: str | None = None) -> str:
+        """判定工具结果的成功/失败。
+
+        **优先读 `ToolMessage.status`**（§8.9，2026-12-04）：LangChain 的
+        `ToolMessage` 自带 `status` 字段（`"success"` / `"error"`），是
+        结构化的失败信号。此前完全不看它，只靠**英文文本匹配**
+        （`_TOOL_ERROR_TEXT_MARKERS`）—— 上游 SDK 升级或换 provider 改了
+        文案，判定立刻失效，失败工具被落库成 success（刷新后前端显示
+        绿色「已完成」）。
+
+        文本匹配保留为**兜底**：适配层目前还没在 except 分支里统一设置
+        `status="error"`，所以纯文本错误仍会出现。等适配层补齐后可整体删除。
+        """
+        # 结构化信号优先
+        if status == "error":
+            return "error"
+
         if isinstance(content, str):
             lowered = content.strip().lower()
-            # LangGraph ToolNode 的校验/调用失败文本
+            # 兜底：LangGraph ToolNode 的校验/调用失败文本
             if any(marker in lowered for marker in LangGraphAgent._TOOL_ERROR_TEXT_MARKERS):
                 return "error"
             try:

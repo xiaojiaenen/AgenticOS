@@ -16,7 +16,6 @@ import asyncio
 
 from cachetools import TTLCache
 
-from app.core.roles import is_admin_like
 from app.core.config import Settings, get_settings
 from app.db.models import ApprovalModel, PptArtifactModel, UserModel
 from sqlalchemy import select
@@ -33,6 +32,58 @@ from app.services.external_system_service import UserInputBlocker
 from app.services.ppt_artifact_service import PptArtifactService
 from app.services.session_storage import DatabaseAgentStorage
 from app.services.tool_config_service import ToolConfigService
+
+
+class _AgentCache(TTLCache):
+    """带淘汰回调的 TTLCache。
+
+    当前 cachetools 版本的 `TTLCache.__init__` 没有 `on_evict` 参数，
+    且两种淘汰走**不同**的路径：
+    - **容量超限** → `Cache.__setitem__` → `popitem()`
+    - **TTL 过期** → `TTLCache.expire()`（它自己遍历链表删除，
+      完全不经过 `popitem`）
+
+    所以必须**同时覆写** `popitem()` 与 `expire()`，否则 TTL 过期那条
+    路会漏掉回调 —— 而凭据轮换恰恰走的是 TTL 路径（缓存键变了导致旧项
+    成为孤儿，最终靠 expire 清掉）。
+
+    用途：淘汰 agent 时关闭它的 LLM 网关连接池（否则每 5 分钟的
+    凭据轮换都会泄漏一个 httpx 连接池）。
+    """
+
+    def __init__(self, *args, on_evict=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_evict = on_evict
+
+    def popitem(self):
+        key, value = super().popitem()
+        if self._on_evict is not None:
+            try:
+                self._on_evict(key, value)
+            except Exception:  # noqa: BLE001 —— 清理失败不该影响缓存语义
+                import logging
+
+                logging.getLogger("agent").debug("agent 淘汰回调失败", exc_info=True)
+        return key, value
+
+    def expire(self, time=None):
+        """TTL 过期路径：先取出过期项，再逐个回调。
+
+        `TTLCache.expire()` 只返回 `(key, value)` 列表，不触发任何钩子。
+        这里在返回前对每一项调 `_on_evict`。
+        """
+        expired = super().expire(time)
+        if self._on_evict is not None and expired:
+            import logging
+
+            for key, value in expired:
+                try:
+                    self._on_evict(key, value)
+                except Exception:  # noqa: BLE001
+                    logging.getLogger("agent").debug(
+                        "agent TTL 淘汰回调失败", exc_info=True
+                    )
+        return expired
 
 
 class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
@@ -58,8 +109,60 @@ class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
         self.agent_profiles = AgentProfileService()
         self.tool_configs = ToolConfigService()
         # LRU 缓存：最多 50 个 Agent，1 小时过期
-        self._agents: TTLCache[tuple, Any] = TTLCache(maxsize=50, ttl=3600)
+        #
+        # 用子类在淘汰时关闭网关连接池（§5.2）：企业 Cookie 提供商的缓存键
+        # 里带 `rotation_bucket = time // 300`，每 5 分钟必然 miss 一次 →
+        # 重建 agent（含新建 `httpx.AsyncClient` 20 连接池 + SSL 上下文）。
+        # 旧 agent 被丢弃时**不会**关闭它的连接池，
+        # `NativeLLMGateway.aclose()` 全仓无调用方 —— 等于每 5 分钟泄漏
+        # 一个连接池。
+        #
+        # 为什么用子类而不是 `on_evict=`：当前 cachetools 版本的
+        # `TTLCache.__init__` 没有 `on_evict` 参数（那是 5.x 的 `Cache` 才有）。
+        # 覆写 `popitem()` 是唯一能同时覆盖「TTL 过期」与「容量淘汰」的钩子
+        # —— `__setitem__` 里的两种淘汰都走它。
+        self._agents: TTLCache[tuple, Any] = _AgentCache(
+            maxsize=50, ttl=3600, on_evict=self._close_evicted_agent
+        )
         self._cached_display_name_map: dict[str, str] | None = None
+
+    @staticmethod
+    def _close_evicted_agent(key: tuple, agent: Any) -> None:
+        """淘汰 agent 时关闭其 LLM 网关连接池。
+
+        网关的 `aclose()` 是 async 的，而 cachetools 的 on_evict 是同步回调
+        （可能在任意线程/事件循环里被调用）。这里用一个短超时的
+        `asyncio.run` 兜底：拿不到运行中的 loop 就新建一个只跑关闭协程的
+        loop；已经有关闭动作在跑（RuntimeError）就跳过 —— 关连接池是
+        尽力而为，不该因为时序问题抛到调用方。
+        """
+        llm = getattr(agent, "llm", None)
+        aclose = getattr(llm, "aclose", None)
+        if aclose is None:
+            return
+        try:
+            import asyncio
+            import inspect
+
+            if not inspect.iscoroutinefunction(aclose):
+                # 同步的 close（或其他清理方法）：直接调
+                aclose()
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                # 已在事件循环里：不能 run，排一个任务即可（尽力而为）
+                loop.create_task(aclose())
+            else:
+                asyncio.run(aclose())
+        except Exception:  # noqa: BLE001 —— 清理失败不该影响业务
+            import logging
+
+            logging.getLogger("agent").debug(
+                "关闭被淘汰 agent 的 LLM 连接池失败", exc_info=True
+            )
 
     def _get_display_name_map(self) -> dict[str, str]:
         if self._cached_display_name_map is None:
@@ -95,7 +198,6 @@ class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
                 request.agent_profile_id,
                 user,
                 approval_mode=request.approval_mode,
-                plan_mode=request.plan_mode,
             )
         if user is not None:
             from app.services.approval_policy import normalize_approval_mode
@@ -105,7 +207,6 @@ class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
                 request.response_mode,
                 user,
                 approval_mode=normalize_approval_mode(request.approval_mode),
-                plan_mode=request.plan_mode,
             )
         return self._runtime_from_mode(request.response_mode, request.system_prompt)
 
@@ -189,6 +290,16 @@ class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
         model_type: type[ApprovalModel | PptArtifactModel],
         user: UserModel,
     ) -> None:
+        """制品/审批归属校验（决策 1，2026-12-04）：管理员也不例外。
+
+        此前这里用 ``not is_admin_like(user.role)`` 放行管理员，而
+        ``ensure_session_access`` 明确拒绝管理员 —— 同一份对话产物（PPT
+        deck 就是对话产物）走两条路两个结果，管理员能读到他人会话全文且
+        无审计。现在统一为"只能访问自己的"，与会话访问同口径。
+
+        确需代查走 ``conversation:read_any`` 权限点 + 强制审计（由后台
+        专门的代查端点承担，不在这个通用方法里开后门）。
+        """
         def _run():
             with create_db_session() as db:
                 row = db.get(model_type, record_id)
@@ -199,10 +310,11 @@ class AgentService(AgentFactory, StreamOrchestrator, ArtifactFactory):
         if not session_id:
             return
         owner_id = await self.storage.get_owner_id(session_id)
-        if owner_id is not None and owner_id != user.id and not is_admin_like(user.role):
+        if owner_id is not None and owner_id != user.id:
             raise PermissionError("当前用户无权访问此资源。")
-        # Reject access when session owner is unset but the artifact exists
-        if owner_id is None and not is_admin_like(user.role):
+        # 无主会话的制品一律拒绝（与 ensure_session_access 对"有消息的无主
+        # 会话"的判定一致），不再给管理员开例外。
+        if owner_id is None:
             raise PermissionError("资源所属会话未绑定用户，当前用户无权访问。")
 
     async def decide_approval(

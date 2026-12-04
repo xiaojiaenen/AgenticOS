@@ -26,6 +26,92 @@ from app.services.website_stack import detect_stack
 _logger = logging.getLogger("agent")
 
 
+# ── PPTX 导出辅助（P1-20）────────────────────────────────────────────────
+
+
+def _normalize_svg_entities(svg: str) -> str:
+    """把 HTML 命名实体换成数字实体，避免 XML 解析失败。
+
+    `&nbsp;` / `&mdash;` 这类 HTML 实体在严格 XML 里是未定义实体，`ET.parse`
+    会直接抛错。此前这步排在图片内联**之后** —— 于是含实体的页在图片内联那
+    一步就解析失败、整页图片被跳过（用户看到"预览有图、导出没图"）。
+    现在提前到所有后处理之前。
+    """
+    replacements = {
+        "&nbsp;": "&#160;",
+        "&copy;": "&#169;",
+        "&reg;": "&#174;",
+        "&trade;": "&#8482;",
+        "&mdash;": "&#8212;",
+        "&ndash;": "&#8211;",
+        "&ldquo;": "&#8220;",
+        "&rdquo;": "&#8221;",
+        "&lsquo;": "&#8216;",
+        "&rsquo;": "&#8217;",
+        "&hellip;": "&#8230;",
+        "&bull;": "&#8226;",
+    }
+    for src, dst in replacements.items():
+        svg = svg.replace(src, dst)
+    import re
+
+    # 其余裸 `&`（非已有实体/数字引用）一律转义
+    svg = re.sub(
+        r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)", "&amp;", svg
+    )
+    return svg.replace("<br>", "<br/>").replace("<hr>", "<hr/>")
+
+
+def _artifact_source_dir(artifact_id: str) -> Path | None:
+    """产物原始目录（PPT 的 source_slide_*.svg 与图片素材所在地）。"""
+    try:
+        from app.core.data_path import PPT_OUTPUT_DIR
+
+        candidate = PPT_OUTPUT_DIR / artifact_id
+        return candidate if candidate.is_dir() else None
+    except Exception:  # noqa: BLE001 —— 定位失败只影响图片，不该挡住导出
+        return None
+
+
+def _resolve_relative_assets(svg: str, src_root: Path, tmpdir: Path) -> str:
+    """把 SVG 里的相对图片路径重写成绝对路径。
+
+    为什么需要（P1-20）：导出时 SVG 被写进一个全新的临时目录，而 SVG 里的
+    `xlink:href="./assets/x.png"` 是相对**产物原始目录**的。在 tempdir 里
+    这些路径解析不到 → 图片内联失败 → 导出后图片全丢。
+
+    这里把相对路径改写成原始目录下的绝对路径，让内联逻辑能读到真实文件。
+    已经是绝对路径 / data URI / http(s) 的一律不动。
+    """
+    import re
+
+    def _fix(match: re.Match[str]) -> str:
+        attr, quote, ref = match.group(1), match.group(2), match.group(3)
+        lowered = ref.lower()
+        if (
+            not ref
+            or lowered.startswith(("data:", "http://", "https://", "//"))
+            or ref.startswith("/")
+            or re.match(r"^[a-zA-Z]:[\\/]", ref)  # Windows 绝对路径
+        ):
+            return match.group(0)
+        candidate = (src_root / ref.lstrip("./")).resolve()
+        try:
+            candidate.relative_to(src_root.resolve())
+        except ValueError:
+            # 越界（../ 逃逸）→ 保持原样，让后续逻辑按"找不到"处理
+            return match.group(0)
+        if not candidate.is_file():
+            return match.group(0)
+        return f"{attr}={quote}{candidate.as_posix()}{quote}"
+
+    return re.sub(
+        r'(xlink:href|href)\s*=\s*(["\'])([^"\']*)\2',
+        _fix,
+        svg,
+    )
+
+
 class ArtifactFactory:
     """PPT / website 工件工厂（Mixin，由 AgentService 组合继承）。
 
@@ -111,8 +197,9 @@ class ArtifactFactory:
 
         def _read_asset(href: str) -> str | None:
             path = href.lstrip("/")
-            file_path = dist_dir / path
-            if not file_path.exists():
+            base = dist_dir.resolve()
+            file_path = (base / path).resolve()
+            if not file_path.is_relative_to(base) or not file_path.exists():
                 return None
             try:
                 return file_path.read_text(encoding="utf-8")
@@ -459,10 +546,25 @@ class ArtifactFactory:
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmpdir_path = Path(tmpdir)
+            # P1-20：SVG 里的图片可能是**相对路径**（`./assets/x.png`、
+            # `images/y.jpg`），它们相对的是产物原本所在的目录，而不是这个
+            # 新建的临时目录。直接写进 tempdir 后图片必然找不到 →
+            # 导出后图片全丢（用户在网页预览里能看到，导出却没有）。
+            #
+            # 修法：把产物目录作为 tempdir 的软链目标 —— 在 tempdir 里建一个
+            # `__src__` 指向原目录，并把相对路径重写成 `__src__/...`。
+            # 这样 svg_finalize 的图片内联逻辑能在 tempdir 内解析到真实文件。
+            src_root = _artifact_source_dir(artifact_id)
             svg_paths: list[Path] = []
             for i, svg_content in enumerate(svgs):
                 svg_path = tmpdir_path / f"slide{i + 1}.svg"
                 svg_content = sanitize_svg_xml(svg_content)
+                # 先做实体替换再交给图片内联（P1-20 第二点：此前实体修复
+                # 排在 _align_images 之后，`&nbsp;` 会让 XML 解析失败、
+                # 图片内联那一步直接跳过整页）。
+                svg_content = _normalize_svg_entities(svg_content)
+                if src_root is not None:
+                    svg_content = _resolve_relative_assets(svg_content, src_root, tmpdir_path)
                 svg_path.write_text(svg_content, encoding="utf-8")
                 svg_paths.append(svg_path)
 
@@ -489,22 +591,8 @@ class ArtifactFactory:
                         )
                         svg_content = _repaired
                         svg_path.write_text(svg_content, encoding="utf-8")
-                    svg_content = svg_content.replace('&nbsp;', '&#160;')
-                    svg_content = svg_content.replace('&copy;', '&#169;')
-                    svg_content = svg_content.replace('&reg;', '&#174;')
-                    svg_content = svg_content.replace('&trade;', '&#8482;')
-                    svg_content = svg_content.replace('&mdash;', '&#8212;')
-                    svg_content = svg_content.replace('&ndash;', '&#8211;')
-                    svg_content = svg_content.replace('&ldquo;', '&#8220;')
-                    svg_content = svg_content.replace('&rdquo;', '&#8221;')
-                    svg_content = svg_content.replace('&lsquo;', '&#8216;')
-                    svg_content = svg_content.replace('&rsquo;', '&#8217;')
-                    svg_content = svg_content.replace('&hellip;', '&#8230;')
-                    svg_content = svg_content.replace('&bull;', '&#8226;')
-                    import re
-                    svg_content = re.sub(r'&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)', '&amp;', svg_content)
-                    svg_content = svg_content.replace('<br>', '<br/>')
-                    svg_content = svg_content.replace('<hr>', '<hr/>')
+                    # 实体归一化已在写入 tempdir 前统一做过（_normalize_svg_entities），
+                    # 这里不再重复替换。
                     svg_path.write_text(svg_content, encoding="utf-8")
                     import io
                     tree = ET.parse(io.StringIO(svg_content))

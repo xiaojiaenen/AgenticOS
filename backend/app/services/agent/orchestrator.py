@@ -28,7 +28,9 @@ from typing import Any, AsyncIterator
 from app.services.agent.native.types import AgentEvent
 
 from app.core.data_path import (
+    get_current_website_dir,
     restore_website_dir_for_session,
+    set_current_response_mode,
     set_current_session_id as set_data_session_id,
     set_current_user_id,
 )
@@ -155,6 +157,26 @@ class _RunState:
 class StreamOrchestrator:
     """SSE 流编排器（Mixin，由 AgentService 组合继承）。"""
 
+    @staticmethod
+    def restore_session_identity(request, stored: dict[str, Any] | None) -> None:
+        """从会话记录恢复身份，并锁定智能体（一经确定不可改）。
+
+        抽成纯函数便于回归：既有会话必须沿用绑定的 profile / response_mode，
+        忽略请求里不同的值 —— 否则前端带着默认「通用助手」进已有网站会话
+        会把会话悄悄改成通用助手，工具集与提示词全变。
+        """
+        if not stored:
+            return
+        meta = stored.get("metadata") or {}
+        stored_id = meta.get("agent_profile_id")
+        if isinstance(stored_id, int) and stored_id > 0:
+            request.agent_profile_id = stored_id
+        stored_mode = meta.get("response_mode")
+        # 白名单必须覆盖全部响应模式：此前写死 4 种，导致 office / bigdata
+        # 会话刷新后静默降级成 general，工具集随之丢失。
+        if isinstance(stored_mode, str) and stored_mode in RESPONSE_MODES:
+            request.response_mode = stored_mode
+
     def _build_tool_call_payload(self, event: AgentEvent) -> dict[str, Any]:
         # 优先使用事件中的 display_name，否则从 TOOL_CATALOG 查找中文名
         tool_name = event.data.get("tool_name") or ""
@@ -242,15 +264,20 @@ class StreamOrchestrator:
 
     @staticmethod
     def _status_from_tool_output(output: str | None) -> str:
-        if not output:
-            return "success"
-        try:
-            payload = json.loads(output)
-        except json.JSONDecodeError:
-            return "success"
-        if isinstance(payload, dict) and payload.get("ok") is False:
-            return "error"
-        return "success"
+        """工具输出的成功/失败判定（§8.9：**委托**给引擎的单一实现）。
+
+        此前这里是第二份实现，且口径与 `engine._parse_tool_status` **不同**：
+        - 引擎版：`ok:false` + 英文文本标记（`error invoking tool` 等）
+        - 这里：只有 `ok:false`
+
+        后果：LangGraph ToolNode 抛出的纯文本校验错误，走引擎路径判 error、
+        走这里判 success —— 同一次失败在实时流与落库/历史里状态不一致。
+
+        现在统一委托，引擎那边已有结构化 `ToolMessage.status` 优先逻辑。
+        """
+        from app.services.agent.langgraph_engine.engine import LangGraphAgent
+
+        return LangGraphAgent._parse_tool_status(output)
 
     async def _load_session_if_needed(self, agent: Any, request: AgentStreamRequest) -> None:
         if not request.session_id or not hasattr(agent, "_sessions"):
@@ -258,7 +285,12 @@ class StreamOrchestrator:
         sessions = getattr(agent, "_sessions")
         if request.session_id in sessions:
             return
-        loaded = await self.storage.load(request.session_id)
+        # 首次把会话载入内存时限制历史长度（§5.2）：聊了 500 轮的大会话
+        # 不必把整段历史一次性搬进内存 —— 上下文压缩本来就只保留最近
+        # 若干轮，最早一条 system 与首条 user 由 load() 内部保留。
+        # 取 4× keep_recent_turns，给压缩器留出足够的重算余量。
+        _tail = max(40, int(getattr(self.settings, "context_keep_recent_turns", 6) or 6) * 4)
+        loaded = await self.storage.load(request.session_id, tail=_tail)
         if loaded is not None:
             sessions[request.session_id] = loaded
 
@@ -323,6 +355,14 @@ class StreamOrchestrator:
                 _logger.warning(f"No context found for session {session.session_id}")
                 return
             messages = getattr(context, "_messages", [])
+            if not messages:
+                return
+
+            # system prompt 已作为独立列存在 agent_sessions.system_prompt 里，
+            # 且每轮由 engine 用当前 profile 重算 —— 不要把它当普通消息落库。
+            # 否则重启时 load() 先 reset() 建一条 system，再追加库里的 system，
+            # 出现两条 system（旧提示词仍留在上下文里）。
+            messages = [m for m in messages if getattr(m, "role", None) != "system"]
             if not messages:
                 return
 
@@ -826,6 +866,39 @@ class StreamOrchestrator:
     #   - artifact 分支合并为 _finalize_artifact；
     #   - pump 循环只负责事件路由与 runtime_task 重建。
 
+    @staticmethod
+    def _ppt_quality_is_no_slides(errors: list[str] | None) -> bool:
+        """质量门错误是否只是「没有幻灯片」——纯文字回答不是生成失败。"""
+        if not errors:
+            return True
+        return all(
+            ("幻灯片目录不存在" in err) or ("幻灯片不足" in err)
+            for err in errors
+        )
+
+    @staticmethod
+    def _last_assistant_text(session) -> str:
+        """取会话上下文里最后一条有正文的 assistant 消息。
+
+        PPT 模式不转发流式 text_delta（避免过程叙述刷屏），done 收尾时
+        用它补发最终总结；纯文字回答也靠它显示，否则 PPT 模式下模型
+        说的话全部不可见。
+        """
+        try:
+            messages = session.context.get_messages()
+        except Exception:  # noqa: BLE001 —— 诊断失败不影响主流程
+            return ""
+        # 只看最后一条 assistant：ReAct 的最终总结一定是最后一条；往前找
+        # 会命中「让我先检查文件」这类过程叙述，PPT 模式下反而更吵。
+        for message in reversed(messages):
+            if getattr(message, "role", "") != "assistant":
+                continue
+            content = getattr(message, "content", "") or ""
+            if isinstance(content, str):
+                return content.strip()
+            return ""
+        return ""
+
     async def _handle_ppt_done(
         self,
         state: "_RunState",
@@ -845,6 +918,11 @@ class StreamOrchestrator:
 
         artifact = await self._create_ppt_artifact(session.session_id)
         _logger.info("ppt artifact result: session=%s, artifact=%s", session.session_id, "OK" if artifact else "None")
+        # PPT 模式此前把**所有** text_delta 都拦掉（为了不展示过程叙述），
+        # 连模型最后的总结也一起丢了：前端只剩一大段思考块，用户以为
+        # 「思考后没有回复就停了」。这里在 done 收尾时补发最后一条有正文的
+        # assistant 消息 —— 过程叙述仍然不展示，最终总结能看见。
+        final_text = self._last_assistant_text(session)
         if artifact is not None:
             # 落库挂 metadata（artifact_ready 只是 SSE 事件，刷新后拿不回）
             self._record_artifact("ppt", artifact)
@@ -860,21 +938,22 @@ class StreamOrchestrator:
                 "event": "artifact_ready",
                 "data": artifact,
             }
-            visible_text = ""
+            visible_text = final_text
         else:
             # 质量门失败，返回错误信息给用户（按 session 读取，避免跨会话串扰）
             quality_errors, quality_warnings = self.ppt_artifacts.get_quality_feedback(session.session_id)
             # 模型整轮没有调用保存工具 → 本轮就是普通文字回答，
-            # 不属于"生成失败"，静默收尾即可（否则会给用户报"幻灯片目录不存在"）
-            no_slides = not quality_errors or all(
-                "幻灯片目录不存在" in err for err in quality_errors
-            )
+            # 不属于"生成失败"。两种质量门文案都表示「没有幻灯片」：
+            # 目录不存在、或目录在但不足 1 页（纯文字回答实测命中后者）。
+            no_slides = self._ppt_quality_is_no_slides(quality_errors)
             if no_slides:
                 _logger.info(
                     "ppt run produced no slides (text-only answer), session=%s",
                     session.session_id,
                 )
-                visible_text = ""
+                # 纯文字回答（例如用户只是问了个问题）同样要显示最终正文，
+                # 否则 PPT 模式下所有文字回答都不可见。
+                visible_text = final_text
             else:
                 error_detail = "; ".join(quality_errors[:3])
                 _logger.warning(
@@ -1135,21 +1214,37 @@ class StreamOrchestrator:
         state.usage_recorded = True
 
     async def stream_chat(self, request: AgentStreamRequest, user: UserModel | None = None) -> AsyncIterator[dict[str, Any]]:
+        # ── 匿名调用（公开聊天页 / 嵌入 widget）的硬边界 ──────────────────
+        #
+        # stream_chat 自身不做会话归属校验（依赖端点先调 ensure_session_access），
+        # 而公开入口调用时传的是 user=None。若允许匿名请求携带 session_id，
+        # _load_session_if_needed 会把**他人会话的全量历史**载入 agent（可诱导
+        # 模型复述）、session 事件回传 metadata（含 user_email/user_name），
+        # 并把消息写进受害者会话。
+        #
+        # 这里在编排层兜底：匿名请求只允许新建会话（session_id 由服务端签发后
+        # 回传），不接受客户端任意指定。端点层还有一道同样的检查（早失败）。
+        # 只拦**公开入口**（published_slug 非空）：它才是真正的匿名面。
+        # 内部调用（测试 / 定时任务 / 无用户上下文的运维脚本）也会以
+        # user=None + session_id 调用 stream_chat，那不是攻击面，不应被拒。
+        if user is None and request.published_slug and request.session_id:
+            raise PermissionError("公开会话不接受客户端指定的 session_id")
+
         # Restore agent_profile_id and response_mode from stored session metadata
         # so that page-refreshed sessions correctly resolve the right tools.
         if request.session_id and user is not None:
             stored = await self.storage.describe(request.session_id)
-            if stored:
-                meta = stored.get("metadata") or {}
-                if request.agent_profile_id is None:
-                    stored_id = meta.get("agent_profile_id")
-                    if isinstance(stored_id, int) and stored_id > 0:
-                        request.agent_profile_id = stored_id
-                stored_mode = meta.get("response_mode")
-                # 白名单必须覆盖全部响应模式：此前写死 4 种，导致 office / bigdata
-                # 会话刷新后静默降级成 general，工具集随之丢失。
-                if isinstance(stored_mode, str) and stored_mode in RESPONSE_MODES:
-                    request.response_mode = stored_mode
+            requested_id = request.agent_profile_id
+            self.restore_session_identity(request, stored)
+            if (
+                stored
+                and requested_id is not None
+                and request.agent_profile_id != requested_id
+            ):
+                _logger.info(
+                    "session profile locked: session=%s requested=%s forced=%s",
+                    request.session_id, requested_id, request.agent_profile_id,
+                )
 
         # 公开发布的智能体（独立聊天页 / 嵌入 widget，无需登录）
         published_profile = None
@@ -1170,6 +1265,9 @@ class StreamOrchestrator:
         else:
             runtime_profile = await self._resolve_runtime_profile(request, user)
         response_mode = runtime_profile.response_mode
+        # 模式必须在父上下文里种好：工具 task 里 set() 的 ContextVar 不回写父
+        # 上下文，文件工具只能靠这个值判断「解析到网站项目还是会话工作区」。
+        set_current_response_mode(response_mode)
         ppt_mode = response_mode == "ppt"
         email_mode = response_mode == "email"
 
@@ -1188,7 +1286,9 @@ class StreamOrchestrator:
         # 组装 Agent 会读磁盘（skills / profile）、构造网关，属同步 IO —— 同样挪到线程。
         # _get_agent 内部无 event-loop 依赖（_build_tool_registry 的 to_thread 只包 handler，
         # 构建本身同步），放到线程里安全。
-        agent = await asyncio.to_thread(self._get_agent, runtime_profile)
+        # to_thread 不传播 ContextVar，显式传 user_id，确保集成工具按当前用户注册
+        _agent_uid = user.id if user is not None else None
+        agent = await asyncio.to_thread(self._get_agent, runtime_profile, _agent_uid)
 
         # LLMOps 运行追踪：本 run 的步骤瀑布收集器（纯内存，事件循环里追加，
         # run 结束的 finally 里落库 —— 失败/断开也能拿到完整 trace）。
@@ -1217,7 +1317,6 @@ class StreamOrchestrator:
             try:
                 from app.services.cache_service import get_cache_service
                 await get_cache_service().add_user_input(user.id, request.message)
-                await get_cache_service().add_global_input(request.message)
             except Exception as e:
                 _logger.debug("Cache input recording failed: %s", e)
 
@@ -1239,12 +1338,7 @@ class StreamOrchestrator:
         sheet_mode = response_mode == "office"
         document_mode = response_mode == "office"
 
-        # 计划模式：提示词追加"只调研出计划"的约束
         system_prompt = runtime_profile.system_prompt
-        if getattr(runtime_profile, "plan_mode", False):
-            from app.services.approval_policy import PLAN_MODE_PROMPT_SUFFIX
-
-            system_prompt = system_prompt + PLAN_MODE_PROMPT_SUFFIX
 
         session = agent.create_or_get_session(
             session_id=request.session_id,
@@ -1287,7 +1381,29 @@ class StreamOrchestrator:
         interaction_queue = get_interaction_broker().subscribe(session.session_id)
         set_email_session_id(session.session_id)
         set_data_session_id(session.session_id)
-        restore_website_dir_for_session(session.session_id)
+        if response_mode == "website":
+            restore_website_dir_for_session(session.session_id)
+        else:
+            # 非网站模式必须清掉可能残留的网站项目绑定：同一会话从网站
+            # 切到通用助手后，ContextVar / 会话缓存里的旧目录会让文件工具
+            # 的根目录在轮次间漂移（用户看到「工作区到底在哪」）。
+            from app.core.data_path import set_current_website_dir
+
+            set_current_website_dir("")
+        # 进程内缓存会随后端重启清空、也不会跨 worker —— website 模式下
+        # 按 user/session 前缀从磁盘探测一次最新项目目录，把绑定种回父上下文。
+        # 否则文件工具会解析到会话工作区，读项目里的文件全部「文件不存在」。
+        if response_mode == "website" and not get_current_website_dir():
+            try:
+                from app.tools.website_tools import _resolve_current_project
+
+                _project = _resolve_current_project()
+                if _project is not None:
+                    from app.core.data_path import set_current_website_dir
+
+                    set_current_website_dir(str(_project))
+            except Exception:  # noqa: BLE001 —— 探测失败不阻断对话，工具层还会兜底
+                _logger.warning("website project probe failed", exc_info=True)
         # A2UI 采集器：每轮 run 从空开始，避免上一轮的界面消息串到这一轮
         try:
             from app.services.a2ui import reset_pending
@@ -1341,8 +1457,13 @@ class StreamOrchestrator:
         # 注入用户记忆上下文（按 mode 装配；ppt 也注入 —— ppt loadout 此前因 not ppt_mode 永不执行）
         if user is not None and not website_mode and not email_mode:
             try:
-                from app.services.memory_loadout import assemble_memory_context
-                memory_context = await assemble_memory_context(user.id, request.message, response_mode)
+                # 带 10s 上限：冷启动的模型加载/索引构建绝不能卡住 run
+                # （曾经导致整轮对话静默无输出、前端 60s 空闲超时断开）。
+                from app.services.memory_loadout import assemble_memory_context_bounded
+
+                memory_context = await assemble_memory_context_bounded(
+                    user.id, request.message, response_mode, timeout=10.0,
+                )
                 if memory_context:
                     _logger.info(f"Injecting memory loadout for user {user.id} mode={response_mode}")
                     message = memory_context + "\n\n---\n\n" + message
@@ -1423,6 +1544,19 @@ class StreamOrchestrator:
                 _logger.info(f"produce_events: done, events={event_count}, context_msgs={len(_ctx_msgs)}")
             except Exception as e:
                 _logger.error(f"produce_events: exception: {e}", exc_info=True)
+                # 异常只 log + re-raise 会让 SSE 静默结束（无 error、无 done）：
+                # finally 照样 put(None)，pump 见哨兵就 break，前端 runStatus
+                # 卡在 thinking、产物侧栏不刷新。
+                # 补发一个 error 事件让前端能正确收尾。
+                try:
+                    await runtime_queue.put(AgentEvent(
+                        type="error",
+                        session_id=getattr(session, "session_id", "") or "",
+                        step=0,
+                        data={"message": str(e), "error_type": type(e).__name__},
+                    ))
+                except Exception:  # noqa: BLE001 —— 补发失败不能掩盖原异常
+                    pass
                 raise
             finally:
                 task_had_error = run_had_error

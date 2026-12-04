@@ -187,7 +187,7 @@ class InteractionBroker:
                 "interaction event publish failed, falling back to local delivery: "
                 "session=%s id=%s", session_id, interaction_id, exc_info=True,
             )
-            await self._deliver_local(session_id, event)
+            self._deliver_local(session_id, event)
         else:
             self._deliver_local_if_no_listener(session_id, event)
 
@@ -222,7 +222,7 @@ class InteractionBroker:
         finally:
             self._decision_waiters.pop(interaction_id, None)
             self._pending.pop(interaction_id, None)
-            await self._clear_pending(interaction_id)
+            await self._clear_pending(interaction_id, session_id=session_id, kind=kind)
             if redis_listener is not None and not redis_listener.done():
                 redis_listener.cancel()
 
@@ -263,12 +263,25 @@ class InteractionBroker:
 
         命中该会话该类别**最早挂起**的交互 —— 同类交互串行等待，历史上
         blocker 的 per-session 单 Future 也是这个语义。_pending 是插入序
-        dict，登记序即请求序。
+        dict，登记序即请求序。本进程未命中时回源 Redis 会话索引，支持多 worker。
         """
         for interaction_id, info in list(self._pending.items()):
             if info["session_id"] == session_id and info["kind"] == kind:
                 if await self.resolve(interaction_id, decision):
                     return True
+        try:
+            redis = get_redis()
+            index_key = f"{_pending_key_prefix}session:{session_id}:{kind}"
+            members = await redis.smembers(index_key)
+            for raw_iid in sorted(
+                m.decode("utf-8", errors="replace") if isinstance(m, (bytes, bytearray)) else str(m)
+                for m in (members or ())
+            ):
+                if await self.resolve(raw_iid, decision):
+                    return True
+                await redis.srem(index_key, raw_iid)
+        except Exception:  # noqa: BLE001
+            _logger.warning("cross-worker resolve_by_session lookup failed: session=%s kind=%s", session_id, kind)
         return False
 
     def pending_session(self, interaction_id: str) -> str | None:
@@ -314,11 +327,15 @@ class InteractionBroker:
     async def _save_pending(self, interaction_id: str, session_id: str, kind: str, timeout: float) -> None:
         try:
             redis = get_redis()
+            ttl = int(timeout) + 60
             await redis.set(
                 f"{_pending_key_prefix}{interaction_id}",
                 json.dumps({"session_id": session_id, "kind": kind}),
-                ex=int(timeout) + 60,
+                ex=ttl,
             )
+            index_key = f"{_pending_key_prefix}session:{session_id}:{kind}"
+            await redis.sadd(index_key, interaction_id)
+            await redis.expire(index_key, ttl)
         except Exception:  # noqa: BLE001
             _logger.warning("failed to persist interaction pending key: id=%s", interaction_id)
 
@@ -336,10 +353,18 @@ class InteractionBroker:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _clear_pending(self, interaction_id: str) -> None:
+    async def _clear_pending(
+        self,
+        interaction_id: str,
+        *,
+        session_id: str | None = None,
+        kind: str | None = None,
+    ) -> None:
         try:
             redis = get_redis()
             await redis.delete(f"{_pending_key_prefix}{interaction_id}")
+            if session_id and kind:
+                await redis.srem(f"{_pending_key_prefix}session:{session_id}:{kind}", interaction_id)
         except Exception:  # noqa: BLE001
             pass
 

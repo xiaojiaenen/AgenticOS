@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.core.roles import is_admin_like
+from app.core.roles import admin_like_role_slugs, is_admin_like
 from app.core.timezone import app_now, isoformat_app_timezone
 from app.db.models import (
     AgentProfileExternalSystemModel,
@@ -82,6 +82,10 @@ BUILTIN_AGENT_PROFILES = {
         # 默认**不上架**：网站生成会写文件系统、跑构建，噪声大、审核成本高。
         # 需要时由管理员在后台显式上架。
         "listed": False,
+        # 仅管理员可用：audience_mode=none 对非管理员一律拒绝（内置智能体
+        # owner_id 为空 → 连"所有者例外"都不成立）；管理员在
+        # _is_profile_available_to_user 里走 is_admin_like 分支始终放行。
+        "audience_mode": AUDIENCE_MODE_NONE,
     },
     "office": {
         "name": "办公助手",
@@ -145,8 +149,6 @@ class RuntimeAgentProfile:
     max_steps: int | None = None
     # 会话级审批模式：ask（逐次确认）/ auto（只读自动放行）/ full（全放行，仅管理员）
     approval_mode: str = "auto"
-    # 计划模式：只下发只读工具，产出计划待用户批准后再执行
-    plan_mode: bool = False
     # 触发本轮的用户是否为管理员（决定 full 档是否生效）
     is_admin_actor: bool = False
     # 该 profile 允许的**具体工具名**白名单（含子工具，如 write_text_file）。
@@ -164,6 +166,11 @@ class RuntimeAgentProfile:
     allowed_tools: frozenset[str] = frozenset()
     #: 绑定的知识库白名单（空 = 不限制）
     knowledge_base_ids: tuple[int, ...] = ()
+    #: 智能体所有者（发布者）。公开聊天页的用量配额归属到这个人 ——
+    #: 匿名访客不归属任何人，若不计到发布者头上，公开入口就是一条
+    #: "匿名、无上限、烧平台额度"的管子。平台内置智能体（owner_id 为空）
+    #: 没有归属对象，由调用方决定是否放行（见 public_session 的配额检查）。
+    owner_id: int | None = None
 
 
 class AgentProfileService:
@@ -228,9 +235,21 @@ class AgentProfileService:
                     changed = True
                 if slug == "website" and not customized:
                     current_prompt = profile.system_prompt or ""
-                    if "copy_template(stack)" not in current_prompt:
+                    # 版本标记：路径规则补充了「虚拟路径也能用、不要反复换前缀」
+                    # 后，老提示词也必须跟着升级，否则模型仍会在两套路径间试错。
+                    if (
+                        "copy_template(stack)" not in current_prompt
+                        or "不要在两套路径写法之间反复试错" not in current_prompt
+                    ):
                         profile.system_prompt = WEBSITE_ROUTER_PROMPT
                         changed = True
+                # 产品决策（硬约束）：网站工程师仅管理员可用。这是一条不可通过
+                # 后台"人工定制"绕过的边界——网站构建会写文件系统、跑构建，
+                # 权限必须收敛到管理员。放在 customized 分支之外，存量数据
+                # （包括曾被人工改过的）重启后统一收敛到 none。
+                if slug == "website" and profile.audience_mode != AUDIENCE_MODE_NONE:
+                    profile.audience_mode = AUDIENCE_MODE_NONE
+                    changed = True
                 if slug == "ppt" and not customized:
                     current_prompt = profile.system_prompt or ""
                     if "ppt-design-guide" not in current_prompt:
@@ -467,12 +486,12 @@ class AgentProfileService:
         """
         restricted: frozenset[str] = frozenset()
         if not for_privileged and db is not None:
-            try:
-                from app.services import agent_tool_policy
+            from app.services import agent_tool_policy
 
+            try:
                 restricted = agent_tool_policy.load_policy(db).restricted_tools
-            except Exception:  # noqa: BLE001 —— 读策略失败时按"不限制"展示，不阻断页面
-                restricted = frozenset()
+            except Exception:  # noqa: BLE001 —— 读策略失败时收紧到默认受限集合
+                restricted = frozenset(agent_tool_policy.DEFAULT_RESTRICTED_TOOLS)
         return [
             {
                 "name": name,
@@ -514,9 +533,16 @@ class AgentProfileService:
                 AgentProfileExternalSystemModel.profile_id == profile_id
             )
         ).all()
+        if not rows:
+            return []
+        system_ids = {row.system_id for row in rows}
+        systems_by_id = {
+            s.id: s
+            for s in db.scalars(select(ExternalSystemModel).where(ExternalSystemModel.id.in_(system_ids))).all()
+        }
         result = []
         for row in rows:
-            sys = db.get(ExternalSystemModel, row.system_id)
+            sys = systems_by_id.get(row.system_id)
             if sys:
                 result.append({
                     "system_id": row.system_id,
@@ -527,16 +553,29 @@ class AgentProfileService:
 
     def _apply_external_systems(self, db: Session, profile: AgentProfileModel, system_refs: list) -> None:
         """Replace profile-external-system associations."""
+        parsed: list[tuple[int, bool]] = []
+        for ref in system_refs:
+            if isinstance(ref, dict):
+                system_id = int(ref["system_id"])
+                enabled = bool(ref.get("enabled", True))
+            else:
+                system_id = int(ref.system_id)
+                enabled = bool(ref.enabled)
+            parsed.append((system_id, enabled))
+
+        if parsed:
+            requested_ids = {sid for sid, _ in parsed}
+            existing_ids = set(
+                db.scalars(select(ExternalSystemModel.id).where(ExternalSystemModel.id.in_(requested_ids))).all()
+            )
+            missing = requested_ids - existing_ids
+            if missing:
+                raise ValueError(f"存在无效的外接系统 ID: {sorted(missing)}")
+
         db.execute(delete(AgentProfileExternalSystemModel).where(
             AgentProfileExternalSystemModel.profile_id == profile.id
         ))
-        for ref in system_refs:
-            if isinstance(ref, dict):
-                system_id = ref["system_id"]
-                enabled = ref.get("enabled", True)
-            else:
-                system_id = ref.system_id
-                enabled = ref.enabled
+        for system_id, enabled in parsed:
             db.add(AgentProfileExternalSystemModel(
                 profile_id=profile.id,
                 system_id=system_id,
@@ -726,8 +765,8 @@ class AgentProfileService:
             return frozenset()
         try:
             return agent_tool_policy.load_policy(db).restricted_tools
-        except Exception:  # noqa: BLE001 —— 读策略失败时返回空集（不隐藏任何工具）
-            return frozenset()
+        except Exception:  # noqa: BLE001 —— 读策略失败时收紧到默认受限集合，不暴露高危工具
+            return frozenset(agent_tool_policy.DEFAULT_RESTRICTED_TOOLS)
 
     @staticmethod
     def _merge_tools_with_catalog(
@@ -865,8 +904,10 @@ class AgentProfileService:
         # 哪些所有者是管理员（他们的智能体不受工具限制）—— 同样一次查完
         privileged_owner_ids = frozenset(
             db.scalars(
+                # 不再硬编码角色 slug：从 capability 派生管理类角色，
+                # 自定义角色/矩阵调整后自动跟随
                 select(UserModel.id).where(
-                    UserModel.role.in_(["admin", "superadmin"])
+                    UserModel.role.in_(admin_like_role_slugs())
                 )
             ).all()
         )
@@ -922,20 +963,27 @@ class AgentProfileService:
                 if (p.owner_id == user_id or p.is_builtin) and int(p.id) not in installed_ids
             )
 
-        # Prefetch external systems for all profiles
+        # Prefetch external systems for all profiles in batch
         ext_systems_by_profile: dict[int, list[dict[str, object]]] = defaultdict(list)
-        for row in db.scalars(
+        ext_rows = db.scalars(
             select(AgentProfileExternalSystemModel).where(
                 AgentProfileExternalSystemModel.profile_id.in_(profile_ids)
             )
-        ).all():
-            sys = db.get(ExternalSystemModel, row.system_id)
-            if sys:
-                ext_systems_by_profile[row.profile_id].append({
-                    "system_id": row.system_id,
-                    "system_name": sys.name,
-                    "enabled": row.enabled,
-                })
+        ).all()
+        if ext_rows:
+            ext_ids = {row.system_id for row in ext_rows}
+            ext_map = {
+                s.id: s
+                for s in db.scalars(select(ExternalSystemModel).where(ExternalSystemModel.id.in_(ext_ids))).all()
+            }
+            for row in ext_rows:
+                sys = ext_map.get(row.system_id)
+                if sys:
+                    ext_systems_by_profile[row.profile_id].append({
+                        "system_id": row.system_id,
+                        "system_name": sys.name,
+                        "enabled": row.enabled,
+                    })
 
         # 批量取创建人/所有者姓名：列表里每个 profile 都要显示"谁建的"，
         # 逐个 db.get 会变成 N+1 查询（几十个智能体就是几十次往返）。
@@ -1033,6 +1081,10 @@ class AgentProfileService:
                             AgentProfileModel.listed.is_(True)
                             | (AgentProfileModel.owner_id == user.id)
                             | (AgentProfileModel.visibility == "public")
+                            # 管理员可见所有内置智能体（含未上架的，如仅管理员
+                            # 可用的网站工程师）—— 否则管理员在商店里看不到
+                            # 自己有权使用的内置能力，只能去后台编辑器找。
+                            | (AgentProfileModel.is_builtin.is_(True) & is_admin_like(user.role))
                         ),
                     )
                     .order_by(AgentProfileModel.is_builtin.desc(), AgentProfileModel.created_at.desc())
@@ -1044,8 +1096,6 @@ class AgentProfileService:
             # 能用受限工具（_is_privileged_profile 判 owner_id 为空 → 特权）。
             # 若这里按普通用户过滤，管理员会发现"内置智能体明明能用写文件，
             # 编辑器里却勾不到"。
-            from app.core.roles import is_admin_like
-
             privileged = is_admin_like(user.role)
             hidden_skill_slugs = (
                 frozenset()
@@ -1552,7 +1602,13 @@ class AgentProfileService:
             db.execute(delete(AgentProfileSkillModel).where(AgentProfileSkillModel.profile_id == profile_id))
             db.execute(delete(AgentProfileToolModel).where(AgentProfileToolModel.profile_id == profile_id))
             db.execute(delete(AgentProfileExternalSystemModel).where(AgentProfileExternalSystemModel.profile_id == profile_id))
-            db.delete(profile)
+            # 软删 + 释放 slug/publish_slug 唯一键（允许同名重建）
+            from app.services.soft_delete import soft_delete
+            slug, pub = profile.slug, profile.publish_slug
+            soft_delete(profile, db, actor_id=user.id if user else None, scramble_unique={
+                "slug": lambda: f"{slug}-deleted-{profile_id}",
+                "publish_slug": (lambda: f"{pub}-deleted-{profile_id}") if pub else None,
+            })
             db.commit()
 
     def install(self, profile_id: int, user: UserModel) -> dict[str, object]:
@@ -1591,7 +1647,6 @@ class AgentProfileService:
         user: UserModel,
         *,
         approval_mode: str = "auto",
-        plan_mode: bool = False,
     ) -> RuntimeAgentProfile:
         with self.session_factory() as db:
             self.ensure_defaults(db)
@@ -1613,7 +1668,7 @@ class AgentProfileService:
 
             return self._runtime_from_profile(
                 db, profile, approval_mode=approval_mode,
-                is_admin_actor=is_admin_like(user.role), plan_mode=plan_mode,
+                is_admin_actor=is_admin_like(user.role),
             )
 
     def resolve_runtime_published(self, slug: str) -> RuntimeAgentProfile:
@@ -1634,7 +1689,7 @@ class AgentProfileService:
             if profile is None:
                 raise PermissionError("Published agent not found")
             return self._runtime_from_profile(
-                db, profile, approval_mode="auto", is_admin_actor=False, plan_mode=False,
+                db, profile, approval_mode="auto", is_admin_actor=False,
             )
 
     # -- Prompt ???? --
@@ -1645,7 +1700,9 @@ class AgentProfileService:
             select(AgentProfileToolModel).where(AgentProfileToolModel.profile_id == profile.id)
         ).all()
         skills = db.scalars(
-            select(AgentProfileSkillModel).where(AgentProfileSkillModel.profile_id == profile.id)
+            select(SkillModel.slug)
+            .join(AgentProfileSkillModel, AgentProfileSkillModel.skill_id == SkillModel.id)
+            .where(AgentProfileSkillModel.profile_id == profile.id)
         ).all()
         return {
             "name": profile.name,
@@ -1662,7 +1719,7 @@ class AgentProfileService:
                 {"tool_name": t.tool_name, "enabled": t.enabled, "requires_approval": t.requires_approval}
                 for t in tools
             ],
-            "skills": [s.slug for s in skills],
+            "skills": list(skills),
             "approval_sub_tools": {
                 t.tool_name: t.approval_sub_tools_json for t in tools if t.approval_sub_tools_json
             },
@@ -1785,7 +1842,6 @@ class AgentProfileService:
         user: UserModel,
         *,
         approval_mode: str = "auto",
-        plan_mode: bool = False,
     ) -> RuntimeAgentProfile:
         with self.session_factory() as db:
             self.ensure_defaults(db)
@@ -1802,7 +1858,6 @@ class AgentProfileService:
                 profile,
                 approval_mode=approval_mode,
                 is_admin_actor=is_admin_like(user.role),
-                plan_mode=plan_mode,
             )
 
     def _runtime_from_profile(
@@ -1812,7 +1867,6 @@ class AgentProfileService:
         *,
         approval_mode: str = "auto",
         is_admin_actor: bool = False,
-        plan_mode: bool = False,
     ) -> RuntimeAgentProfile:
         self._ensure_profile_tools(db, profile, DEFAULT_MODE_TOOLS.get(profile.response_mode))
         rows = db.scalars(
@@ -1866,9 +1920,9 @@ class AgentProfileService:
         # 管理员对「用户自建智能体」的工具/Skill 限制：受管项只对管理员拥有的
         # 智能体与平台内置可用。普通用户自建的即使勾上也拿不到 —— 平台层统一
         # 收口，不依赖用户自觉。
-        try:
-            from app.services import agent_tool_policy
+        from app.services import agent_tool_policy
 
+        try:
             is_privileged = self._is_privileged_profile(db, profile)
             policy = agent_tool_policy.load_policy(db)
             allowed_tools = agent_tool_policy.apply_policy_to_tools(
@@ -1881,12 +1935,26 @@ class AgentProfileService:
                 policy=policy,
                 is_privileged_owner=is_privileged,
             )
-        except Exception:  # noqa: BLE001 —— 策略读失败时保持原白名单，不误伤可用性
+        except Exception:  # noqa: BLE001 —— 安全口径：失败时收紧到默认黑名单
             import logging
 
-            logging.getLogger("agenticos.tool_policy").warning(
-                "应用工具策略失败，按未限制处理 profile=%s", profile.id, exc_info=True
+            logging.getLogger("agenticos.tool_policy").error(
+                "应用工具策略失败，收紧到默认受限名单 profile=%s", profile.id, exc_info=True
             )
+            try:
+                fallback = agent_tool_policy.ToolPolicy(
+                    restricted_tools=frozenset(agent_tool_policy.DEFAULT_RESTRICTED_TOOLS),
+                    restricted_skills=frozenset(),
+                )
+                allowed_tools = agent_tool_policy.apply_policy_to_tools(
+                    allowed_tools,
+                    policy=fallback,
+                    is_privileged_owner=False,
+                )
+            except Exception:  # 连兜底都失败才彻底放行，避免服务整体不可用
+                logging.getLogger("agenticos.tool_policy").exception(
+                    "默认受限名单兜底也失败，按未限制处理 profile=%s", profile.id
+                )
 
         # Load enabled external system IDs for this profile
         ext_system_ids = tuple(
@@ -1915,11 +1983,11 @@ class AgentProfileService:
             max_steps=profile.max_steps,
             approval_mode=approval_mode,
             is_admin_actor=is_admin_actor,
-            plan_mode=plan_mode,
             allowed_tools=allowed_tools,
             knowledge_base_ids=tuple(
                 int(x) for x in _json.loads(getattr(profile, "knowledge_base_ids_json", None) or "[]")
             ),
+            owner_id=profile.owner_id,
         )
 
     @staticmethod

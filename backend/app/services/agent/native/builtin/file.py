@@ -9,7 +9,9 @@ DEFAULT_READ_LIMIT = 20_000
 
 
 def _resolve_workspace_path(path: str, *, workspace: str = ".") -> Path:
-    root = Path(workspace).resolve()
+    from app.core.data_path import enforce_session_workspace
+
+    root = enforce_session_workspace(workspace)
     target = (root / path).resolve()
     if target != root and root not in target.parents:
         raise ValueError(f"路径必须位于 workspace 内: {path}")
@@ -102,7 +104,8 @@ def setup(ctx: PluginContext) -> None:
                     },
                 }, ensure_ascii=False)
             md_converter = MarkItDown()
-            result = md_converter.convert(path)
+            target = _resolve_workspace_path(path)
+            result = md_converter.convert(str(target))
         except Exception as e:
             return str(e)
         if result is None or result.text_content.strip() == "":
@@ -280,7 +283,9 @@ def setup(ctx: PluginContext) -> None:
         if not target.is_dir():
             raise NotADirectoryError(f"路径不是目录: {path}")
 
-        workspace_root = Path(workspace).resolve()
+        from app.core.data_path import enforce_session_workspace
+
+        workspace_root = enforce_session_workspace(workspace)
         entries, truncated = _collect_files(
             target,
             max_depth,
