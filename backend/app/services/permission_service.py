@@ -31,7 +31,7 @@ import casbin
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.core.roles import is_admin_like
+from app.core.roles import ROLE_META, is_admin_like
 from app.db.models import CasbinRuleModel, RoleModel, UserModel
 
 logger = logging.getLogger(__name__)
@@ -51,9 +51,13 @@ POLICY_INVALIDATION_CHANNEL = "agenticos:casbin:invalidate"
 ROLE_ADMIN = "admin"
 ROLE_USER = "user"
 
-BUILTIN_ROLES: tuple[tuple[str, str, str], ...] = (
-    (ROLE_ADMIN, "系统管理员", "全权访问所有资源"),
-    (ROLE_USER, "普通用户", "只能访问本人资源"),
+# 内置角色清单以 app.core.roles.ROLE_META 为唯一真相（5 个角色）。
+# 历史坑：这里曾是硬编码的 2 项（admin/user），导致「角色」tab 和策略页只看到
+# 2 个角色，而权限矩阵/编辑用户下拉读 ROLE_META 显示 5 个 —— 同一套权限系统
+# 出现两个世界。改为派生后，新增角色只需改 ROLE_META 一处，seed 每次启动
+# 幂等 upsert，存量库下次启动自动补齐；admin 的显示名也统一为「管理员」。
+BUILTIN_ROLES: tuple[tuple[str, str, str], ...] = tuple(
+    (meta["value"], meta["label"], meta["hint"]) for meta in ROLE_META
 )
 
 # 内置策略。幂等写入（add_policy 内部按存在性去重）。

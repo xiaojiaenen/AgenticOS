@@ -54,10 +54,8 @@ def _p(key: str, group: str, label: str, description: str = "") -> PermissionPoi
 
 PERMISSION_POINTS: tuple[PermissionPoint, ...] = (
     # 基础使用（所有用户）
-    _p("agent:chat", CAP_AGENT_USE, "使用智能体对话"),
     _p("conversation:view_own", CAP_CONVERSATION_OWN, "查看自己的会话"),
     _p("conversation:delete_own", CAP_CONVERSATION_OWN, "删除自己的会话"),
-    _p("conversation:export", CAP_CONVERSATION_OWN, "导出会话"),
     _p("artifact:download", CAP_CONVERSATION_OWN, "下载产物"),
 
     # 创作画布（图片创作，所有用户可用）
@@ -102,10 +100,14 @@ PERMISSION_POINTS: tuple[PermissionPoint, ...] = (
 
     # 作品库 / 审批
     _p("gallery:approve", CAP_GALLERY_MANAGE, "审核作品发布"),
-    _p("gallery:remove", CAP_GALLERY_MANAGE, "下架作品"),
+    # 网站应用化平台：独立于作品审核的管理权限，原实现错用 gallery:approve
+    _p("app:manage", CAP_GALLERY_MANAGE, "管理网站应用化平台"),
     _p("approval:review", CAP_APPROVAL_REVIEW, "处理审批事项"),
 
     # 用户与权限
+    # user:view 是只读点：查询用户列表/详情只需它，
+    # 与写操作分离实现最小权限（管理员可授予「只看不能改」的审计角色）。
+    _p("user:view", CAP_USER_MANAGE, "查看用户", "查看用户列表与详情（只读）"),
     _p("user:create", CAP_USER_MANAGE, "创建用户"),
     _p("user:edit", CAP_USER_MANAGE, "编辑用户"),
     _p("user:delete", CAP_USER_MANAGE, "删除用户"),
@@ -113,8 +115,9 @@ PERMISSION_POINTS: tuple[PermissionPoint, ...] = (
     _p("role:manage", CAP_USER_MANAGE, "管理角色与权限矩阵"),
 
     # API Key / 提供商 / 系统设置
-    _p("apikey:create", CAP_APIKEY_MANAGE, "创建平台 API Key"),
-    _p("apikey:delete", CAP_APIKEY_MANAGE, "删除平台 API Key"),
+    # 平台级 API Key 的创建/删除/启停统一由 apikey:manage 管控；
+    # 旧的 apikey:create/apikey:delete 是假开关（无端点消费），已移除。
+    _p("apikey:manage", CAP_APIKEY_MANAGE, "管理平台 API Key"),
     _p("provider:manage", CAP_PROVIDER_MANAGE, "管理 AI 提供商"),
     _p("settings:edit", CAP_SYSTEM_SETTINGS, "修改系统设置"),
 
@@ -124,6 +127,32 @@ PERMISSION_POINTS: tuple[PermissionPoint, ...] = (
 )
 
 PERMISSION_KEYS: frozenset[str] = frozenset(p.key for p in PERMISSION_POINTS)
+
+# 权限点隐含关系：拥有 key 时自动视为拥有 value 里的每个点。
+# 用途（最小权限 + 存量兼容）：
+# - user:view 是只读点；任何「用户管理」写权限都隐含它，这样存量矩阵里
+#   只勾了 user:edit 的角色无需数据迁移就仍能看用户列表；
+# - 反过来授予 user:view 不会给任何写权限 —— 可以实现「只读审计员」。
+IMPLIED_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    "user:create": ("user:view",),
+    "user:edit": ("user:view",),
+    "user:delete": ("user:view",),
+    "user:role": ("user:view",),
+    "role:manage": ("user:view",),
+}
+
+
+def expand_implied_permissions(keys: Iterable[str]) -> frozenset[str]:
+    """把权限点集合按隐含关系展开（幂等，只展开一层也已足够）。
+
+    判定入口 ``permissions_for_user`` 与 /auth/me 下发都走这里，
+    保证后端 require_perm 与前端 can() 对 user:view 口径一致。
+    """
+    out = set(keys)
+    for key in list(out):
+        out.update(IMPLIED_PERMISSIONS.get(key, ()))
+    return frozenset(out)
+
 
 # 分组元数据（矩阵 UI 左侧分组标题）
 GROUPS: tuple[dict[str, str], ...] = (
@@ -150,8 +179,31 @@ def points_for_capability(capability: str) -> frozenset[str]:
     return frozenset(p.key for p in PERMISSION_POINTS if p.group == capability)
 
 
+# 角色显式权限点覆盖：某些角色不适合整组 capability 展开（太宽），
+# 直接列出它该有的点。未列出的角色仍走 capability 展开。
+#
+# developer：只给「运行追踪（看自己的）」审计读取，不给 audit:stats（用户行为
+# 分析）、audit:metrics（检索质量/回归评测）、audit:usage_routes。这样前端按
+# 权限点过滤时，开发者看不到那些面板；后端端点也真正拒绝。
+ROLE_PERMISSION_OVERRIDES: dict[str, frozenset[str]] = {
+    "developer": frozenset({
+        # 基础使用（agent:use 组）
+        "conversation:view_own", "conversation:delete_own", "artifact:download",
+        "image:create", "image:process", "agent:create", "agent:delete",
+        # 会话与产物 / 自己的知识库
+        "kb:create_own", "kb:upload_own",
+        # 开发者专属：API Key 管理。不给任何 audit 点 ——
+        # 运行追踪页按 conversation:view_own 放行（只看自己的），
+        # 用户行为分析/回归评测/全量追踪/审计日志都无权访问。
+        "apikey:manage",
+    }),
+}
+
+
 def default_permissions_for_role(role: str | None) -> frozenset[str]:
-    """内置角色的默认权限点（由 capability 展开）。"""
+    """内置角色的默认权限点（显式覆盖优先，否则由 capability 展开）。"""
+    if role in ROLE_PERMISSION_OVERRIDES:
+        return ROLE_PERMISSION_OVERRIDES[role]
     caps = capabilities_for(role)
     return frozenset().union(*(points_for_capability(c) for c in caps)) if caps else frozenset()
 

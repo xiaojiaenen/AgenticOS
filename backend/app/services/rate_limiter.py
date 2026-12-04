@@ -68,15 +68,47 @@ def get_degrade_stats() -> dict[str, int]:
 
 
 def rate_limit_key(scope: str, *, email: str | None = None, client_ip: str | None = None) -> str:
-    """与旧 AuthRateLimitModel 的主键格式保持一致：``{scope}:{email}:{ip}``"""
+    """单维度 key（保留给外部调用/兼容旧格式）：``{scope}:{email}:{ip}``。
+
+    限流本身**不再用这个**（见 `_keys` 的双维度说明）。
+    """
     normalized_ip = (client_ip or "unknown").strip().lower() or "unknown"
     normalized_email = (email or "").strip().lower()
     return f"{scope}:{normalized_email}:{normalized_ip}"
 
 
+def _dimension_keys(
+    scope: str, *, email: str | None = None, client_ip: str | None = None
+) -> list[tuple[str, str]]:
+    """返回 [(count_key, block_key), ...]，**每个维度一组**（P1-5）。
+
+    为什么拆维度：旧实现把 email 与 IP 拼成**一个** key
+    ``{scope}:{email}:{ip}``，于是：
+
+    - 同一 email 从 N 个 IP 爆破 → 每个 IP 各算一个 key，**限流形同失效**
+    - 同一 IP 撞 N 个 email → 每个 email 各算一个 key，**撞库不被拦**
+
+    两种都是真实的攻击形态，而旧 key 同时漏掉两边。现在拆成：
+    - **email 维度**：拦住"盯住一个账号猛试"
+    - **IP 维度**：拦住"一个来源撞很多账号"
+
+    任一维度超限即拒绝（`check_rate_limit` 取最大剩余封禁时间）。
+    """
+    keys: list[tuple[str, str]] = []
+    normalized_email = (email or "").strip().lower()
+    normalized_ip = (client_ip or "unknown").strip().lower() or "unknown"
+    if normalized_email:
+        k = f"{scope}:email:{normalized_email}"
+        keys.append((_COUNT_PREFIX + k, _BLOCK_PREFIX + k))
+    # IP 维度始终参与：即使没带 email（注册/重置密码）也要防单来源刷
+    k_ip = f"{scope}:ip:{normalized_ip}"
+    keys.append((_COUNT_PREFIX + k_ip, _BLOCK_PREFIX + k_ip))
+    return keys
+
+
 def _keys(scope: str, *, email: str | None = None, client_ip: str | None = None) -> tuple[str, str]:
-    key = rate_limit_key(scope, email=email, client_ip=client_ip)
-    return _COUNT_PREFIX + key, _BLOCK_PREFIX + key
+    """兼容旧签名：返回**第一个**维度的 (count, block)。仅内部旧调用点使用。"""
+    return _dimension_keys(scope, email=email, client_ip=client_ip)[0]
 
 
 class _MemoryRateLimitStore:
@@ -194,75 +226,97 @@ def check_window_quota(
 def check_rate_limit(
     settings: Settings, scope: str, *, email: str | None = None, client_ip: str | None = None
 ) -> int:
-    """检查是否处于封禁期。返回封禁剩余秒数（0 表示放行）。"""
-    _, block_key = _keys(scope, email=email, client_ip=client_ip)
+    """检查是否处于封禁期。返回**最长**剩余秒数（0 表示放行）。
+
+    任一维度被封禁即视为封禁（P1-5 双维度）。
+    """
+    remaining = 0
     client = get_redis_sync()
-    if client is not None:
-        try:
-            ttl = client.ttl(block_key)
-            return ttl if isinstance(ttl, int) and ttl > 0 else 0
-        except Exception as e:  # 连接中断 → 降级进程内计数
-            _record_degrade("blocked_check", e)
-            _logger.warning("Redis 限流查询失败: %s，使用进程内 fallback", e)
-            _set_sync_client_unusable()
-    return _memory.blocked_remaining(block_key)
+    for _, block_key in _dimension_keys(scope, email=email, client_ip=client_ip):
+        if client is not None:
+            try:
+                ttl = client.ttl(block_key)
+                if isinstance(ttl, int) and ttl > 0:
+                    remaining = max(remaining, ttl)
+                continue
+            except Exception as e:  # 连接中断 → 降级进程内计数
+                _record_degrade("blocked_check", e)
+                _logger.warning("Redis 限流查询失败: %s，使用进程内 fallback", e)
+                _set_sync_client_unusable()
+                client = None
+        remaining = max(remaining, _memory.blocked_remaining(block_key))
+    return remaining
 
 
 def record_failed_attempt(
     settings: Settings, scope: str, *, email: str | None = None, client_ip: str | None = None
 ) -> None:
-    """记录一次失败尝试；达到上限时设置封禁 key（TTL = block_seconds）。"""
-    count_key, block_key = _keys(scope, email=email, client_ip=client_ip)
+    """记录一次失败尝试；**每个维度各自**累计，任一达上限即封禁该维度。"""
     client = get_redis_sync()
-    if client is not None:
-        try:
-            count = client.incr(count_key)
-            if count == 1:
-                # 仅首个进入窗口的请求设置 TTL，固定窗口由此自然滚动
-                client.expire(count_key, settings.auth_rate_limit_window_seconds)
-            if count >= settings.auth_rate_limit_max_attempts:
-                client.set(block_key, "1", ex=settings.auth_rate_limit_block_seconds)
-            return
-        except Exception as e:
-            _record_degrade("block_write", e)
-            _logger.warning("Redis 限流写入失败: %s，使用进程内 fallback", e)
-            _set_sync_client_unusable()
-    _memory.incr_and_maybe_block(
-        count_key,
-        block_key,
-        window_seconds=settings.auth_rate_limit_window_seconds,
-        max_attempts=settings.auth_rate_limit_max_attempts,
-        block_seconds=settings.auth_rate_limit_block_seconds,
-    )
+    for count_key, block_key in _dimension_keys(scope, email=email, client_ip=client_ip):
+        if client is not None:
+            try:
+                count = client.incr(count_key)
+                if count == 1:
+                    # 仅首个进入窗口的请求设置 TTL，固定窗口由此自然滚动
+                    client.expire(count_key, settings.auth_rate_limit_window_seconds)
+                if count >= settings.auth_rate_limit_max_attempts:
+                    client.set(block_key, "1", ex=settings.auth_rate_limit_block_seconds)
+                continue
+            except Exception as e:
+                _record_degrade("block_write", e)
+                _logger.warning("Redis 限流写入失败: %s，使用进程内 fallback", e)
+                _set_sync_client_unusable()
+                client = None
+        _memory.incr_and_maybe_block(
+            count_key,
+            block_key,
+            window_seconds=settings.auth_rate_limit_window_seconds,
+            max_attempts=settings.auth_rate_limit_max_attempts,
+            block_seconds=settings.auth_rate_limit_block_seconds,
+        )
 
 
 def clear_rate_limit(
     settings: Settings, scope: str, *, email: str | None = None, client_ip: str | None = None
 ) -> None:
-    """成功登录/注册后清除该维度的计数与封禁。"""
-    count_key, block_key = _keys(scope, email=email, client_ip=client_ip)
+    """成功登录/注册后清除该次尝试涉及的**所有**维度计数与封禁。
+
+    只清 email 维度会让 IP 维度残留：用户输错几次后成功登录，
+    下次再输错一次就被封 —— 体验上像"莫名其妙被锁"。
+    """
     client = get_redis_sync()
-    if client is not None:
-        try:
-            client.delete(count_key, block_key)
-            return
-        except Exception as e:
-            _record_degrade("clear", e)
-            _logger.warning("Redis 限流清除失败: %s，使用进程内 fallback", e)
-            _set_sync_client_unusable()
-    _memory.clear(count_key, block_key)
+    for count_key, block_key in _dimension_keys(scope, email=email, client_ip=client_ip):
+        if client is not None:
+            try:
+                client.delete(count_key, block_key)
+                continue
+            except Exception as e:
+                _record_degrade("clear", e)
+                _logger.warning("Redis 限流清除失败: %s，使用进程内 fallback", e)
+                _set_sync_client_unusable()
+                client = None
+        _memory.clear(count_key, block_key)
 
 
 def clear_rate_limit_by_email(settings: Settings, scope: str, *, email: str) -> None:
     """按 email 前缀清除所有 IP 维度的限流状态（管理端解封用户时使用）。"""
     normalized_email = (email or "").strip().lower()
-    count_pattern = f"{_COUNT_PREFIX}{scope}:{normalized_email}:*"
-    block_pattern = f"{_BLOCK_PREFIX}{scope}:{normalized_email}:*"
+    # 双维度 key 格式（P1-5）：{scope}:email:{email}；旧格式
+    # {scope}:{email}:{ip} 也要一起清，避免升级后残留的封禁解不掉。
+    count_pattern = f"{_COUNT_PREFIX}{scope}:email:{normalized_email}"
+    block_pattern = f"{_BLOCK_PREFIX}{scope}:email:{normalized_email}"
+    legacy_count_pattern = f"{_COUNT_PREFIX}{scope}:{normalized_email}:*"
+    legacy_block_pattern = f"{_BLOCK_PREFIX}{scope}:{normalized_email}:*"
     client = get_redis_sync()
     if client is not None:
         try:
             count_keys = list(client.scan_iter(match=count_pattern))
             block_keys = list(client.scan_iter(match=block_pattern))
+            # 旧格式（{scope}:{email}:{ip}）残留也要清，否则升级后
+            # 老封禁记录永远解不掉（管理端"解封"点了没反应）。
+            count_keys += list(client.scan_iter(match=legacy_count_pattern))
+            block_keys += list(client.scan_iter(match=legacy_block_pattern))
             keys = count_keys + block_keys
             if keys:
                 client.delete(*keys)
@@ -273,6 +327,8 @@ def clear_rate_limit_by_email(settings: Settings, scope: str, *, email: str) -> 
             _set_sync_client_unusable()
     _memory.clear_pattern(count_pattern)
     _memory.clear_pattern(block_pattern)
+    _memory.clear_pattern(legacy_count_pattern)
+    _memory.clear_pattern(legacy_block_pattern)
 
 
 def _set_sync_client_unusable() -> None:

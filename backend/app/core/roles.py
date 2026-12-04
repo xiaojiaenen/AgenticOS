@@ -14,10 +14,11 @@
 
 | 角色 | 定位 | 关键能力 |
 |------|------|----------|
-| `user` | 普通员工 | 用智能体、自己的会话与产物 |
+| `user` | 普通用户 | 用智能体、**自建智能体**、自己的会话与产物；可建自己的 API Key（自服务） |
+| `developer` | 开发者 | 普通用户 + 平台级 API Key 管理 + 只读用量/审计日志；不碰用户/提供商/系统设置 |
 | `auditor` | 审计员 | 只读：看用量/审计日志/发布记录，**不能**改配置、不能读他人对话正文 |
 | `operator` | 运营 | 管智能体/技能/知识库/公告/作品库，**不碰**用户、密钥、提供商 |
-| `admin` | 管理员 | 全部平台配置；但仍**不能**读他人对话正文（见下） |
+| `admin` | 管理员 | 全部平台配置；但仍**不能**读他人对话正文（见下）；网站工程师智能体仅管理员可用 |
 | `superadmin` | 超级管理员 | 上述全部 + 用户与密钥管理 + 高危操作（删库式清理、改提供商密钥） |
 
 `auditor` / `operator` 是这次新增的：很多部署里"谁都能进后台看一切"才是
@@ -64,6 +65,14 @@ BASE_USER_CAPS: frozenset[str] = frozenset({
     CAP_KNOWLEDGE_OWN,  # 用户可建自己的知识库并上传资料（仅自己的库）
 })
 
+# 开发者：普通用户 + 平台级 API Key 管理 + 只读用量/审计日志。
+# 「自建智能体」是 BASE_USER_CAPS 里 agent:create 赋予的普通用户权利，不额外加。
+# 不碰用户管理 / 提供商密钥 / 系统设置（那是 admin 的档位）。
+_DEVELOPER = BASE_USER_CAPS | frozenset({
+    CAP_APIKEY_MANAGE,
+    CAP_AUDIT_VIEW,
+})
+
 # 只读审计能看到的东西
 _AUDITOR = BASE_USER_CAPS | frozenset({
     CAP_AUDIT_VIEW,
@@ -95,6 +104,7 @@ _SUPERADMIN = _ADMIN | frozenset({
 
 ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
     "user": BASE_USER_CAPS,
+    "developer": _DEVELOPER,
     "auditor": _AUDITOR,
     "operator": _OPERATOR,
     "admin": _ADMIN,
@@ -103,7 +113,8 @@ ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
 
 #: 角色 → 中文名与一句话说明（后台下拉框直接用）
 ROLE_META: tuple[dict[str, str], ...] = (
-    {"value": "user", "label": "普通用户", "hint": "使用智能体，管理自己的会话与产物"},
+    {"value": "user", "label": "普通用户", "hint": "使用与自建智能体，管理自己的会话与产物"},
+    {"value": "developer", "label": "开发者", "hint": "普通用户 + API Key 管理 + 只读用量审计，不碰用户与提供商"},
     {"value": "auditor", "label": "审计员", "hint": "只读：看用量统计与审计日志，不能改配置"},
     {"value": "operator", "label": "运营", "hint": "管智能体/知识库/公告/作品库，不碰用户与密钥"},
     {"value": "admin", "label": "管理员", "hint": "平台配置全部可管（不含他人对话正文）"},
@@ -139,6 +150,18 @@ def is_admin_like(role: str | None) -> bool:
     注意这比"能进后台"更严格：operator（运营）能管内容但不算 admin_like。
     """
     return has_capability(role, CAP_USER_MANAGE)
+
+
+def admin_like_role_slugs() -> frozenset[str]:
+    """拥有完整平台管理能力的内置角色 slug 集合。
+
+    用于 SQL `role IN (...)` 场景（如按所有者筛选特权智能体），
+    避免在各处硬编码 `["admin", "superadmin"]` 字面量而与角色表漂移。
+    """
+    return frozenset(
+        slug for slug, caps in ROLE_CAPABILITIES.items()
+        if CAP_USER_MANAGE in caps
+    )
 
 
 def can_enter_admin(role: str | None) -> bool:

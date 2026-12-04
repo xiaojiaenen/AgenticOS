@@ -153,10 +153,18 @@ def classify_model(model: str, user) -> tuple[str, str]:
 @router.post("/v1/embeddings")
 async def embeddings(request: Request):
     """向量化。input 支持字符串或字符串数组。"""
+    import asyncio
+    from app.services.quota_service import DailyQuotaExceeded, check_daily_quota
+
     api_key = _extract_api_key(request)
-    user = authenticate_api_key(api_key)
+    user = await asyncio.to_thread(authenticate_api_key, api_key)
     if user is None:
         return _unauthorized()
+
+    try:
+        await asyncio.to_thread(check_daily_quota, user.id, role=user.role)
+    except DailyQuotaExceeded as exc:
+        return _error(str(exc), 429)
 
     # 这个端点此前**从不设用户上下文** —— 导致后续任何按用户取凭据的逻辑
     # 都会退到匿名分支。补上，并标记为对外调用。
@@ -204,8 +212,11 @@ async def embeddings(request: Request):
         try:
             from app.services.knowledge.local_embedder import get_local_embedder
 
-            embedder = get_local_embedder(endpoint.model, expected_dims=endpoint.dimensions or None)
-            vectors = embedder.encode(inputs)
+            def _encode_local():
+                embedder = get_local_embedder(endpoint.model, expected_dims=endpoint.dimensions or None)
+                return embedder.encode(inputs)
+
+            vectors = await asyncio.to_thread(_encode_local)
         except Exception as exc:  # noqa: BLE001
             logger.warning("本地向量化失败", exc_info=True)
             return _error(f"本地向量化失败：{exc}", 500)
@@ -237,10 +248,23 @@ async def embeddings(request: Request):
             logger.warning("远程向量化失败", exc_info=True)
             return _error(f"向量化失败：{type(exc).__name__}: {exc}", 502)
 
+        remote_usage = data.get("usage") if isinstance(data, dict) else None
+        await _record_direct_usage(
+            user_id=user.id,
+            gateway=None,
+            usage=remote_usage if isinstance(remote_usage, dict) else None,
+            model_name=endpoint.model,
+        )
         # 上游返回 OpenAI 形状，原样透传（客户端要的是 data[].embedding）
         return JSONResponse(status_code=200, content=data)
 
     usage = {"prompt_tokens": sum(len(t) for t in inputs), "total_tokens": sum(len(t) for t in inputs)}
+    await _record_direct_usage(
+        user_id=user.id,
+        gateway=None,
+        usage=usage,
+        model_name=endpoint.model,
+    )
     return JSONResponse(
         status_code=200,
         content={
@@ -263,10 +287,18 @@ async def embeddings(request: Request):
 @router.post("/v1/images/generations")
 async def images_generations(request: Request):
     """生图。返回 b64_json 或 url，取决于请求里的 response_format。"""
+    import asyncio
+    from app.services.quota_service import DailyQuotaExceeded, check_image_quota
+
     api_key = _extract_api_key(request)
-    user = authenticate_api_key(api_key)
+    user = await asyncio.to_thread(authenticate_api_key, api_key)
     if user is None:
         return _unauthorized()
+
+    try:
+        await asyncio.to_thread(check_image_quota, user.id, role=user.role)
+    except DailyQuotaExceeded as exc:
+        return _error(str(exc), 429)
 
     # 这个端点此前**从不设用户上下文** —— images 取 Cookie 走的是
     # get_active_cookie()（无视用户绑定、谁调都用共享池主号且不写审计）。
@@ -339,7 +371,33 @@ async def images_generations(request: Request):
             if resp.status_code in (401, 403):
                 return _error(f"生图鉴权失败（{resp.status_code}）", 502)
             resp.raise_for_status()
-            return JSONResponse(status_code=200, content=resp.json())
+            resp_data = resp.json()
+            try:
+                import json as _json
+                from app.db.models import AgentUsageEventModel
+                from app.db.session import create_db_session
+
+                def _save_img_usage():
+                    with create_db_session() as _db:
+                        _db.add(AgentUsageEventModel(
+                            user_id=user.id,
+                            session_id="api_images",
+                            agent_profile_id=None,
+                            model_name=endpoint.model,
+                            response_mode="api_image",
+                            input_tokens=0,
+                            output_tokens=0,
+                            total_tokens=0,
+                            llm_calls=1,
+                            tool_calls=max(1, int(payload.get("n") or 1)),
+                            tool_names_json=_json.dumps(["generate_image"]),
+                        ))
+                        _db.commit()
+
+                await asyncio.to_thread(_save_img_usage)
+            except Exception:  # noqa: BLE001
+                logger.warning("gateway 生图 usage 记账失败", exc_info=True)
+            return JSONResponse(status_code=200, content=resp_data)
     except httpx.TimeoutException:
         return _error("生图请求超时", 504)
     except Exception as exc:  # noqa: BLE001
@@ -881,6 +939,7 @@ async def openai_responses(request: Request):
         })
 
         text_parts: list[str] = []
+        stream_failed = False
         try:
             async for chunk in result:
                 delta = _chunk_delta_text(chunk)
@@ -896,6 +955,7 @@ async def openai_responses(request: Request):
                     "logprobs": [],
                 })
         except Exception as exc:  # noqa: BLE001
+            stream_failed = True
             logger.warning("responses stream failed", exc_info=True)
             failed = _to_responses_output(
                 text="".join(text_parts), reasoning="",
@@ -907,6 +967,14 @@ async def openai_responses(request: Request):
             failed["error"] = {"code": "stream_error", "message": str(exc)}
             yield _ev("response.failed", {"type": "response.failed", "response": failed})
             return
+        finally:
+            if text_parts or not stream_failed:
+                await _record_direct_usage(
+                    user_id=user.id,
+                    gateway=gateway,
+                    model_name=model_name,
+                    output_text="".join(text_parts),
+                )
 
         final_text = "".join(text_parts)
 
@@ -950,14 +1018,6 @@ async def openai_responses(request: Request):
             if item.get("type") == "message":
                 item["id"] = msg_id
         yield _ev("response.completed", {"type": "response.completed", "response": final})
-        # 流式拿不到精确 usage（上游没回流），按累计字符估算并标记
-        # tokens_estimated —— 估算值与实际计费必须能在统计里区分开。
-        await _record_direct_usage(
-            user_id=user.id,
-            gateway=gateway,
-            model_name=model_name,
-            output_text=final_text,
-        )
 
     return StreamingResponse(
         event_stream(),

@@ -55,7 +55,6 @@ WEBSITE_TEMPLATES_DIR: Path = DATA_DIR / "website-templates"
 # 保留常量仅为兼容旧代码/测试的导入，新代码一律用 ``slides_dir()``。
 PPT_SESSIONS_DIR: Path = DATA_DIR / "ppt-sessions"
 PPT_OUTPUT_DIR: Path = DATA_DIR / "ppt-output"
-VIDEO_PROJECTS_DIR: Path = DATA_DIR / "video-projects"
 DESIGN_THEMES_DIR: Path = DATA_DIR / "design-themes"
 NGINX_SERVE_DIR: Path = DATA_DIR / "nginx-serve"
 SHEETS_DIR: Path = DATA_DIR / "sheets"
@@ -86,6 +85,17 @@ _current_session_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 
 _current_website_dir: contextvars.ContextVar[str] = contextvars.ContextVar(
     "data_path_website_dir", default="",
+)
+
+#: 本轮对话的响应模式（general / ppt / website / office / email）。
+#:
+#: 为什么需要：文件工具要判断「相对路径该解析到网站项目目录还是会话工作区」，
+#: 而模式只在 orchestrator 里知道。LangGraph 每个工具调用跑在独立 task，
+#: 工具里 set() 的 ContextVar 不会回写父上下文（copy_template 设的
+#: website_dir 下一轮工具就看不到）——所以模式必须在父上下文里先种好，
+#: 工具再按它做兜底探测。
+_current_response_mode: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "data_path_response_mode", default="",
 )
 
 #: 本次调用来自**对外 API Key 网关**（外部 AI 客户端用 sk-agenticos-* 调用）。
@@ -122,6 +132,15 @@ def set_current_website_dir(dir_path: str) -> None:
     sid = _current_session_id.get()
     if sid and dir_path:
         _website_dir_cache[sid] = dir_path
+
+
+def set_current_response_mode(mode: str) -> None:
+    """Set the current run's response mode (general / ppt / website / ...)."""
+    _current_response_mode.set(mode or "")
+
+
+def get_current_response_mode() -> str:
+    return _current_response_mode.get()
 
 
 def set_external_api_call(flag: bool = True) -> None:
@@ -282,3 +301,34 @@ def next_version_dir(base_dir: Path, user_id: int, session_id: str) -> Path:
             if parsed and parsed[0] == user_id and parsed[1] == session_id:
                 max_ver = max(max_ver, parsed[2])
     return base_dir / format_dir_name(user_id, session_id, max_ver + 1)
+
+
+def enforce_session_workspace(workspace: str | Path = ".") -> Path:
+    """当请求绑定了会话工作区/网站项目目录时，强制校验传入 workspace 不越界。
+
+    - 若当前无会话上下文（如纯本地单测），按原路径解析；
+    - 若存在 ``get_current_website_dir()`` 或 ``current_workspace_dir()``：
+      - ``workspace`` 为空或 ``"."`` 时直接定位到受信工作区根；
+      - 相对路径相对于受信根解析，禁止跳出受信根（如 ``..`` 或绝对路径越界）。
+    """
+    wd = get_current_website_dir()
+    trusted = Path(wd).resolve() if wd else None
+    if trusted is None:
+        ws = current_workspace_dir(create=True)
+        if ws is not None:
+            trusted = ws.resolve()
+
+    raw = str(workspace or ".").strip() or "."
+    if trusted is None:
+        return Path(raw).resolve()
+
+    from pathlib import PurePosixPath
+
+    candidate = Path(raw)
+    is_abs = candidate.is_absolute() or PurePosixPath(raw).is_absolute() or raw.startswith(("/", "\\"))
+    resolved = candidate.resolve() if is_abs else (trusted / candidate).resolve()
+    if is_abs and not resolved.is_relative_to(trusted):
+        raise ValueError(f"路径必须位于 workspace 工作区内，禁止越界访问: {workspace}")
+    if not resolved.is_relative_to(trusted):
+        raise ValueError(f"路径必须位于 workspace 工作区内，禁止越界访问: {workspace}")
+    return resolved

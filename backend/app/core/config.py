@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # SOPS 加密配置先于 Settings 读取 env（战线 D：密钥不落明文盘/仓库）。
@@ -38,10 +38,14 @@ class Settings(BaseSettings):
     # 正则黑名单）/ nsjail / bubblewrap。命令黑名单在所有模式下都保留
     # （纵深防御），真隔离只在 Linux 容器/服务器生效。
     sandbox_backend: str = Field(default="auto", validation_alias="SANDBOX_BACKEND")
-    # Agent 编排引擎（战线 A 绞杀者开关，docs/design/wuwei迁移LangChain方案.md）：
-    # wuwei 已退役，langgraph 是唯一引擎（保留字段只为兼容旧环境变量）。
-    agent_engine: str = Field(default="langgraph", validation_alias="AGENT_ENGINE")
+    # `agent_engine` 字段已删除（2026-12-04，§5.1）：wuwei 退役后
+    # langgraph 是唯一引擎，工厂早已不分支，字段只剩"兼容旧环境变量"。
+    # `extra="ignore"` 保证存量 .env 里的 AGENT_ENGINE 不会导致启动失败。
     agent_max_steps: int = Field(default=30, validation_alias="AGENT_MAX_STEPS")
+    # 公开聊天页（/app/{slug}）的匿名会话 token 签名密钥。
+    # 为空时回退到 auth_secret_key 并告警 —— 生产环境应配独立密钥，
+    # 否则登录令牌与公开会话令牌共用一把钥匙，泄露会同时波及两处。
+    public_session_secret: str = Field(default="", validation_alias="PUBLIC_SESSION_SECRET")
     agent_max_tokens: int = 65536
     agent_parallel_tool_calls: bool = False
     llm_timeout: int = Field(default=300, validation_alias="LLM_TIMEOUT")
@@ -159,16 +163,17 @@ class Settings(BaseSettings):
     intranet_request_timeout: int = Field(
         default=30, ge=1, le=300, validation_alias="INTRANET_REQUEST_TIMEOUT"
     )
-    intranet_max_chars: int = Field(
-        default=20000, ge=100, le=500000, validation_alias="INTRANET_MAX_CHARS"
-    )
     # dashboard 统计缓存 TTL 秒（M6-A4）
     dashboard_cache_ttl: int = Field(default=30, validation_alias="DASHBOARD_CACHE_TTL")
     skill_storage_dir: str = Field(
         default=str(PROJECT_ROOT / "data" / "skills"),
         validation_alias="SKILL_STORAGE_DIR",
     )
-    context_compression_enabled: bool = True
+    # `context_compression_enabled` 已删除（2026-12-04，§5.1）：
+    # 它只进 agent 缓存键，**不改变任何行为** —— 压缩由 DeepAgents 的
+    # SummarizationMiddleware 承担（create_deep_agent 默认启用），
+    # 不受这个开关控制。设为 False 不会停用压缩，纯属误导。
+    # `context_keep_recent_turns` 保留：orchestrator 的 `load(tail=...)` 在用。
     context_compress_after_turns: int = 16
     context_keep_recent_turns: int = 6
     # 模型上下文窗口大小（token）。用于：
@@ -205,11 +210,13 @@ class Settings(BaseSettings):
 
     # 异步子代理配置
     async_sub_agents_enabled: bool = Field(default=True, validation_alias="ASYNC_SUB_AGENTS_ENABLED")
-    # LangGraph checkpointer（DeepAgents 官方持久化方式）：默认开启。
-    # 本地用 SqliteSaver 落 data/checkpoints.sqlite；生产切 PG 后可用 PostgresSaver。
-    # 阶段 2A：只启用 checkpoint 状态持久化，仍每轮传全量历史（零行为风险）。
+    # LangGraph checkpointer：默认**关闭**（决策 3，2026-12-04）。
+    # 原因：全仓无任何 aget_state / adelete_thread / interrupt_on 恢复的
+    # 消费者 —— 它每步写一次 data/checkpoints.sqlite、保存完整对话副本，
+    # 却从不读取；删会话也不清它（隐私残留）。自研 session 才是产品历史源。
+    # 保留代码与开关（万一将来真要做 time-travel 可重新开启），但默认不再写盘。
     langgraph_checkpointer_enabled: bool = Field(
-        default=True, validation_alias="LANGGRAPH_CHECKPOINTER_ENABLED"
+        default=False, validation_alias="LANGGRAPH_CHECKPOINTER_ENABLED"
     )
     langgraph_checkpoint_db: str = Field(
         default="", validation_alias="LANGGRAPH_CHECKPOINT_DB"
@@ -227,10 +234,33 @@ class Settings(BaseSettings):
     # Redis 配置（留空则使用内存 fallback）
     redis_url: str = Field(default="", validation_alias="REDIS_URL")
     redis_cluster: bool = Field(default=False, validation_alias="REDIS_CLUSTER")
-    # 任务队列（arq）专用 Redis。arq 不支持 Redis Cluster（普通客户端连节点
-    # 会 MOVED，RedisCluster 又拒绝 arq 依赖的事务），业务缓存用 cluster 时
-    # 必须给队列单独一个 standalone 端点。留空则复用 REDIS_URL（单机部署）。
-    arq_redis_url: str = Field(default="", validation_alias="ARQ_REDIS_URL")
+    # 任务队列专用 Redis（taskiq）。
+    #
+    # 为什么队列要单独一个端点：taskiq 的 broker 用阻塞式 BLPOP 读队列，
+    # 而业务缓存可能跑在 Redis Cluster 上 —— cluster 客户端对跨 slot 的
+    # 多键操作与阻塞命令支持有限。给队列一个 standalone 端点最稳。
+    # 留空则复用 REDIS_URL（单机部署）。
+    #
+    # **命名历史**（2026-12-04，§5.1）：这个字段原名 `arq_redis_url`
+    # （env `ARQ_REDIS_URL`）—— arq 任务队列早已删除、换成 taskiq，但变量名
+    # 一直沿用。现在规范名为 `TASK_QUEUE_REDIS_URL`，**同时接受旧名**
+    # `ARQ_REDIS_URL` 作为别名：已有部署（`docker-compose.*.yml`、
+    # `.env.offline.example` 共 4 处）继续可用，不会因为改名而连错 Redis。
+    task_queue_redis_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "TASK_QUEUE_REDIS_URL",
+            "ARQ_REDIS_URL",
+        ),
+    )
+
+    @property
+    def arq_redis_url(self) -> str:
+        """向后兼容别名（旧代码/测试仍读这个名字）。
+
+        Deprecated: 用 `task_queue_redis_url`。
+        """
+        return self.task_queue_redis_url
 
     # 外部系统凭据加密密钥（留空则从 AUTH_SECRET_KEY 派生）
     external_system_encryption_key: str = Field(default="", validation_alias="EXTERNAL_SYSTEM_ENCRYPTION_KEY")
@@ -241,7 +271,6 @@ class Settings(BaseSettings):
     # Sesame 网关集成（LDAP 登录成功后自动同步账号密码到 sesame cookie 共享池）
     sesame_gateway_url: str = Field(default="", validation_alias="SESAME_GATEWAY_URL")
     sesame_internal_token: str = Field(default="", validation_alias="SESAME_INTERNAL_TOKEN")
-    sesame_channel_id: int = Field(default=0, validation_alias="SESAME_CHANNEL_ID")
 
     # LDAP 认证引导开关（完整配置在管理后台「系统设置 → LDAP」中维护）
     # 说明：仅保留此环境变量作为首次部署的引导开关；服务器地址、绑定账号、
@@ -332,7 +361,6 @@ class Settings(BaseSettings):
     memory_embedding_model: str = Field(default="text-embedding-3-small", validation_alias="MEMORY_EMBEDDING_MODEL")
     memory_embedding_dimensions: int = Field(default=1536, validation_alias="MEMORY_EMBEDDING_DIMENSIONS")
     memory_retrieval_char_budget: int = Field(default=2000, validation_alias="MEMORY_RETRIEVAL_CHAR_BUDGET")
-    memory_retrieval_timeout_ms: int = Field(default=500, validation_alias="MEMORY_RETRIEVAL_TIMEOUT_MS")
     memory_l2_aggregate_turns: int = Field(default=6, validation_alias="MEMORY_L2_AGGREGATE_TURNS")
     memory_l3_persona_turns: int = Field(default=20, validation_alias="MEMORY_L3_PERSONA_TURNS")
     memory_vector_top_k: int = Field(default=10, validation_alias="MEMORY_VECTOR_TOP_K")
@@ -349,7 +377,6 @@ class Settings(BaseSettings):
     oidc_redirect_uri: str = Field(default="", validation_alias="OIDC_REDIRECT_URI")
     oidc_scopes: str = Field(default="openid profile email", validation_alias="OIDC_SCOPES")
     # IdP 角色映射：只接受该白名单内的角色，防止 IdP 侧误配置直接下发 admin
-    oidc_admin_group: str = Field(default="", validation_alias="OIDC_ADMIN_GROUP")
     # OIDC 用户名/邮箱的本地域后缀（claims 里只有裸工号时补全）
     oidc_email_domain: str = Field(default="", validation_alias="OIDC_EMAIL_DOMAIN")
 
@@ -361,9 +388,6 @@ class Settings(BaseSettings):
 
     def get_cors_allow_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()]
-
-    def get_hitl_require_approval_tools(self) -> set[str]:
-        return {tool.strip() for tool in self.hitl_require_approval_tools.split(",") if tool.strip()}
 
     def get_skill_storage_dir(self) -> Path:
         return Path(self.skill_storage_dir).expanduser().resolve()

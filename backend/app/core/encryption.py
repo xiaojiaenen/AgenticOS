@@ -59,8 +59,20 @@ def decrypt(ciphertext: str) -> str:
 
 
 def decrypt_safe(ciphertext: str, default: str = "") -> str:
-    """Decrypt without raising — returns *default* on failure."""
+    """Decrypt without raising — returns *default* on failure.
+
+    失败时**必须留日志**：曾经这里静默返回空串，密钥轮换后所有加密凭据
+    都变成空串，调用方以为"用户没配凭据"，排障时完全没有线索。
+    返回空串的语义保留（兼容调用方），但不再是无声失败。
+    """
+    import logging
+
     try:
         return decrypt(ciphertext)
     except (InvalidToken, Exception):
+        logging.getLogger("agenticos.encryption").warning(
+            "解密失败（密钥不匹配或密文损坏），返回默认值；"
+            "若是密钥轮换，请检查 EXTERNAL_SYSTEM_ENCRYPTION_KEY 是否变化",
+            exc_info=True,
+        )
         return default

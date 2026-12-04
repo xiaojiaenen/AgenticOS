@@ -10,7 +10,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.core.security import create_access_token, hash_password, needs_rehash, verify_password
+from app.core.security import (
+    TOKEN_TYP_PLATFORM,
+    create_access_token,
+    hash_password,
+    needs_rehash,
+    verify_password,
+)
 from app.core.timezone import app_now
 from app.db.models import AuthSessionModel, UserModel
 from app.services import rate_limiter
@@ -56,6 +62,7 @@ class AuthService:
             {"sub": str(user.id), "email": user.email, "role": user.role, "sid": session_id},
             secret=self.settings.auth_secret_key,
             expires_in_seconds=self.settings.auth_token_expire_minutes * 60,
+            token_typ=TOKEN_TYP_PLATFORM,
         )
 
     def _issue_session(self, user: UserModel) -> str:
@@ -105,7 +112,7 @@ class AuthService:
     def register(self, *, email: str, name: str, password: str, client_ip: str | None = None) -> dict[str, object]:
         normalized_email = email.strip().lower()
         self._assert_rate_limit_allowed("register", email=normalized_email, client_ip=client_ip)
-        existing = self.db.scalar(select(UserModel).where(func.lower(UserModel.email) == normalized_email))
+        existing = self.db.scalar(select(UserModel).where(UserModel.deleted_at.is_(None), func.lower(UserModel.email) == normalized_email))
         if existing is not None:
             self._record_failed_attempt("register", email=normalized_email, client_ip=client_ip)
             raise AuthError("该邮箱已注册，请直接登录")
@@ -169,7 +176,7 @@ class AuthService:
     def login(self, *, email: str, password: str, client_ip: str | None = None) -> dict[str, object]:
         normalized_email = email.strip().lower()
         self._assert_rate_limit_allowed("login", email=normalized_email, client_ip=client_ip)
-        user = self.db.scalar(select(UserModel).where(func.lower(UserModel.email) == normalized_email))
+        user = self.db.scalar(select(UserModel).where(UserModel.deleted_at.is_(None), func.lower(UserModel.email) == normalized_email))
         if user is None or not verify_password(password, user.password_hash):
             self._record_failed_attempt("login", email=normalized_email, client_ip=client_ip)
             raise AuthError("邮箱或密码不正确")
@@ -188,42 +195,61 @@ class AuthService:
         self._clear_rate_limit("login", email=normalized_email, client_ip=client_ip)
         return self._auth_response(user)
 
-    def login_with_code(self, *, email: str, code: str) -> dict[str, object]:
+    def login_with_code(
+        self,
+        *,
+        email: str,
+        code: str,
+        client_ip: str | None = None,
+    ) -> dict[str, object]:
         """验证码登录"""
         # 注意：verify_code 是协程，必须走同步封装 verify_code_sync，
         # 否则协程对象恒为真会放行任意错误验证码。
         from app.services.verification_service import verify_code_sync
 
         normalized_email = email.strip().lower()
+        self._assert_rate_limit_allowed("login", email=normalized_email, client_ip=client_ip)
 
         # 验证验证码
         if not verify_code_sync(normalized_email, code, "login"):
+            self._record_failed_attempt("login", email=normalized_email, client_ip=client_ip)
             raise AuthError("验证码错误或已过期")
 
-        # 查找用户
-        user = self.db.scalar(select(UserModel).where(func.lower(UserModel.email) == normalized_email))
-        if user is None:
-            raise AuthError("用户不存在")
-        if not user.is_active:
-            raise AuthError("用户已被禁用")
+        # 查找用户：不向未登录调用方暴露“用户不存在”与“未激活”差异
+        user = self.db.scalar(select(UserModel).where(UserModel.deleted_at.is_(None), func.lower(UserModel.email) == normalized_email))
+        if user is None or not user.is_active:
+            self._record_failed_attempt("login", email=normalized_email, client_ip=client_ip)
+            raise AuthError("验证码错误或账号不可用")
 
+        self._clear_rate_limit("login", email=normalized_email, client_ip=client_ip)
         return self._auth_response(user)
 
-    def register_with_code(self, *, email: str, name: str, password: str, code: str) -> dict[str, object]:
+    def register_with_code(
+        self,
+        *,
+        email: str,
+        name: str,
+        password: str,
+        code: str,
+        client_ip: str | None = None,
+    ) -> dict[str, object]:
         """验证码注册"""
         # 注意：verify_code 是协程，必须走同步封装 verify_code_sync，
         # 否则协程对象恒为真会放行任意错误验证码。
         from app.services.verification_service import verify_code_sync
 
         normalized_email = email.strip().lower()
+        self._assert_rate_limit_allowed("register", email=normalized_email, client_ip=client_ip)
 
         # 验证验证码
         if not verify_code_sync(normalized_email, code, "register"):
+            self._record_failed_attempt("register", email=normalized_email, client_ip=client_ip)
             raise AuthError("验证码错误或已过期")
 
         # 检查邮箱是否已注册
-        existing = self.db.scalar(select(UserModel).where(func.lower(UserModel.email) == normalized_email))
+        existing = self.db.scalar(select(UserModel).where(UserModel.deleted_at.is_(None), func.lower(UserModel.email) == normalized_email))
         if existing is not None:
+            self._record_failed_attempt("register", email=normalized_email, client_ip=client_ip)
             raise AuthError("该邮箱已注册，请直接登录")
 
         # 创建用户 — insert as "user" first to avoid the race condition
@@ -239,15 +265,20 @@ class AuthService:
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
+            self._record_failed_attempt("register", email=normalized_email, client_ip=client_ip)
             raise AuthError("该邮箱已注册，请直接登录")
         self.db.refresh(user)
 
         # 仅当系统中尚不存在任何 admin 时提升首个管理员（见 _maybe_promote_first_admin）
         self._maybe_promote_first_admin(user)
+        self._clear_rate_limit("register", email=normalized_email, client_ip=client_ip)
         return self._auth_response(user)
 
     def get_user(self, user_id: int) -> UserModel | None:
-        return self.db.get(UserModel, user_id)
+        user = self.db.get(UserModel, user_id)
+        if user is not None and user.deleted_at is not None:
+            return None
+        return user
 
     def is_session_active(self, user_id: int, session_id: str) -> bool:
         row = self.db.get(AuthSessionModel, session_id)

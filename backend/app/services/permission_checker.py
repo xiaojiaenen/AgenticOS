@@ -22,10 +22,12 @@ from typing import Any
 from sqlalchemy import select
 
 from app.core.permission_catalog import (
-    PERMISSION_KEYS, default_permissions_for_role, normalize_permissions,
-    points_for_capability,
+    PERMISSION_KEYS, default_permissions_for_role, expand_implied_permissions,
+    normalize_permissions, points_for_capability,
 )
-from app.core.roles import CAP_AGENT_USE, CAP_CONVERSATION_OWN, normalize_role
+from app.core.roles import (
+    CAP_AGENT_USE, CAP_CONVERSATION_OWN, CAP_KNOWLEDGE_OWN, normalize_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,11 +89,16 @@ def user_role_slugs(db, user: Any) -> list[str]:
 
 
 def permissions_for_user(db, user: Any) -> frozenset[str]:
-    """用户的全部权限点（多角色并集）。"""
+    """用户的全部权限点（多角色并集 + 隐含权限展开）。
+
+    展开隐含关系（如 user:edit → user:view）在这一层统一做，
+    后端 require_perm 与 /auth/me 下发走同一函数，口径天然一致；
+    存量矩阵只勾了写权限的角色无需迁移就自动获得对应只读权限。
+    """
     perms: set[str] = set()
     for slug in user_role_slugs(db, user):
         perms |= role_permissions(db, slug)
-    return frozenset(perms)
+    return expand_implied_permissions(perms)
 
 
 def has_permission(db, user: Any, permission: str) -> bool:
@@ -102,9 +109,18 @@ def has_permission(db, user: Any, permission: str) -> bool:
 
 
 def can_enter_admin_by_permissions(db, user: Any) -> bool:
-    """是否能进后台：拥有任一「非基础使用」分组的权限点。"""
+    """是否能进后台：拥有任一「非基础使用」分组的权限点。
+
+    CAP_KNOWLEDGE_OWN（用户自建知识库）也是基础权利，不算管理能力 ——
+    否则普通用户因为能建自己的知识库就被判定为「可进管理后台」，
+    前端 /auth/me 下发 can_enter_admin=true，导致后台入口暴露。
+    """
     perms = permissions_for_user(db, user)
-    basic = points_for_capability(CAP_AGENT_USE) | points_for_capability(CAP_CONVERSATION_OWN)
+    basic = (
+        points_for_capability(CAP_AGENT_USE)
+        | points_for_capability(CAP_CONVERSATION_OWN)
+        | points_for_capability(CAP_KNOWLEDGE_OWN)
+    )
     return bool(perms - basic)
 
 

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core import roles
-from app.core.security import decode_access_token
+from app.core.security import TOKEN_TYP_PLATFORM, decode_access_token
 from app.db.models import UserModel
 from app.db.session import create_db_session
 from app.services.auth_service import AuthService
@@ -33,8 +33,19 @@ def get_current_user(
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="缺少登录凭证")
 
-    payload = decode_access_token(credentials.credentials, secret=settings.auth_secret_key)
+    payload = decode_access_token(
+        credentials.credentials,
+        secret=settings.auth_secret_key,
+        expected_typ=TOKEN_TYP_PLATFORM,
+    )
     if payload is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录凭证无效，请重新登录")
+
+    # 带 scope 的令牌是「用途受限的访问凭证」，不是登录态。
+    # 私密站点分享令牌（scope=website_private）带 sub=<部署者 user_id> 但不带 sid，
+    # 若在此处放行，等于把站点所有者的全站凭证交给任何拿到分享链接的人。
+    # app_platform 侧对同一令牌有显式 scope 拦截，这里是它的对偶——不要删除。
+    if payload.get("scope"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录凭证无效，请重新登录")
 
     try:
@@ -73,34 +84,38 @@ def get_current_user(
     return user
 
 
-def require_admin(user: UserModel = Depends(get_current_user)) -> UserModel:
-    """要求**完整平台管理**能力（`CAP_USER_MANAGE`：admin / superadmin）。
-
-    注：函数名是历史遗留，判的是能力而非角色名（operator/auditor 过不了）。
-    若端点只需审计只读或内容管理，应改用 `require_capability(CAP_AUDIT_VIEW)`
-    或对应能力位，而不是误用本依赖。
-
-    注意 operator（运营）/ auditor（审计员）**不是** admin：他们能进后台
-    但只能用自己的专有端点（`require_capability`）。这样保持既有语义不漂移，
-    同时新角色按需逐步放开具体能力。
-    """
-    if not roles.is_admin_like(user.role):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="需要完整平台管理权限（user:manage）",
-        )
-    return user
+# `require_admin` 已删除（2026-12-04，§5.1）。
+#
+# 删除依据（不是"看起来没人用"，是逐行核对过）：
+#   全仓 `require_admin` 的出现共 9 处，其中 **8 处是注释/文档字符串**，
+#   唯一的代码定义就是上面这个函数本身 —— `Depends(require_admin)`
+#   一处都没有。所有端点早已改走 `require_perm(权限点)`（AGENTS.md 也写明
+#   "所有 API 端点零 require_admin"）。
+#
+# 保留它的风险：它按 `roles.is_admin_like(role)` 判**角色名**，
+# 与现行"角色 × 权限点矩阵"是两套口径。留着容易被新代码误用 ——
+# 一个只该要 `audit:logs` 的端点若用了它，就变成只有 admin 能进。
 
 
 def require_capability(capability: str):
-    """按能力做鉴权（兼容旧端点；新代码优先用 require_permission）。
+    """按能力做鉴权（兼容旧端点；新代码优先用 require_perm）。
 
     比 `require_admin` 更精确：运营能管内容但进不了用户管理，
-    审计员只能读统计 —— 这些差异都在 `roles.py` 一张表里。
+    审计员只能读统计。
+
+    关键：capability 现在**从权限矩阵反推**（多角色并集 + 自定义
+    permissions_json），不再读 roles.py 静态表 —— 否则管理员在矩阵里
+    取消/勾选某个 capability 对应的权限点，对这些端点毫无效果，
+    违背「权限矩阵是单一真相」的承诺。
     """
 
-    def dependency(user: UserModel = Depends(get_current_user)) -> UserModel:
-        if not roles.has_capability(user.role, capability):
+    def dependency(
+        user: UserModel = Depends(get_current_user),
+        db=Depends(get_db),
+    ) -> UserModel:
+        from app.services.permission_checker import capabilities_for_user
+
+        if capability not in capabilities_for_user(db, user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"缺少权限：{capability}",
