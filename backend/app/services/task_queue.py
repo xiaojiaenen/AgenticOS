@@ -560,26 +560,36 @@ async def submit_ppt_export(
 async def submit_document_compilation(
     document_id: int,
     knowledge_base_id: int,
+    *,
+    user_id: Optional[int] = None,
 ) -> str:
     """提交文档编译任务，返回 task_id"""
     task = await compile_document.kiq(
         document_id=document_id,
         knowledge_base_id=knowledge_base_id,
     )
+    if user_id is not None:
+        await _set_owner(task.task_id, user_id)
     await record_task_submission(
         task.task_id, "compile_document_task",
         {"document_id": document_id, "knowledge_base_id": knowledge_base_id},
+        user_id=user_id,
     )
     return task.task_id
 
 
 async def submit_website_build(
     project_path: str,
+    *,
+    user_id: Optional[int] = None,
 ) -> str:
     """提交网站构建任务，返回 task_id"""
     task = await build_website.kiq(project_path=project_path)
+    if user_id is not None:
+        await _set_owner(task.task_id, user_id)
     await record_task_submission(
         task.task_id, "build_website_task", {"project_path": project_path},
+        user_id=user_id,
     )
     return task.task_id
 

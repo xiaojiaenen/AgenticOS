@@ -83,7 +83,7 @@ class MemoryEmbedder:
         if not text.strip():
             raise MemoryEmbeddingError("empty text")
 
-        cache_key = f"emb:{self.backend}:{hashlib.sha256(text.encode()).hexdigest()}"
+        cache_key = self._cache_key(text)
 
         # 缓存命中（内存 Redis 也支持，作为开发环境加速）
         redis = get_redis()
@@ -109,12 +109,53 @@ class MemoryEmbedder:
         return vector
 
     async def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
-        """批量文本 → 向量列表。失败抛 MemoryEmbeddingError。"""
+        """批量文本 → 向量列表。失败抛 MemoryEmbeddingError。
+
+        与 ``embed`` 共用同一份内容哈希缓存：记忆检索每轮要 embed 最多
+        500 条既有记忆，**不能每轮重算** —— 本地 bge 在 CPU 上编码 500 条
+        要数秒，这段等待发生在首 token 之前（SSE 已连上但迟迟没有内容），
+        用户体感就是"前端要过一会儿才开始输出"。命中缓存后稳态几乎零成本。
+        """
         if not texts:
             return []
+
+        redis = get_redis()
+        keys = [self._cache_key(text) for text in texts]
+
+        results: list[list[float] | None] = [None] * len(texts)
+        # 先批量查缓存（mget 一次往返；集群/内存 fallback 失败只降级为全量重算）
+        try:
+            cached_values = await redis.mget(keys)
+            for index, value in enumerate(cached_values):
+                if value:
+                    try:
+                        results[index] = json.loads(value)
+                    except (json.JSONDecodeError, TypeError):
+                        results[index] = None
+        except Exception:
+            pass
+
+        missing = [i for i, vec in enumerate(results) if vec is None]
+        if not missing:
+            return results  # type: ignore[return-value]
+
+        missing_texts = [texts[i] for i in missing]
         if self._local_model:
-            return await asyncio.to_thread(self._get_local().encode, list(texts))
-        return await self._call_api(list(texts))
+            vectors = await asyncio.to_thread(self._get_local().encode, missing_texts)
+        else:
+            vectors = await self._call_api(missing_texts)
+
+        for index, vector in zip(missing, vectors):
+            results[index] = vector
+            try:
+                await redis.set(keys[index], json.dumps(vector), ex=86400)
+            except Exception:
+                pass
+
+        return results  # type: ignore[return-value]
+
+    def _cache_key(self, text: str) -> str:
+        return f"emb:{self.backend}:{hashlib.sha256(text.encode()).hexdigest()}"
 
     async def _call_api(self, inputs: list[str]) -> list[list[float]]:
         if not self._api_key:

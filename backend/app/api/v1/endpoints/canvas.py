@@ -9,18 +9,16 @@ GET /api/v1/agent/sessions/{sid}/outputs/{filename} 带鉴权回显。
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import io
 import logging
 import uuid
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from PIL import Image
 
 from app.api.deps import get_db, require_perm
-from app.core.data_path import current_workspace_dir
 from app.db.models import UserModel
 from app.services.image_processing_service import (
     ImageProcessingError,
@@ -52,7 +50,7 @@ async def canvas_quota(
 ) -> dict[str, Any]:
     from app.services.quota_service import get_user_quota_status
 
-    return get_user_quota_status(user.id, role=user.role)
+    return await asyncio.to_thread(get_user_quota_status, user.id, role=user.role)
 
 
 @router.get("/artifacts", summary="列出当前用户所有图片产物（画布作品来源）")
@@ -120,7 +118,7 @@ async def canvas_generate(
     from app.services.quota_service import DailyQuotaExceeded, check_image_quota
 
     try:
-        check_image_quota(user.id, role=user.role)
+        await asyncio.to_thread(check_image_quota, user.id, role=user.role)
     except DailyQuotaExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -190,7 +188,10 @@ async def canvas_generate(
         ext = "png" if ftype == "PNG" else "jpg"
         if file_url:
             try:
-                async with httpx.AsyncClient(verify=False, timeout=120) as dl:
+                from app.services.intranet_policy import guard_url
+
+                guard_url(file_url)
+                async with httpx.AsyncClient(timeout=120, follow_redirects=False) as dl:
                     r = await dl.get(file_url, headers={"User-Agent": "Mozilla/5.0"})
                 if r.status_code == 200:
                     raw = r.content
@@ -281,7 +282,8 @@ async def canvas_process(
             raise HTTPException(status_code=400, detail=f"{name} 必须是 JSON 对象") from exc
 
     try:
-        result, fmt, size = process_image(
+        result, fmt, size = await asyncio.to_thread(
+            process_image,
             content,
             operation=operation,
             output_format=output_format,
@@ -296,7 +298,9 @@ async def canvas_process(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}.get(fmt, "png")
-    filename = _save_output(user.id, session_id, result, ext, stem=f"processed-{uuid.uuid4().hex[:10]}")
+    filename = await asyncio.to_thread(
+        _save_output, user.id, session_id, result, ext, stem=f"processed-{uuid.uuid4().hex[:10]}"
+    )
     return {
         "filename": filename,
         "url": f"/api/v1/agent/sessions/{session_id}/outputs/{filename}",

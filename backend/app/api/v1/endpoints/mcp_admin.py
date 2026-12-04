@@ -136,7 +136,9 @@ async def connect_mcp(
 async def list_mcp_tools(_: UserModel = Depends(require_perm("tool:configure"))):
     service = get_mcp_service()
     return {
-        "connected": service._session_manager is not None,
+        # _session_manager 在本服务里从不赋值（走自写的 _connect_servers），
+        # 用它判断连通性会让 GET /tools 永远显示未连接。真实状态看活跃客户端。
+        "connected": bool(getattr(service, "_clients", None)),
         "error": service.last_error,
         "tools": service.tool_catalogue(),
     }

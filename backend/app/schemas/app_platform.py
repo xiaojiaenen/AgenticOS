@@ -39,17 +39,14 @@ class MemberRolesRequest(BaseModel):
     roles: list[str] = Field(default_factory=list)
 
 
-class AppLoginRequest(BaseModel):
-    """应用终端用户登录（应用级，与平台账号无关）。"""
+class AppAccessRequest(BaseModel):
+    """应用访问控制：all = 所有平台用户可进；allowlist = 仅名单内平台用户。
 
-    email: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=1, max_length=128)
+    user_ids 仅在 allowlist 模式使用；all 模式会清空名单。
+    """
 
-
-class AppSignupRequest(BaseModel):
-    email: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=8, max_length=128)
-    display_name: str | None = Field(default=None, max_length=120)
+    mode: str = Field(pattern=r"^(all|allowlist)$")
+    user_ids: list[int] = Field(default_factory=list, max_length=500)
 
 
 class ManifestDraftRequest(BaseModel):

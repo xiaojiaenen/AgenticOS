@@ -23,6 +23,22 @@ ALLOWED_STACKS = {"vanilla", "vue", "react"}
 NPM_CACHE_DIR = WEBSITES_DIR / ".npm-cache"
 
 
+def _validate_slug_ownership(project_slug: str) -> Path:
+    """校验 project_slug 单一目录名且归属当前用户，返回解析后的项目目录。"""
+    slug = (project_slug or "").strip()
+    if not slug or Path(slug).name != slug or slug in {".", ".."}:
+        raise ValueError(f"非法的项目目录名: {project_slug}")
+    parsed = _parse_dir_name(slug)
+    uid = get_current_user_id()
+    if uid and (parsed is None or parsed[0] != uid):
+        raise PermissionError(f"无权操作他人或未知归属的网站项目: {project_slug}")
+    base = WEBSITES_DIR.resolve()
+    target = (base / slug).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"非法的项目目录名: {project_slug}")
+    return target
+
+
 def _npm_unavailable_reason() -> str | None:
     """探测 npm 是否可用；不可用时返回一段面向用户的说明，可用时返回 None。
 
@@ -668,9 +684,28 @@ def register_website_tools(registry: ToolRegistry) -> None:
         if npm_missing:
             return npm_missing
 
-        target_dir = WEBSITES_DIR / project_slug
+        try:
+            target_dir = _validate_slug_ownership(project_slug)
+        except (ValueError, PermissionError) as exc:
+            return f"拒绝访问：{exc}"
         if not target_dir.exists():
             return f"项目目录不存在：{target_dir}"
+
+        # 应用化 SDK 占位文件：生成站点用根相对路径 /sdk/agenticos.js 引用
+        # 平台 SDK（运行时由平台反向代理提供）。Vite 构建会尝试解析这个绝对
+        # 路径，public/ 下没有对应文件就直接 build 失败（实测：
+        # "Failed to resolve /sdk/agenticos.js from index.html"）。
+        # 这里在构建前补齐占位，已有则不动（打补丁不影响用户文件）。
+        try:
+            sdk_placeholder = target_dir / "public" / "sdk" / "agenticos.js"
+            if not sdk_placeholder.exists():
+                sdk_placeholder.parent.mkdir(parents=True, exist_ok=True)
+                sdk_placeholder.write_text(
+                    "/* AgenticOS App SDK — 构建期占位；运行时由平台 /sdk/agenticos.js 提供 */\n",
+                    encoding="utf-8",
+                )
+        except OSError:
+            pass
 
         # vanilla 是纯静态站点：index.html + css/ + js/ 写完就能直接托管，
         # 跑一遍 vite build 只是把同样的文件复制到 dist/。以前不分技术栈一律
@@ -800,7 +835,7 @@ def register_website_tools(registry: ToolRegistry) -> None:
         )
 
     @registry.tool(display_name="部署网站（需管理员审批）")
-    async def deploy_website(project_slug: str) -> str:
+    async def deploy_website(project_slug: str, title: str = "") -> str:
         """请求部署网站到 nginx 服务器。需要管理员审批后才能上线。
 
         部署流程：
@@ -812,13 +847,19 @@ def register_website_tools(registry: ToolRegistry) -> None:
 
         参数:
           project_slug: 项目目录名（如 u1_abc123_v1）
+          title: 作品名（给作品库展示用）。**必须**根据网站内容起一个贴切的名字，
+                 例如「DAT 学习打卡平台」「星野摄影工作室官网」；不要留空，
+                 留空会退回会话标题（通常是"继续""做一个网站"这类无意义文案）
 
         返回:
           部署请求状态
         """
         from app.services.website_deploy_service import WebsiteDeployService
 
-        target_dir = WEBSITES_DIR / project_slug
+        try:
+            target_dir = _validate_slug_ownership(project_slug)
+        except (ValueError, PermissionError) as exc:
+            return f"拒绝访问：{exc}"
         if not target_dir.exists():
             return f"项目目录不存在：{target_dir}"
 
@@ -854,6 +895,7 @@ def register_website_tools(registry: ToolRegistry) -> None:
                 project_slug=project_slug,
                 stack=stack,
                 requested_by=user_id or 0,
+                title=(title or "").strip() or None,
             )
         except FileNotFoundError as e:
             return str(e)

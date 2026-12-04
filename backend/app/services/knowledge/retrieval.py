@@ -553,6 +553,7 @@ class KnowledgeRetrieval:
             return []
 
         # 两路检索：BM25（字面，bm25s）+ 向量（语义，段级）—— 均为 LlamaIndex 检索器
+        bm25_cache_hit = _RETRIEVER_CACHE.get(_RetrieverCache.make_key(visible_kb_ids, page_type)) is not None
         _t1 = time.monotonic()
         bm25_hits = self._bm25_search(query, visible_kb_ids, page_type)
         _t2 = time.monotonic()
@@ -617,7 +618,7 @@ class KnowledgeRetrieval:
             kb_ids=visible_kb_ids,
             matched_channels=sorted({c for r in final for c in r.matched_by}),
             stages_ms=_stages,
-            cache_hit=_RETRIEVER_CACHE.get(_RetrieverCache.make_key(visible_kb_ids, page_type)) is not None,
+            cache_hit=bm25_cache_hit,
         )
         return final
 

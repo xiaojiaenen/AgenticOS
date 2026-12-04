@@ -207,24 +207,35 @@ def check_daily_quota(user_id: int, *, role: str = "user") -> dict[str, Any]:
     """入口配额检查。返回当前用量信息；超限抛 DailyQuotaExceeded。
 
     管理员与未启用配额（quota=0）时直接放行。
-    配额值：system_settings 的 DB 配置优先（后台可调），回退环境变量。
+    配额计算与展示端 ``get_user_quota_status`` 保持同一口径：
+    优先个人覆盖（``quota.user.<id>.token``），其次全局 DB/env，并叠加当日发布奖励 bonus。
     """
     from app.core.config import get_settings
 
     quota = get_settings().user_daily_token_quota
+    bonus = 0
     try:
         from app.db.session import SessionLocal
 
         with SessionLocal() as db:
-            quota = int(get_daily_quota_config(db)["daily_token_quota"])
+            eff = get_eff_quota(db, user_id, "token")
+            if eff > 0:
+                quota = eff
+            else:
+                quota = int(get_daily_quota_config(db)["daily_token_quota"])
+            day = app_now().date().isoformat()
+            bonus_row = db.get(SystemSettingModel, _bonus_key(user_id, day))
+            if bonus_row and bonus_row.value.strip().isdigit():
+                bonus = int(bonus_row.value)
     except Exception:  # noqa: BLE001 —— 配置读取失败回退环境变量
         logger.warning("配额 DB 配置读取失败，回退环境变量", exc_info=True)
     # 管理员豁免统一走 is_admin_like（admin + superadmin，3H 档 A）
     if quota <= 0 or is_admin_like(role):
         return {"quota": quota, "used": None}
 
+    effective_limit = quota + bonus
     used = used_tokens_today(user_id)
-    if used >= quota:
-        logger.warning("daily quota exceeded: user=%s used=%d quota=%d", user_id, used, quota)
-        raise DailyQuotaExceeded(used, quota)
-    return {"quota": quota, "used": used}
+    if used >= effective_limit:
+        logger.warning("daily quota exceeded: user=%s used=%d quota=%d", user_id, used, effective_limit)
+        raise DailyQuotaExceeded(used, effective_limit)
+    return {"quota": effective_limit, "used": used}

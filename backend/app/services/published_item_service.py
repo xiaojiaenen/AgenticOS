@@ -32,6 +32,7 @@ from app.db.session import create_db_session
 _logger = logging.getLogger("published_items")
 
 from app.core.data_path import DATA_DIR
+from app.services.ownership import can_access_resource
 
 # 发布的文件落在这里：data/published/<short_code>/
 PUBLISHED_ITEMS_DIR: Path = DATA_DIR / "published"
@@ -118,28 +119,119 @@ class PublishedItemService:
             owner_id = self._resolve_source_owner(
                 db, kind=kind, session_id=session_id, source_ref=source_ref,
             )
-            if not is_admin and owner_id != user_id:
+            # 统一归属判定（§8.7）：管理员可越过；归属解析失败（None）
+            # 视为拒绝（allow_unowned=False）—— 无法确认归属就不该放行。
+            if not can_access_resource(
+                owner_id=owner_id,
+                user_id=user_id,
+                is_admin=is_admin,
+                allow_unowned=False,
+            ):
                 raise ValueError("无权发布该会话/产物")
             # 记录归属写**实际产物所有者**，管理员代办时 requested_by 才是管理员；
             # 这样后续 _load_ppt_artifact 的归属校验与幂等键都以真实 owner 为准。
             record_user_id = owner_id
 
-            existing = db.scalar(
-                select(PublishedItemModel).where(
-                    PublishedItemModel.kind == kind,
-                    PublishedItemModel.source_ref == source_ref,
-                    PublishedItemModel.user_id == record_user_id,  # 幂等键含 user_id
-                    PublishedItemModel.status == "pending",
+            # PPT 每次重新生成都会换 artifact_id（uuid），文档/表格每次改版也换
+            # 版本目录名 —— 所以「同一个作品」的幂等/更新键不能只靠 source_ref，
+            # 还要按 (kind, session, user) 兜底找该会话下已发布的同类型作品。
+            # 先按 source_ref 精确命中，未命中再按会话兜底。
+            def _find_by_status(statuses: tuple[str, ...]):
+                row = db.scalar(
+                    select(PublishedItemModel).where(
+                        PublishedItemModel.kind == kind,
+                        PublishedItemModel.source_ref == source_ref,
+                        PublishedItemModel.user_id == record_user_id,  # 幂等键含 user_id
+                        PublishedItemModel.status.in_(statuses),
+                    ).order_by(PublishedItemModel.id.desc())
                 )
-            )
+                if row is None:
+                    row = db.scalar(
+                        select(PublishedItemModel).where(
+                            PublishedItemModel.kind == kind,
+                            PublishedItemModel.session_id == session_id,
+                            PublishedItemModel.user_id == record_user_id,
+                            PublishedItemModel.status.in_(statuses),
+                        ).order_by(PublishedItemModel.id.desc())
+                    )
+                return row
+
+            existing = _find_by_status(("pending",))
             if existing is not None:
-                # 幂等：更新说明与标题，其余保持
+                # 幂等：更新标题/说明与 source_ref（换版后 artifact_id 可能变了，
+                # 不更新会让审批物化读到旧产物），其余保持
+                existing.source_ref = source_ref
                 existing.title = (title or "").strip()[:200] or existing.title
                 existing.description = (description or "").strip()[:2000]
                 existing.updated_at = datetime.now(timezone.utc)
                 db.commit()
                 db.refresh(existing)
                 return self._serialize(existing)
+
+            # 已上架 / 更新待审批 / 正在物化：复用同一条记录，绝不新建 ——
+            # 否则同一产物会在作品库出现两条（此前 deployed 重复提交的实测问题）。
+            # 必须放在「失败记录复用」之前：否则遗留的 failed 会被复活成
+            # pending，与已上架记录并存。
+            published = _find_by_status(("deployed", "approved", "pending_update"))
+            if published is not None:
+                if published.status == "approved":
+                    # 正在物化，重复提交没有意义，原样返回
+                    return self._serialize(published)
+                if published.status == "pending_update":
+                    # 更新申请已提交：幂等更新标题/说明与 source_ref，保持待审批
+                    published.source_ref = source_ref
+                    published.title = (title or "").strip()[:200] or published.title
+                    published.description = (description or "").strip()[:2000]
+                    published.updated_at = datetime.now(timezone.utc)
+                    db.commit()
+                    db.refresh(published)
+                    return self._serialize(published)
+                # deployed → 更新发布：保留短链与已发布文件，回到待审批。
+                # 旧版本在审批期间继续可访问（pending_update 在短链/下载/
+                # 作品库查询里都按已发布处理），审批通过后原地覆盖。
+                # source_ref 必须同步到新产物，否则物化/预览读的还是旧版本。
+                published.source_ref = source_ref
+                published.status = "pending_update"
+                published.title = (title or "").strip()[:200] or published.title
+                published.description = (description or "").strip()[:2000]
+                published.reason = None
+                published.approved_by = None
+                published.requested_by = user_id
+                published.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(published)
+                _logger.info(
+                    "publish update requested: id=%s kind=%s ref=%s",
+                    published.id, kind, source_ref,
+                )
+                return self._serialize(published)
+
+            # 失败/被拒/已取消的记录：再次提交时**复用原记录重置为 pending**，
+            # 而不是新建一条。否则同一作品会在列表里同时出现「失败」和
+            # 「待审批」两条（实测用户困惑：明明失败了怎么又显示等审批）。
+            retryable = db.scalar(
+                select(PublishedItemModel).where(
+                    PublishedItemModel.kind == kind,
+                    PublishedItemModel.source_ref == source_ref,
+                    PublishedItemModel.user_id == record_user_id,
+                    PublishedItemModel.status.in_(("failed", "rejected", "cancelled")),
+                ).order_by(PublishedItemModel.id.desc())
+            )
+            if retryable is not None:
+                retryable.title = (title or "").strip()[:200] or retryable.title
+                retryable.description = (description or "").strip()[:2000]
+                retryable.status = "pending"
+                retryable.reason = None
+                retryable.approved_by = None
+                retryable.requested_by = user_id
+                retryable.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(retryable)
+                _logger.info(
+                    "publish re-requested (reused): id=%s kind=%s ref=%s",
+                    retryable.id, kind, source_ref,
+                )
+                return self._serialize(retryable)
 
             item = PublishedItemModel(
                 kind=kind,
@@ -204,8 +296,21 @@ class PublishedItemService:
             item = db.get(PublishedItemModel, item_id)
             if item is None:
                 raise LookupError(f"Published item {item_id} not found")
-            if item.status != "pending":
+            if item.status not in ("pending", "pending_update"):
                 raise ValueError(f"发布申请 {item_id} 当前状态为 {item.status}，无法重复处理")
+            previous_status = item.status
+
+            # 更新申请被拒绝：不动旧版本文件，状态回到 deployed，继续在线。
+            # 若直接落 rejected，短链/作品库会 404 —— 用户只是更新没批，
+            # 不该让已经上线的作品跟着下架。
+            if status == "rejected" and previous_status == "pending_update":
+                item.status = "deployed"
+                item.reason = f"更新申请被拒绝，已保留旧版本：{reason or '管理员未批准'}"
+                item.approved_by = approved_by
+                item.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(item)
+                return self._serialize(item)
 
             item.status = status
             item.approved_by = approved_by
@@ -219,18 +324,22 @@ class PublishedItemService:
                     self._materialize(item)
                     db.commit()
                     db.refresh(item)
-                    # 发布成功送额度：按产物类型奖励作者当日 token 额度
-                    try:
-                        from app.services.quota_service import grant_publish_reward
+                    # 发布成功送额度：按产物类型奖励作者当日 token 额度。
+                    # 更新发布是修改已上架作品，不重复发放奖励。
+                    if previous_status != "pending_update":
+                        try:
+                            from app.services.quota_service import grant_publish_reward
 
-                        reward = grant_publish_reward(item.user_id, item.kind)
-                        if reward:
-                            _logger.info("发布奖励额度: user=%s kind=%s reward=%d", item.user_id, item.kind, reward)
-                    except Exception:  # noqa: BLE001 —— 奖励失败不影响发布
-                        _logger.warning("发布奖励发放失败: id=%s", item_id, exc_info=True)
+                            reward = grant_publish_reward(item.user_id, item.kind)
+                            if reward:
+                                _logger.info("发布奖励额度: user=%s kind=%s reward=%d", item.user_id, item.kind, reward)
+                        except Exception:  # noqa: BLE001 —— 奖励失败不影响发布
+                            _logger.warning("发布奖励发放失败: id=%s", item_id, exc_info=True)
                 except Exception as exc:  # noqa: BLE001
                     _logger.exception("发布物化失败: id=%s", item_id)
-                    item.status = "failed"
+                    # 更新发布失败不能把作品打成 failed —— 旧版本文件还在，
+                    # 回退到 deployed 继续在线；只有首次发布失败才落 failed。
+                    item.status = "deployed" if previous_status == "pending_update" else "failed"
                     # 把技术异常翻译成管理员能照着做的说明。
                     if isinstance(exc, FileNotFoundError):
                         reason = (
@@ -239,6 +348,8 @@ class PublishedItemService:
                         )
                     else:
                         reason = f"导出失败：{exc}"
+                    if previous_status == "pending_update":
+                        reason = f"更新失败，已保留旧版本：{reason}"
                     item.reason = reason[:500]
                     item.updated_at = datetime.now(timezone.utc)
                     db.commit()
@@ -255,6 +366,15 @@ class PublishedItemService:
                 raise PermissionError("只能取消自己的发布")
             if item.status in ("cancelled", "superseded"):
                 return self._serialize(item)
+            if item.status == "pending_update":
+                # 更新待审批时点取消 = 放弃本次更新，旧版本继续在线。
+                # 想彻底下架，再点一次取消（此时 status=deployed）。
+                item.status = "deployed"
+                item.reason = "已取消本次更新（旧版本继续在线）"
+                item.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                db.refresh(item)
+                return self._serialize(item)
             self._remove_files(item)
             item.status = "cancelled"
             item.reason = "用户取消发布（源产物保留）"
@@ -269,6 +389,10 @@ class PublishedItemService:
         """导出发布文件并落盘到 ``data/published/<short_code>/``。"""
         target_dir = PUBLISHED_ITEMS_DIR / item.short_code
         target_dir.mkdir(parents=True, exist_ok=True)
+        # 更新发布时标题可能变了 → 文件名也变；审批通过后清掉旧文件，
+        # 避免同一短链目录里同时留两份（下载端点按 file_path 取，旧文件
+        # 只是垃圾，但会白占空间且让管理员困惑）。
+        old_path = PUBLISHED_ITEMS_DIR / item.file_path if item.file_path else None
 
         if item.kind == KIND_PPT:
             filename = _safe_filename(item.title, "deck") + ".pptx"
@@ -288,6 +412,81 @@ class PublishedItemService:
         item.file_path = str(Path(item.short_code) / filename)
         item.status = "deployed"
         item.updated_at = datetime.now(timezone.utc)
+        if old_path is not None and old_path != out_path and old_path.is_file():
+            try:
+                old_path.unlink()
+            except OSError:
+                _logger.warning("清理旧发布文件失败: %s", old_path, exc_info=True)
+
+        # 缩略图：表格直接画 SVG（毫秒级）；文档后台截图（自包含 HTML，file:// 可截）
+        self._prepare_thumbnail(item, out_path)
+
+    def _prepare_thumbnail(self, item: PublishedItemModel, out_path: Path) -> None:
+        """物化成功后生成作品缩略图（失败不影响发布）。"""
+        try:
+            # 测试环境不拉起 Chromium（审批测试大量跑，截图无意义且拖慢）
+            from app.core.config import get_settings
+
+            if (get_settings().environment or "").strip().lower() == "test":
+                return
+
+            from app.services.published_thumbnail_service import (
+                capture_document_thumbnail,
+                generate_sheet_thumbnail,
+            )
+
+            if item.kind == KIND_SHEET:
+                snapshot = self._read_office_snapshot(item.source_ref, kind="sheet")
+                if snapshot:
+                    generate_sheet_thumbnail(item.id, snapshot, item.title)
+            elif item.kind == KIND_DOCUMENT:
+                import asyncio
+
+                loop = asyncio.get_running_loop()
+                loop.create_task(capture_document_thumbnail(item.id, out_path))
+        except RuntimeError:
+            # 同步上下文（脚本/测试）没有事件循环：留给作品库自愈
+            pass
+        except Exception:  # noqa: BLE001 —— 缩略图失败不影响发布
+            _logger.warning("缩略图生成调度失败: id=%s", getattr(item, "id", None), exc_info=True)
+
+    def _ensure_thumbnail(self, item: PublishedItemModel) -> None:
+        """作品库自愈：缺缩略图时补生成（历史数据 / 重启丢任务）。
+
+        测试环境不拉起 Chromium（作品库端点被大量测试调用）。
+        """
+        try:
+            from app.core.config import get_settings
+
+            if (get_settings().environment or "").strip().lower() == "test":
+                return
+
+            from app.services import published_thumbnail_service as thumbs
+
+            if item.id in thumbs._attempted:
+                return
+            if item.kind == KIND_SHEET:
+                if thumbs.sheet_thumb_path(item.id).is_file():
+                    return
+                thumbs._attempted.add(item.id)
+                snapshot = self._read_office_snapshot(item.source_ref, kind="sheet")
+                if snapshot:
+                    thumbs.generate_sheet_thumbnail(item.id, snapshot, item.title)
+            elif item.kind == KIND_DOCUMENT:
+                if thumbs.doc_cover_file(item.id) is not None:
+                    return
+                thumbs._attempted.add(item.id)
+                path = self.file_path(item)
+                if path is None:
+                    return
+                import asyncio
+
+                loop = asyncio.get_running_loop()
+                loop.create_task(thumbs.capture_document_thumbnail(item.id, path))
+        except RuntimeError:
+            pass
+        except Exception:  # noqa: BLE001 —— 自愈失败不影响作品库
+            _logger.warning("缩略图自愈失败: id=%s", getattr(item, "id", None), exc_info=True)
 
     def _export_pptx(self, item: PublishedItemModel, out_path: Path) -> None:
         """PPT：复用 SVG→PPTX 管线。"""
@@ -305,8 +504,11 @@ class PublishedItemService:
         if not svgs:
             raise FileNotFoundError("PPT 产物没有幻灯片")
 
+        # _export_pptx_sync 是 @staticmethod，首个参数就是 artifact_id。
+        # 旧代码多传了 self 作为位置参数、又传 artifact_id= 关键字 →
+        # TypeError: got multiple values for argument 'artifact_id'，
+        # 线上表现为「管理员同意后 PPT 作品显示失败」。
         data = ArtifactFactory._export_pptx_sync(
-            self,
             artifact_id=item.source_ref,
             svgs=svgs,
             canvas_format=None,
@@ -511,7 +713,7 @@ class PublishedItemService:
         with self.session_factory() as db:
             rows = db.scalars(
                 select(PublishedItemModel)
-                .where(PublishedItemModel.status == "pending")
+                .where(PublishedItemModel.status.in_(("pending", "pending_update")))
                 .order_by(PublishedItemModel.created_at.desc())
             ).all()
             return [self._serialize(r) for r in rows]
@@ -536,16 +738,37 @@ class PublishedItemService:
             ).all()
             return [self._serialize(r) for r in rows]
 
+    def record_view(self, item_id: int) -> None:
+        """预览页被打开时计数（公开作品展示访问量用）。
+
+        与网站访问统计同口径：只统计入口页，失败只记日志不影响响应。
+        """
+        try:
+            with self.session_factory() as db:
+                row = db.get(PublishedItemModel, item_id)
+                if row is None:
+                    return
+                row.view_count = (row.view_count or 0) + 1
+                row.last_viewed_at = datetime.now(timezone.utc)
+                db.commit()
+        except Exception:  # noqa: BLE001 —— 统计失败不影响预览
+            _logger.debug("作品访问计数失败: id=%s", item_id, exc_info=True)
+
     def list_gallery(self, viewer_id: int, is_admin: bool = False) -> list[dict[str, Any]]:
         """作品库里的文件型作品（已上架的）。"""
         with self.session_factory() as db:
             rows = db.scalars(
                 select(PublishedItemModel)
-                .where(PublishedItemModel.status == "deployed")
+                # pending_update = 更新待审批：旧版本文件仍然有效，继续展示
+                .where(PublishedItemModel.status.in_(("deployed", "pending_update")))
                 .order_by(PublishedItemModel.updated_at.desc())
                 .limit(200)
             ).all()
-            items = [self._serialize(r) for r in rows]
+            items = []
+            for r in rows:
+                items.append(self._serialize(r))
+                # 缺缩略图的历史作品：顺手补生成（自愈）
+                self._ensure_thumbnail(r)
         for item in items:
             item["author_name"] = self._author_name(item.get("user_id"))
         return items

@@ -127,7 +127,6 @@ class ChatCompletionRequest(BaseModel):
     # AgenticOS 扩展（OpenAI 客户端会忽略未知字段）
     session_id: str | None = None
     approval_mode: str | None = Field(default=None, pattern="^(ask|auto|full)$")
-    plan_mode: bool = False
 
 
 def _extract_user_content(messages: list[ChatMessage]) -> str:
@@ -218,7 +217,6 @@ async def run_local_completion(
         session_id=payload.session_id,
         response_mode=response_mode,
         approval_mode=payload.approval_mode or "auto",
-        plan_mode=payload.plan_mode,
     )
 
     async def run() -> tuple[str, str, str]:

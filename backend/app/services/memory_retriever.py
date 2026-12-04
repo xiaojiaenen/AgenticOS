@@ -117,11 +117,19 @@ class MemoryRetriever:
             if not rows:
                 return []
 
+            vectors: list[list[float]] = []
+            try:
+                vectors = await embedder.embed_batch([row.content for row in rows])
+            except Exception as e:  # noqa: BLE001 -- 批量失败时整路向量检索降级
+                # 不再逐条重试：embedding 后端不可用时 500 条逐条调用只会
+                # 反复失败、把首 token 前的等待时间拉长数秒。本轮直接退回 BM25。
+                _logger.warning(f"向量批量生成失败，本轮跳过向量检索: {e}")
+                return []
+
             scored: list[dict] = []
-            for row in rows:
-                try:
-                    vec = await embedder.embed(row.content)  # Redis 缓存 24h
-                except Exception:  # noqa: BLE001 -- 无向量的条目跳过
+            for idx, row in enumerate(rows):
+                vec = vectors[idx] if idx < len(vectors) else None
+                if not vec:
                     continue
                 score = self._cosine(query_vec, vec)
                 if score <= 0.0:

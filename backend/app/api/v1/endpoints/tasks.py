@@ -13,10 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.roles import is_admin_like, CAP_DANGEROUS
-from app.api.deps import get_current_user, get_db, require_capability, require_perm
+from app.core.roles import is_admin_like
+from app.api.deps import get_current_user, get_db, require_perm
 from app.core.data_path import WEBSITES_DIR, _parse_dir_name
-from app.db.models import KBDocumentModel, KnowledgeBaseModel, UserModel
+from app.db.models import AgentSessionModel, KBDocumentModel, KnowledgeBaseModel, PptArtifactModel, UserModel
+from app.services.ownership import can_access_any
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"])
 
@@ -125,7 +126,12 @@ def _require_document_access(
 
     # private / personal 仅 owner
     if kb.visibility == "private" or kb.scope == "personal":
-        if kb.owner_id != current_user.id and doc.uploaded_by != current_user.id:
+        # 多归属者任一命中（§8.7）：知识库 owner **或** 文档上传者。
+        # **不传 is_admin**：原逻辑没有管理员绕过，保持一致（收紧而非放宽）。
+        if not can_access_any(
+            [kb.owner_id, doc.uploaded_by],
+            user_id=current_user.id,
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied: private knowledge base",
@@ -133,7 +139,10 @@ def _require_document_access(
         return
 
     # 其余：上传者或知识库 owner 可触发编译
-    if doc.uploaded_by != current_user.id and kb.owner_id != current_user.id:
+    if not can_access_any(
+        [doc.uploaded_by, kb.owner_id],
+        user_id=current_user.id,
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: not document owner",
@@ -290,7 +299,9 @@ async def queue_stats(
 @router.post("/{task_id}/retry", response_model=TaskRetryResponse)
 async def retry_task(
     task_id: str,
-    current_user: UserModel = Depends(require_capability(CAP_DANGEROUS)),
+    # 用权限点而非 capability：capabilities_for_user 的 group 反推会让
+    # 只勾了 system:view 的只读角色误获 CAP_DANGEROUS。
+    current_user: UserModel = Depends(require_perm("system:dangerous")),
 ):
     """重试任务：按登记的参数重新投递同名任务（CAP_DANGEROUS）。
 
@@ -353,12 +364,40 @@ async def get_task_status(
     )
 
 
+def _require_ppt_artifact_access(
+    db: Session,
+    artifact_id: str,
+    current_user: UserModel,
+) -> None:
+    """ppt-export 归属校验：仅产物所属会话所有者或管理员可导出。"""
+    artifact = db.get(PptArtifactModel, artifact_id)
+    if artifact is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PPT 产物不存在",
+        )
+    if is_admin_like(current_user.role):
+        return
+    session_row = db.scalar(
+        __import__("sqlalchemy").select(AgentSessionModel).where(
+            AgentSessionModel.session_id == artifact.session_id
+        )
+    )
+    if session_row is not None and session_row.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: not ppt artifact owner",
+        )
+
+
 @router.post("/ppt-export", response_model=TaskSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
 async def submit_ppt_export(
     request: PptExportRequest,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
 ):
     """提交 PPTX 导出任务"""
+    _require_ppt_artifact_access(db, request.artifact_id, current_user)
     from app.services.task_queue import submit_ppt_export as _submit
 
     try:
@@ -395,6 +434,7 @@ async def submit_document_compile(
         task_id = await _submit(
             document_id=request.document_id,
             knowledge_base_id=request.knowledge_base_id,
+            user_id=current_user.id,
         )
         return TaskSubmitResponse(task_id=task_id)
     except HTTPException:
@@ -416,11 +456,10 @@ async def submit_website_build(
     try:
         task_id = await _submit(
             project_path=str(project_dir),
+            user_id=current_user.id,
         )
         return TaskSubmitResponse(task_id=task_id)
     except HTTPException:
         raise
     except Exception as e:
         _raise_submit_error(e)
-
-

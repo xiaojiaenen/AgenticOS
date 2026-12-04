@@ -20,7 +20,15 @@ import json
 import logging
 from typing import Any, Iterable, Sequence
 
-from app.core.timezone import app_now
+
+
+def _span_ts(nanos: int):
+    """OTel 纳秒 epoch → 时区感知 datetime（AppDateTime 契约）。"""
+    from datetime import datetime, timezone
+
+    from app.core.timezone import APP_TIMEZONE
+
+    return datetime.fromtimestamp(nanos / 1e9, tz=timezone.utc).astimezone(APP_TIMEZONE)
 
 logger = logging.getLogger("agenticos.otel")
 
@@ -30,6 +38,30 @@ _initialized = False
 _tracer_provider: Any = None
 _tracer: Any = None
 _exporter_dropped_spans = 0
+
+# 进程级单线程 executor（§5.2）：OTel 的 BatchSpanProcessor 在自己的
+# worker 线程里调 export()，那里没有事件循环，同步 DB 写必须挪到别的线程。
+# 复用同一个 executor 而不是每批新建 —— 后者每批都要建/销毁线程。
+_export_pool: Any = None
+
+
+def _get_export_pool():
+    """惰性创建导出线程池（单线程，串行写库）。"""
+    global _export_pool
+    if _export_pool is None:
+        import concurrent.futures
+
+        _export_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="otel-export"
+        )
+    return _export_pool
+
+
+def sa_select(*args):
+    """延迟导入 sqlalchemy.select（避免模块顶部引入 SQLAlchemy 拖慢冷启动）。"""
+    from sqlalchemy import select as _select
+
+    return _select(*args)
 
 
 def is_enabled() -> bool:
@@ -97,6 +129,15 @@ def shutdown_otel() -> None:
             logger.warning("OTel provider shutdown 失败", exc_info=True)
     _tracer_provider = None
     _initialized = False
+    # 关闭导出线程池（§5.2）：复用型 executor 不关会让进程退出时
+    # 有非 daemon 线程残留，容器里表现为"优雅停止超时后被 SIGKILL"。
+    global _export_pool
+    if _export_pool is not None:
+        try:
+            _export_pool.shutdown(wait=True)
+        except Exception:  # noqa: BLE001
+            logger.warning("OTel 导出线程池关闭失败", exc_info=True)
+        _export_pool = None
 
 
 def instrument_gateway(gateway: Any) -> Any:
@@ -150,8 +191,32 @@ class DBSpanExporter:
                 from app.db.session import create_db_session
 
                 with create_db_session() as db:
-                    db.add_all([OtelSpanModel(**row) for row in rows])
-                    db.commit()
+                    # 幂等写入（§5.2）：`span_id` 在模型上是 unique=True，
+                    # BatchSpanProcessor 在某些情况下会重复导出同一批 span
+                    # （重试、force_flush 竞态），此前 `add_all` 直接撞唯一
+                    # 约束 → 整批回滚，**一条都没落库**（一条冲突毁掉整批）。
+                    #
+                    # 现在按方言选 upsert：先查已存在的 span_id，只插新的。
+                    # 用「先查后插」而不是 `ON CONFLICT DO NOTHING`，因为
+                    # 后者在 MySQL 上是 `INSERT IGNORE`（会吞掉其他错误），
+                    # 三种方言语义不一致。批量查一次比逐条 upsert 快得多。
+                    incoming_ids = [r["span_id"] for r in rows]
+                    existing: set[str] = set()
+                    # 分批查（IN 子句参数过多会被 SQLite/MySQL 拒绝）
+                    _CHUNK = 500
+                    for i in range(0, len(incoming_ids), _CHUNK):
+                        chunk = incoming_ids[i : i + _CHUNK]
+                        existing.update(
+                            db.scalars(
+                                sa_select(OtelSpanModel.span_id).where(
+                                    OtelSpanModel.span_id.in_(chunk)
+                                )
+                            ).all()
+                        )
+                    fresh = [OtelSpanModel(**r) for r in rows if r["span_id"] not in existing]
+                    if fresh:
+                        db.add_all(fresh)
+                        db.commit()
 
             import asyncio
 
@@ -161,10 +226,10 @@ class DBSpanExporter:
                 loop = None
             if loop is not None:
                 # BatchSpanProcessor 的 worker 线程没有事件循环 → 开新线程跑同步写
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    pool.submit(_run).result(timeout=10)
+                # 进程级单线程 executor（§5.2）：此前**每批都新建**一个
+                # ThreadPoolExecutor（建线程 + 销毁），批量导出频繁时开销可观。
+                # 改成模块级复用，shutdown 时统一关闭。
+                _get_export_pool().submit(_run).result(timeout=10)
             else:
                 _run()
             return SpanExportResult.SUCCESS
@@ -203,8 +268,12 @@ class DBSpanExporter:
                 "kind": span.kind.name.lower(),
                 "status": status_name,
                 "attributes_json": json.dumps(attributes, ensure_ascii=False),
-                "started_at": app_now(),
-                "ended_at": app_now(),
+                # 用 span 的真实起止时间（纳秒 epoch），不是导出时刻。
+                # 此前两个字段都写 app_now()（BatchSpanProcessor 落库时间），
+                # duration_ms 却是对的 —— 整张表的时间线不可用：按时间查
+                # trace、画瀑布图、算 p95 全部失真。
+                "started_at": _span_ts(span.start_time) if span.start_time else None,
+                "ended_at": _span_ts(span.end_time) if span.end_time else None,
                 "duration_ms": int(
                     (span.end_time - span.start_time) / 1_000_000
                 )

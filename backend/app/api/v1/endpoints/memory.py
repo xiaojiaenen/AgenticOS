@@ -27,6 +27,21 @@ from app.db.models import (
 )
 from app.db.session import create_db_session
 from app.services.memory_pipeline import get_pipeline
+
+
+def _admin_cross_user_allowed(user: UserModel, permission: str) -> bool:
+    """管理员是否可做跨用户操作：角色 + 权限点双门槛。
+
+    旧实现只靠 is_admin_like(role) 硬编码放行，绕过权限矩阵 ——
+    管理员在矩阵里取消对应权限点后仍能读/删他人记忆。现在叠加权限点判定；
+    普通用户仍只能操作自己的数据（调用方按这个结果决定是否放宽 user_id）。
+    """
+    if not is_admin_like(user.role):
+        return False
+    with create_db_session() as db:
+        from app.services.permission_checker import has_permission
+        return has_permission(db, user, permission)
+
 from app.services.memory_service import get_memory_service
 
 router = APIRouter(prefix="/memory", tags=["Memory"])
@@ -75,10 +90,11 @@ async def list_memories(
     """
     service = get_memory_service()
     keyword = (q or "").strip() or None
-    if user_id is not None and is_admin_like(current_user.role):
+    can_read_any = _admin_cross_user_allowed(current_user, "conversation:read_any")
+    if user_id is not None and can_read_any:
         memories = await service.get_all_memories(user_id, limit=limit, offset=offset, q=keyword)
         total = await service.count_memories(user_id, q=keyword)
-    elif is_admin_like(current_user.role):
+    elif can_read_any:
         memories = await service.get_all_memories_admin(limit=limit, offset=offset, q=keyword)
         total = await service.count_memories_admin(q=keyword)
     else:
@@ -137,7 +153,7 @@ async def search_memories(
     if not q.strip():
         return {"items": [], "count": 0}
 
-    target_user_id = user_id if (user_id and is_admin_like(current_user.role)) else current_user.id
+    target_user_id = user_id if (user_id and _admin_cross_user_allowed(current_user, "conversation:read_any")) else current_user.id
     memories = await get_memory_service().search_memory(target_user_id, q, limit=limit)
     return {"items": memories, "count": len(memories)}
 
@@ -148,15 +164,57 @@ async def delete_memory(
     current_user: UserModel = Depends(get_current_user),
 ) -> dict:
     """删除记忆。普通用户只能删除自己的，管理员可删除任意记忆。"""
-    user_id = None if is_admin_like(current_user.role) else current_user.id
+    user_id = None if _admin_cross_user_allowed(current_user, "system:dangerous") else current_user.id
     success = await get_memory_service().delete_memory(memory_id, user_id)
     if not success:
         raise HTTPException(status_code=404, detail="记忆记录不存在")
     return {"success": True}
 
 
+class UpdateMemoryRequest(BaseModel):
+    """PATCH /memory/{id}：编辑记忆内容 / 类型 / 重要度 / 标签。
+
+    记忆是蒸馏出来的，难免有过时或与用户表述矛盾的一条 —— 直接改比
+    "删掉再手动新建"更符合直觉（保留 created_at / access_count）。
+    """
+
+    content: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    memory_type: Optional[str] = Field(default=None, max_length=32)
+    importance: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    tags: Optional[Union[list[str], str]] = None
+
+
 class BatchDeleteRequest(BaseModel):
     ids: list[int] = Field(..., min_length=1, max_length=500)
+
+
+@router.patch("/{memory_id}")
+async def update_memory(
+    memory_id: int,
+    payload: UpdateMemoryRequest,
+    current_user: UserModel = Depends(get_current_user),
+) -> dict:
+    """编辑一条记忆（内容 / 类型 / 重要度 / 标签）。
+
+    权限与删除一致：普通用户只能改自己的，管理员可改任意记忆。
+    内容变化会同步刷新 BM25 与向量索引，避免改完还被旧文本检索命中。
+    """
+    user_id = None if _admin_cross_user_allowed(current_user, "system:dangerous") else current_user.id
+    content = payload.content.strip() if payload.content is not None else None
+    if payload.content is not None and not content:
+        raise HTTPException(status_code=422, detail="内容不能为空")
+
+    updated = await get_memory_service().update_memory(
+        memory_id,
+        user_id,
+        content=content,
+        memory_type=payload.memory_type,
+        importance=payload.importance,
+        tags=_parse_tags(payload.tags) if payload.tags is not None else None,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="记忆记录不存在")
+    return {"success": True, "item": updated}
 
 
 @router.post("/batch-delete")
@@ -170,7 +228,7 @@ async def batch_delete_memories(
     权限与单条一致：普通用户只能删自己的，越界 id 记为失败而不是 404
     —— 批量场景下部分成功比整批失败更有用。
     """
-    user_id = None if is_admin_like(current_user.role) else current_user.id
+    user_id = None if _admin_cross_user_allowed(current_user, "system:dangerous") else current_user.id
     service = get_memory_service()
     deleted = 0
     missing: list[int] = []
@@ -298,7 +356,7 @@ async def dedupe_memories(
     的记忆聚成一组，每组保留 importance 最高、最新的一条。
     普通用户只能清理自己的；管理员可传 user_id 清理指定用户。
     """
-    target = user_id if (user_id is not None and is_admin_like(current_user.role)) else current_user.id
+    target = user_id if (user_id is not None and _admin_cross_user_allowed(current_user, "system:dangerous")) else current_user.id
     result = await get_pipeline().dedupe_user_memories(target, dry_run=dry_run)
     return {"success": True, "user_id": target, **result}
 

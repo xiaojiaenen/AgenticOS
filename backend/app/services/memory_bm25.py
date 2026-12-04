@@ -139,6 +139,7 @@ class SQLiteFTSBackend(MemoryBM25Backend):
             WHERE memories_fts MATCH :query
               AND m.user_id = :user_id
               AND m.layer IN ({in_clause})
+              AND m.deleted_at IS NULL
             ORDER BY score ASC
             LIMIT :limit
         """)
@@ -322,6 +323,7 @@ class MySQLMatchBackend(MemoryBM25Backend):
                 FROM memories
                 WHERE user_id = :user_id
                   AND layer IN ({in_clause})
+                  AND deleted_at IS NULL
                   AND ({where_clause})
                 ORDER BY id DESC
                 LIMIT :limit
@@ -340,6 +342,7 @@ class MySQLMatchBackend(MemoryBM25Backend):
                 FROM memories
                 WHERE user_id = :user_id
                   AND layer IN ({in_clause})
+                  AND deleted_at IS NULL
                   AND MATCH(content) AGAINST(:query IN BOOLEAN MODE)
                 ORDER BY score DESC
                 LIMIT :limit

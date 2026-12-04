@@ -16,15 +16,71 @@ from app.core.data_path import (
 # ---------------------------------------------------------------------------
 # session_id -> slides dir。按会话分键，避免跨用户串台。
 _slides_dir_cache: dict[str, Path] = {}
-_pending_slide_plan: list[dict] | None = None
-_spec_lock_summary: str = ""
+# session_id -> 待消费的 slide plan / 设计参数摘要。
+# 必须是**按会话分键的字典**，不能是全局单值 —— 全局单值时两个会话
+# 同时生成 PPT，B 会话会读到 A 的计划与设计参数（串台）。
+_pending_slide_plans: dict[str, list[dict]] = {}
+_spec_lock_summaries: dict[str, str] = {}
+
+
+def _current_ppt_sid() -> str:
+    """当前会话 id（拿不到时退到 ``"default"``，保证单测可用）。"""
+    return get_current_session_id() or "default"
+
+
+_LAYOUT_NAMES_CACHE: set[str] | None = None
+
+
+def _available_layout_names() -> set[str]:
+    """磁盘上真实存在的 core-layout 模板名（不含扩展名）。
+
+    为什么需要：`submit_slide_plan` 此前完全不校验 `layout` 字段，
+    模型可以写任意名字。plan 里曾出现 17 个磁盘上不存在的 layout ——
+    后续「读模板」必然失败，而错误只说"模板不存在"，模型不知道该用哪些。
+
+    模板来自 ppt-template-library 技能的 references/core-layouts/。
+    读不到（技能未装）时返回空集，调用方跳过校验（不因缺模板挡住生成）。
+    """
+    global _LAYOUT_NAMES_CACHE
+    if _LAYOUT_NAMES_CACHE is not None:
+        return _LAYOUT_NAMES_CACHE
+    try:
+        from app.core.data_path import DATA_DIR
+
+        names: set[str] = set()
+        # 优先运行时 DATA_DIR（部署时技能装在数据卷），回退仓库根
+        # （测试环境会把 DATA_DIR 隔离到临时目录，那里没有技能库）。
+        for root in (
+            DATA_DIR / "skills" / "ppt-template-library" / "references" / "core-layouts",
+            Path(__file__).resolve().parents[3]
+            / "data"
+            / "skills"
+            / "ppt-template-library"
+            / "references"
+            / "core-layouts",
+        ):
+            if root.is_dir():
+                found = {p.stem for p in root.glob("*.svg")}
+                if found:
+                    names = found
+                    break
+    except Exception:  # noqa: BLE001 —— 模板缺失不该挡住 plan 提交
+        names = set()
+    _LAYOUT_NAMES_CACHE = names
+    return names
+
+
+def reset_layout_names_cache() -> None:
+    """清模板名缓存（测试 / 技能重装后调用）。"""
+    global _LAYOUT_NAMES_CACHE
+    _LAYOUT_NAMES_CACHE = None
 
 
 def reset_slides_dir_cache(session_id: str | None = None) -> None:
     """清掉幻灯片目录缓存。
 
     传 ``session_id`` 只清该会话（推荐）；不传则全清（测试用）。
-    注意：不重置 _pending_slide_plan 和 _spec_lock_summary，它们需要跨
+    注意：不重置 _pending_slide_plans 和 _spec_lock_summaries，它们需要跨
     stream 保持，防止上下文压缩后丢失计划和设计参数。
     """
     if session_id is None:
@@ -33,12 +89,9 @@ def reset_slides_dir_cache(session_id: str | None = None) -> None:
         _slides_dir_cache.pop(session_id, None)
 
 
-def pop_pending_slide_plan() -> list[dict] | None:
-    """Retrieve and clear the pending slide plan submitted by submit_slide_plan."""
-    global _pending_slide_plan
-    plan = _pending_slide_plan
-    _pending_slide_plan = None
-    return plan
+def pop_pending_slide_plan(session_id: str | None = None) -> list[dict] | None:
+    """取走并清除 `submit_slide_plan` 提交的计划（按会话分键）。"""
+    return _pending_slide_plans.pop(session_id or _current_ppt_sid(), None)
 
 
 def _get_slides_dir() -> Path:
@@ -78,12 +131,13 @@ def _build_next_slide_hint(current_slide_num: int) -> str:
     硬约束格式：每页注入下一页的布局/标题/内容，禁止偏离。
     每 5 页注入完整剩余计划摘要。
     """
-    if not _pending_slide_plan:
+    _plan = _pending_slide_plans.get(_current_ppt_sid())
+    if not _plan:
         return ""
 
     # 每 5 页注入完整剩余计划（防压缩丢失）
     if current_slide_num % 5 == 0:
-        remaining = [s for s in _pending_slide_plan if s.get("slide_num", 0) > current_slide_num]
+        remaining = [s for s in _plan if s.get("slide_num", 0) > current_slide_num]
         if remaining:
             parts = [f"\n\n⚠️ 剩余计划约束（{len(remaining)} 页，必须严格遵守）："]
             for s in remaining:
@@ -97,7 +151,7 @@ def _build_next_slide_hint(current_slide_num: int) -> str:
 
     # 每页注入下一页布局约束
     next_slide = next(
-        (s for s in _pending_slide_plan if s.get("slide_num") == current_slide_num + 1),
+        (s for s in _plan if s.get("slide_num") == current_slide_num + 1),
         None,
     )
     if not next_slide:
@@ -115,11 +169,12 @@ def _build_next_slide_hint(current_slide_num: int) -> str:
 
 def _build_batch_plan_hint(slides: list[dict]) -> str:
     """为批量保存构建本批次所有页的布局约束提示。"""
-    if not _pending_slide_plan or not slides:
+    _plan = _pending_slide_plans.get(_current_ppt_sid())
+    if not _plan or not slides:
         return ""
 
     slide_nums = [s.get("slide_num", 0) for s in slides]
-    planned = [s for s in _pending_slide_plan if s.get("slide_num") in slide_nums]
+    planned = [s for s in _plan if s.get("slide_num") in slide_nums]
     if not planned:
         return ""
 
@@ -136,9 +191,10 @@ def _build_batch_plan_hint(slides: list[dict]) -> str:
 
 def _build_spec_lock_hint() -> str:
     """构建 spec_lock 摘要提示，注入到 save_slide 返回值中。"""
-    if not _spec_lock_summary:
+    _summary = _spec_lock_summaries.get(_current_ppt_sid(), "")
+    if not _summary:
         return ""
-    return f"\n\n🔒 设计参数：{_spec_lock_summary}"
+    return f"\n\n🔒 设计参数：{_summary}"
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +402,8 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
             from app.services.agent_service import _current_session_id
 
             session_id = _current_session_id.get()
-            if session_id and _pending_slide_plan:
+            _plan = _pending_slide_plans.get(session_id or _current_ppt_sid())
+            if session_id and _plan:
                 resume_service = get_resume_service()
                 # 获取已完成的页码列表
                 completed = []
@@ -358,8 +415,8 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
                 resume_service.save_checkpoint(
                     session_id=session_id,
                     slide_num=slide_num,
-                    spec_lock=_spec_lock_summary,
-                    slide_plan=_pending_slide_plan,
+                    spec_lock=_spec_lock_summaries.get(session_id, ""),
+                    slide_plan=_plan,
                     completed_slides=sorted(completed),
                 )
         except Exception:
@@ -529,13 +586,27 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
                 if not total:
                     results.append("❌ update_page_num: 缺少 total 参数"); continue
                 count = 0
+                # P1-18：只替换**页码位置**的 N/M，不能全局 `\d+\s*/\s*\d+`。
+                # 旧写法会把页面上任何 "2024/12"（日期）、"3/4"（比例）、
+                # "TCP/IP 1/2" 之类一起改掉 —— 一份含日期的封面会被写成
+                # "1 / 12" 的荒谬内容。
+                #
+                # 约束：数字位数 ≤3 且 cur ≤ tot，并加前后边界排除小数/长数字。
+                # 无法区分的歧义（`3/4` 既可能是页码也可能是比例）保留原样不动
+                # —— 宁可漏改，不可误改。
+                def _replace_page_num(match: re.Match[str]) -> str:
+                    cur, tot = int(match.group(1)), int(match.group(2))
+                    if cur <= 999 and tot <= 999 and cur <= tot:
+                        return f'{num} / {total}'
+                    return match.group(0)
+
                 for svg_file in sorted(slides_dir.glob("slide_*.svg")):
                     m = re.search(r'slide_(\d+)', svg_file.name)
                     if not m: continue
                     num = int(m.group(1))
                     svg = svg_file.read_text(encoding="utf-8")
-                    # Replace "X / N" patterns
-                    new_svg = re.sub(r'\d+\s*/\s*\d+', f'{num} / {total}', svg)
+                    # 页码形如 "3 / 12"：数字位数受限，排除日期/比例误伤
+                    new_svg = re.sub(r'(?<![\d.])(\d{1,3})\s*/\s*(\d{1,3})(?![\d.])', _replace_page_num, svg)
                     # Replace "第X页" patterns
                     new_svg = re.sub(r'第\d+页', f'第{num}页', new_svg)
                     if new_svg != svg:
@@ -575,12 +646,46 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
                 new_order = op.get("new_order", [])
                 if not new_order:
                     results.append("❌ reorder: 缺少 new_order 参数"); continue
+                # P1-19：`new_order` 必须覆盖**全部**现有页，否则下面「先删光
+                # 再按 new_order 写回」会把未列出的页静默丢掉（数据丢失）。
+                existing_nums = sorted(
+                    int(m.group(1))
+                    for f in slides_dir.glob("slide_*.svg")
+                    if (m := re.search(r'slide_(\d+)', f.name))
+                )
+                requested = [int(x) for x in new_order if str(x).isdigit()]
+                missing = [n for n in existing_nums if n not in requested]
+                duplicates = sorted({n for n in requested if requested.count(n) > 1})
+                if duplicates:
+                    results.append(
+                        f"❌ reorder: new_order 含重复页号 {duplicates}，已跳过（不执行删除）"
+                    )
+                    continue
+                if missing:
+                    results.append(
+                        f"❌ reorder: new_order 未覆盖全部页面（缺少 {missing}，"
+                        f"现有 {existing_nums}）。为避免丢页已跳过；"
+                        f"请提供完整排列（可包含所有页号，任意顺序）"
+                    )
+                    continue
+                if set(requested) - set(existing_nums):
+                    results.append(
+                        f"❌ reorder: new_order 引用了不存在的页 "
+                        f"{sorted(set(requested) - set(existing_nums))}"
+                    )
+                    continue
                 # Read all current slides
                 temp = {}
                 for sn in new_order:
                     svg = read_svg(sn)
                     notes = read_notes(sn)
                     if svg: temp[sn] = {"svg": svg, "notes": notes}
+                # 再保险：读到的页数必须与现有页数一致，否则不动盘
+                if len(temp) != len(existing_nums):
+                    results.append(
+                        f"❌ reorder: 只读到 {len(temp)}/{len(existing_nums)} 页，已跳过（不执行删除）"
+                    )
+                    continue
                 # Delete all
                 for f in slides_dir.glob("slide_*"): f.unlink()
                 # Write in new order
@@ -629,10 +734,12 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
           icon_library: 图标库名，如 "chunk-filled" 或 "tabler-outline"
           style: 设计风格名，如 "瑞士国际"、"编辑墨水"、"现代极简" 等（从秒数轮盘选定的风格）
         """
-        global _spec_lock_summary
+        _sid = _current_ppt_sid()
         style_part = f" | 风格:{style}" if style else ""
-        _spec_lock_summary = f"颜色:{colors} | 字体:{fonts} | 图标:{icon_library}{style_part}"
-        return f"设计参数已锁定：{_spec_lock_summary}"
+        _spec_lock_summaries[_sid] = (
+            f"颜色:{colors} | 字体:{fonts} | 图标:{icon_library}{style_part}"
+        )
+        return f"设计参数已锁定：{_spec_lock_summaries[_sid]}"
 
     @registry.tool(display_name="提交幻灯片计划")
     async def submit_slide_plan(slides: str) -> str:
@@ -654,7 +761,6 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
         """
         import json
         import logging
-        global _pending_slide_plan
 
         _logger = logging.getLogger("ppt_tools.submit_slide_plan")
 
@@ -662,9 +768,22 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
             plan = json.loads(slides)
             if not isinstance(plan, list):
                 return "错误：slides 必须是 JSON 数组"
+            # layout 白名单（2026-12-04）：必须在磁盘模板里真实存在。
+            # 此前完全不校验 —— plan 里的 layout 名在磁盘上并不存在，
+            # 模型照着写、后续读模板必然失败，而错误信息只说"模板不存在"，
+            # 模型不知道该用哪些名字。
+            allowed_layouts = _available_layout_names()
             for item in plan:
                 if not isinstance(item, dict) or "slide_num" not in item or "layout" not in item:
                     return "错误：每个元素必须包含 slide_num 和 layout 字段"
+                layout_name = str(item.get("layout") or "").strip()
+                if allowed_layouts and layout_name not in allowed_layouts:
+                    return (
+                        f"错误：第 {item.get('slide_num')} 页的 layout「{layout_name}」不存在。\n"
+                        f"可用的 layout（{len(allowed_layouts)} 个）："
+                        f"{', '.join(sorted(allowed_layouts))}\n"
+                        "请从中选一个语义最接近的，不要自造名字。"
+                    )
                 if "content" not in item:
                     return (
                         "错误：每个元素必须包含 content 字段（从参考文档提取的具体数据）。\n"
@@ -675,8 +794,9 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
         except json.JSONDecodeError as e:
             return f"错误：JSON 解析失败 — {e}"
 
-        # 持久化到模块级缓存（不再被 reset_slides_dir_cache 重置）
-        _pending_slide_plan = plan
+        # 按会话持久化到模块级缓存（不跨会话串台，也不被
+        # reset_slides_dir_cache 重置）
+        _pending_slide_plans[_current_ppt_sid()] = plan
 
         # 构建完整的计划展示（含布局、标题、内容）
         plan_lines = []
@@ -686,6 +806,22 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
                 plan_lines.append(f"  内容: {s['content']}")
             plan_lines.append("")
         summary = "\n".join(plan_lines).strip()
+
+        # 结构化计划（§8.15）：前端据此渲染成**计划卡片**（页面列表 +
+        # 布局标签），而不是把 summary 当大段纯文本塞进 <pre>。
+        #
+        # 为什么同时保留 summary：`context` 是既有字段，前端旧版本/其它
+        # 消费方（如日志、审计）依赖它；`plan` 是新增的可选字段，
+        # 前端拿不到时回退纯文本，不会破。
+        structured_plan = [
+            {
+                "slide_num": s.get("slide_num"),
+                "layout": s.get("layout"),
+                "title": s.get("title") or "",
+                "content": s.get("content") or "",
+            }
+            for s in plan
+        ]
 
         # 自动调用 ask_user_decision 等待用户确认
         try:
@@ -700,6 +836,8 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
                 "question": f"已规划 {len(plan)} 页幻灯片，确认开始生成？",
                 "options": ["确认开始生成", "修改方案"],
                 "context": summary,
+                "plan": structured_plan,
+                "kind": "ppt_slide_plan",
                 "allow_custom": False,
             }
 
@@ -762,12 +900,12 @@ def register_ppt_tools(registry: ToolRegistry) -> None:
             from_slide = next_slide
 
         # 恢复 spec_lock
-        global _spec_lock_summary
-        _spec_lock_summary = checkpoint.spec_lock
+        _sid = _current_ppt_sid()
+        _spec_lock_summaries[_sid] = checkpoint.spec_lock or ""
 
         # 恢复 slide_plan
-        global _pending_slide_plan
-        _pending_slide_plan = checkpoint.slide_plan
+        if checkpoint.slide_plan:
+            _pending_slide_plans[_sid] = checkpoint.slide_plan
 
         hint = resume_service.get_resume_hint(session_id)
 

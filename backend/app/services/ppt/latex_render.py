@@ -129,13 +129,85 @@ def render_latex(items: list[dict]) -> list[dict]:
     return payload.get("results") or _fail_all(items, "渲染器无返回")
 
 
+#: 校验结果缓存（公式文本 → (ok, error)）。
+#:
+#: 为什么需要（§5.3）：`validate_latex` 每次调用都 `subprocess.run([node, ...])`，
+#: 进程启动 + KaTeX 加载约 100-300ms。模型写一份 10 页的公式 deck 时会逐条
+#: 校验，同一批公式在「写完 → 修错 → 再校验」里被反复验证 —— 实测一次会话
+#: 里同一个公式平均被校验 2-3 次，纯属重复开销。
+#:
+#: 缓存键是公式原文（KaTeX 解析是纯函数，结果只取决于输入）。
+#: 上限 512 条：一份 deck 的公式量级远小于此，超出时按 FIFO 丢弃最老的
+#: —— 校验是幂等的，丢缓存最多让下次重算一遍，不会出错。
+_VALIDATE_CACHE: dict[str, tuple[bool, str]] = {}
+_VALIDATE_CACHE_MAX = 512
+
+
 def validate_latex(latex: str) -> tuple[bool, str]:
-    """校验一条 LaTeX 能否被 KaTeX 解析。返回 ``(ok, 错误信息)``。"""
+    """校验一条 LaTeX 能否被 KaTeX 解析。返回 ``(ok, 错误信息)``。
+
+    结果带进程内缓存（见 `_VALIDATE_CACHE`），重复校验同一公式不再 spawn node。
+    """
     text = (latex or "").strip()
     if not text:
         return False, "公式为空"
+
+    cached = _VALIDATE_CACHE.get(text)
+    if cached is not None:
+        return cached
+
     results = render_latex([{"latex": text, "display": True}])
     if not results:
-        return False, "渲染器无返回"
-    r = results[0]
-    return (True, "") if r.get("ok") else (False, str(r.get("error") or "未知错误"))
+        verdict: tuple[bool, str] = (False, "渲染器无返回")
+    else:
+        r = results[0]
+        verdict = (
+            (True, "") if r.get("ok") else (False, str(r.get("error") or "未知错误"))
+        )
+
+    # FIFO 淘汰：dict 保持插入顺序，超限时丢掉最早的键
+    if len(_VALIDATE_CACHE) >= _VALIDATE_CACHE_MAX:
+        _VALIDATE_CACHE.pop(next(iter(_VALIDATE_CACHE)), None)
+    _VALIDATE_CACHE[text] = verdict
+    return verdict
+
+
+def validate_latex_batch(items: list[str]) -> list[tuple[bool, str]]:
+    """批量校验：**一次** node 进程校验全部未缓存的公式。
+
+    与逐条调 `validate_latex` 语义相同，但 N 条公式只 spawn 1 次 node
+    而不是 N 次。模型一次提交整页公式时应走这个入口。
+    """
+    texts = [(t or "").strip() for t in items]
+    out: list[tuple[bool, str] | None] = []
+    pending: list[str] = []
+    for t in texts:
+        if not t:
+            out.append((False, "公式为空"))
+            continue
+        cached = _VALIDATE_CACHE.get(t)
+        if cached is not None:
+            out.append(cached)
+            continue
+        out.append(None)  # 占位，稍后回填
+        if t not in pending:
+            pending.append(t)
+
+    if pending:
+        results = render_latex([{"latex": t, "display": True} for t in pending])
+        by_text: dict[str, tuple[bool, str]] = {}
+        for i, t in enumerate(pending):
+            if i < len(results):
+                r = results[i]
+                by_text[t] = (
+                    (True, "") if r.get("ok") else (False, str(r.get("error") or "未知错误"))
+                )
+            else:
+                by_text[t] = (False, "渲染器无返回")
+        for t, v in by_text.items():
+            if len(_VALIDATE_CACHE) >= _VALIDATE_CACHE_MAX:
+                _VALIDATE_CACHE.pop(next(iter(_VALIDATE_CACHE)), None)
+            _VALIDATE_CACHE[t] = v
+        out = [o if o is not None else by_text[t] for o, t in zip(out, texts)]
+
+    return [o if o is not None else (False, "未知错误") for o in out]

@@ -7,19 +7,14 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, require_perm
 from app.core.config import get_settings
 from app.core.security import hash_password
+from app.services.permission_checker import has_permission
 from app.db.models import (
-    AgentMessageModel,
-    AgentProfileAudienceModel,
-    AgentSessionModel,
-    AgentUsageEventModel,
-    ApprovalModel,
     AuthSessionModel,
-    PptArtifactModel,
-    UserInstalledAgentModel,
     UserModel,
 )
 from app.schemas.users import UserCreateRequest, UserListItem, UserListResponse, UserStatusUpdateRequest, UserUpdateRequest
 from app.services import audit_service, rate_limiter
+from app.services.soft_delete import active_only, soft_delete
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -47,11 +42,15 @@ def _to_item(user: UserModel) -> UserListItem:
 
 
 def _find_user_by_email(db: Session, email: str) -> UserModel | None:
-    return db.scalar(select(UserModel).where(func.lower(UserModel.email) == email.lower()))
+    return db.scalar(
+        active_only(select(UserModel), UserModel).where(
+            func.lower(UserModel.email) == email.lower()
+        )
+    )
 
 
 @router.get("/roles")
-def list_roles(_: UserModel = Depends(require_perm("user:edit"))) -> dict[str, object]:
+def list_roles(_: UserModel = Depends(require_perm("user:view"))) -> dict[str, object]:
     """可选角色清单 + 每个角色能做哪些事（后台用户管理的下拉框用它）。
 
     放在 `/{user_id}` 之前注册，否则会被当成 user_id="roles" 匹配走。
@@ -67,11 +66,11 @@ def list_users(
     search: str = Query(default="", max_length=120),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
-    _: UserModel = Depends(require_perm("user:edit")),
+    _: UserModel = Depends(require_perm("user:view")),
     db: Session = Depends(get_db),
 ) -> UserListResponse:
-    statement = select(UserModel)
-    count_statement = select(func.count(UserModel.id))
+    statement = active_only(select(UserModel), UserModel)
+    count_statement = select(func.count(UserModel.id)).where(UserModel.deleted_at.is_(None))
     query = search.strip().lower()
     if query:
         condition = or_(
@@ -161,11 +160,11 @@ async def create_user(
 @router.get("/{user_id}", response_model=UserListItem)
 def get_user(
     user_id: int,
-    _: UserModel = Depends(require_perm("user:edit")),
+    _: UserModel = Depends(require_perm("user:view")),
     db: Session = Depends(get_db),
 ) -> UserListItem:
     user = db.get(UserModel, user_id)
-    if user is None:
+    if user is None or user.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
     return _to_item(user)
 
@@ -179,7 +178,7 @@ def update_user(
     current_user: UserModel = Depends(require_perm("user:edit")),
 ) -> UserListItem:
     user = db.get(UserModel, user_id)
-    if user is None:
+    if user is None or user.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
 
     if payload.email is not None:
@@ -191,6 +190,25 @@ def update_user(
     if payload.name is not None:
         user.name = payload.name.strip()
     if payload.password is not None:
+        # P1-2：重置**他人**密码等于接管账号 —— 单靠 `user:edit` 不够。
+        # 自己的密码走 /auth/change-password（需要旧密码），不走这里。
+        if user.id != current_user.id and not has_permission(
+            db, current_user, "user:role"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="重置他人密码需要「分配用户角色」权限（等同账号接管）",
+            )
+        # 不能重置**权限高于自己**的人的密码（防 admin 接管 superadmin）
+        from app.core.roles import capabilities_for as _caps
+
+        if user.id != current_user.id and not (
+            _caps(user.role) <= _caps(current_user.role)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="不能重置权限高于自己的用户的密码",
+            )
         user.password_hash = hash_password(payload.password)
     role_changed = False
     if payload.role is not None:
@@ -198,6 +216,14 @@ def update_user(
             VALID_ROLES,
             capabilities_for,
         )
+
+        # P1-2：改角色必须持 `user:role`，不能靠 `user:edit` 顺带改。
+        # 这两个权限点的分离本来就是为了支持「能改资料、不能动权限」的角色。
+        if not has_permission(db, current_user, "user:role"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="修改用户角色需要「分配用户角色」权限（user:role）",
+            )
 
         # 白名单要判**原始输入**，不能先归一再看 —— `normalize_role` 会把
         # 未知值降级成 "user"（读老数据时这是对的，但写接口里等于把
@@ -268,7 +294,7 @@ def update_user_status(
     current_user: UserModel = Depends(require_perm("user:edit")),
 ) -> UserListItem:
     user = db.get(UserModel, user_id)
-    if user is None:
+    if user is None or user.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
     if user.id == current_user.id and not payload.is_active:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能禁用自己的账号")
@@ -292,7 +318,7 @@ def delete_user(
     current_user: UserModel = Depends(require_perm("user:delete")),
 ) -> None:
     user = db.get(UserModel, user_id)
-    if user is None:
+    if user is None or user.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
     if user.id == current_user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己的账号")
@@ -303,23 +329,15 @@ def delete_user(
         resource_type="user", resource_id=user_id, detail={"email": deleted_email},
     )
 
-    session_ids = [row[0] for row in db.execute(
-        select(AgentSessionModel.session_id).where(AgentSessionModel.user_id == user_id)
-    ).all()]
-
-    if session_ids:
-        db.execute(delete(AgentMessageModel).where(AgentMessageModel.session_id.in_(session_ids)))
-        db.execute(delete(AgentUsageEventModel).where(AgentUsageEventModel.session_id.in_(session_ids)))
-        db.execute(delete(ApprovalModel).where(ApprovalModel.session_id.in_(session_ids)))
-        db.execute(delete(PptArtifactModel).where(PptArtifactModel.session_id.in_(session_ids)))
-        db.execute(delete(AgentSessionModel).where(AgentSessionModel.user_id == user_id))
-
-    db.execute(delete(UserInstalledAgentModel).where(UserInstalledAgentModel.user_id == user_id))
-    db.execute(delete(AgentProfileAudienceModel).where(AgentProfileAudienceModel.user_id == user_id))
+    # 软删：用户行保留（可恢复），会话/凭证撤销，子表数据不物理删（恢复后仍在）。
+    # email 唯一键需释放，允许同邮箱重新注册。
+    soft_delete(
+        user, db, actor_id=current_user.id,
+        scramble_unique={"email": lambda: f"{deleted_email}-deleted-{user.id}"},
+    )
+    user.is_active = False
+    # 撤销全部登录会话（软删用户不得再登录）
     db.execute(delete(AuthSessionModel).where(AuthSessionModel.user_id == user_id))
     # 登录限流已迁至 Redis（rate_limiter），按 email 清除全部 IP 维度的限流状态
-    rate_limiter.clear_rate_limit_by_email(get_settings(), "login", email=user.email)
-    db.execute(delete(AgentUsageEventModel).where(AgentUsageEventModel.user_id == user_id))
-
-    db.delete(user)
+    rate_limiter.clear_rate_limit_by_email(get_settings(), "login", email=deleted_email)
     db.commit()

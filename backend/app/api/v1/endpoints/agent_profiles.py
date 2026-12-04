@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db, require_perm
+from app.api.deps import get_current_user, get_db, require_any_perm, require_perm
 from app.db.models import UserModel
 from app.schemas.agent_profiles import (
     AgentProfileCreateRequest,
@@ -54,7 +54,10 @@ def update_agent_profile(
     profile_id: int,
     payload: AgentProfileUpdateRequest,
     http_request: Request,
-    current_user: UserModel = Depends(get_current_user),
+    # 编辑自己的智能体属于「创建/管理自建智能体」范畴：普通用户有 agent:create
+    # 即可编辑自己的（service 层再校验 owner）；管理员走 agent:edit。
+    # 矩阵关掉这两者后，自建智能体编辑会被真正挡住。
+    current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create")),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     try:
@@ -78,7 +81,9 @@ def update_agent_profile(
 def restore_agent_profile_defaults(
     profile_id: int,
     http_request: Request,
-    current_user: UserModel = Depends(get_current_user),
+    # 与相邻的 update 端点对齐：还原出厂会覆盖 prompt/工具/技能，
+    # 属于「编辑智能体」级操作，不能只凭登录态 + service 层 owner 校验。
+    current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create")),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """把内置智能体还原成出厂定义（名称 / prompt / 模式 / 工具开关 / 技能）。

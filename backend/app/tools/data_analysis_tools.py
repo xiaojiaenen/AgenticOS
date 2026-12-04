@@ -29,23 +29,27 @@ def register_data_analysis_tools(registry: ToolRegistry) -> None:
         - trend: 按顺序分析数值列趋势（增/减/波动）
 
         参数：
-        - data: JSON 数组字符串，如 '[{"部门":"销售","金额":100},{"部门":"技术","金额":200}]'
+        - data: JSON 数组字符串、CSV 文本，或 Markdown 表格文本。
+          Excel/CSV 文件可先用 file_to_md(path=...) 转成 Markdown 表格，
+          把结果原样传进来即可（数字列会自动恢复为数值类型）。
+          例：'[{"部门":"销售","金额":100},{"部门":"技术","金额":200}]' 
         - analysis_type: 分析类型（上面列表中的一个）
         - column: 用于 top/bottom 排序的列名
         """
+        # 复用统一的数据解析：支持 JSON 数组、Markdown 表格（markitdown 对
+        # xlsx 的输出）和 CSV 文本，数字列仍会被 pandas 推断为数值类型。
         try:
-            rows = json.loads(data) if isinstance(data, str) else data
-        except json.JSONDecodeError:
-            return json.dumps({"error": "data 必须是合法 JSON 数组"}, ensure_ascii=False)
+            from app.tools.dataframe_tools import _data_to_dataframe
 
-        if not isinstance(rows, list) or len(rows) == 0:
-            return json.dumps({"error": "data 不能为空"}, ensure_ascii=False)
-
-        try:
-            import pandas as pd
-            df = pd.DataFrame(rows)
+            df = _data_to_dataframe(data)
         except Exception as e:
-            return json.dumps({"error": f"创建 DataFrame 失败: {e}"}, ensure_ascii=False)
+            return json.dumps(
+                {"error": f"data 解析失败（需要 JSON 数组 / Markdown 表格 / CSV）：{e}"},
+                ensure_ascii=False,
+            )
+
+        if df.empty:
+            return json.dumps({"error": "data 不能为空"}, ensure_ascii=False)
 
         result = _run_analysis(df, analysis_type, column)
         # pandas 的 NaN / ±Inf 不是合法 JSON（Python json 会写出裸 NaN，

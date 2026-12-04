@@ -449,7 +449,12 @@ def list_conversations(
         message_matches = exists(
             select(AgentMessageModel.id).where(
                 AgentMessageModel.session_id == AgentSessionModel.session_id,
-                func.lower(AgentMessageModel.message_json).like(like_query),
+                # 优先用结构化正文列（可索引）；同时保留 message_json 回退，
+                # 因为 0031 之前的历史行只有 blob —— 不回退会让老数据搜不到。
+                or_(
+                    func.lower(func.coalesce(AgentMessageModel.content_text, "")).like(like_query),
+                    func.lower(func.coalesce(AgentMessageModel.message_json, "")).like(like_query),
+                ),
             )
         )
         statement = statement.where(
@@ -489,8 +494,16 @@ def list_conversations(
         if message_id is not None
     }
     messages_by_id = {
-        message.id: message
-        for message in db.scalars(select(AgentMessageModel).where(AgentMessageModel.id.in_(message_ids))).all()
+        # 只取首末消息预览需要的列：此前 select 整个 ORM 对象会把
+        # message_json blob（单行可达数十 KB）一起拉进内存。
+        row.id: row
+        for row in db.execute(
+            select(
+                AgentMessageModel.id,
+                AgentMessageModel.content_text,
+                AgentMessageModel.message_json,
+            ).where(AgentMessageModel.id.in_(message_ids))
+        ).all()
     } if message_ids else {}
     message_meta_by_session = {str(row.session_id): row for row in message_meta_rows}
 
@@ -573,8 +586,15 @@ def list_conversations(
                 user_email=row.user_email,
                 agent_profile_name=row.agent_profile_name,
                 summary=_compact_text(row.summary),
-                first_message=_compact_text(_message_text(first_message.message_json) if first_message else None),
-                last_message=_compact_text(_message_text(last_message.message_json) if last_message else None),
+                # 优先用结构化正文列；老库（0031 前）该列为空时回退 blob
+                first_message=_compact_text(
+                    (first_message.content_text or _message_text(first_message.message_json))
+                    if first_message else None
+                ),
+                last_message=_compact_text(
+                    (last_message.content_text or _message_text(last_message.message_json))
+                    if last_message else None
+                ),
                 message_count=int(message_meta.message_count) if message_meta else 0,
                 model_names=model_names_by_session.get(session_id, []),
                 total_tokens=usage["total_tokens"],
@@ -841,6 +861,20 @@ def get_my_usage(
     )
 
 
+def _my_quota_status(*, user_id: int, db: Session) -> dict[str, Any]:
+    """当前用户的今日 token / 图片配额总览（失败不阻断用量接口）。"""
+    try:
+        from app.services.quota_service import get_user_quota_status
+
+        row = db.get(UserModel, user_id)
+        role = (row.role if row else "user") or "user"
+        return get_user_quota_status(user_id, role=role)
+    except Exception:  # noqa: BLE001 -- 配额不可用时仍返回用量
+        return {"token": {"quota": 0, "used": 0, "remaining": 0, "bonus_today": 0},
+                "image": {"quota": 0, "used": 0, "remaining": 0},
+                "rewards": 0}
+
+
 def _compute_my_usage(*, days: int, user_id: int, db: Session) -> dict[str, Any]:
     start_boundary = _usage_window_start(days)
 
@@ -946,6 +980,9 @@ def _compute_my_usage(*, days: int, user_id: int, db: Session) -> dict[str, Any]
             }
             for row in session_rows
         ],
+        # 用户侧配额总览（今日 token/图片额度的 已用/剩余/奖励）。
+        # 管理员不限额时 quota/remaining 为 -1，前端据此显示「不限」。
+        "quota": _my_quota_status(user_id=user_id, db=db),
     }
 
 

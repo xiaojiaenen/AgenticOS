@@ -71,6 +71,8 @@ class ExternalSystemCreateRequest(BaseModel):
     login_inject_mode: str | None = Field(default=None, pattern="^(bearer|header)$")
     login_inject_header_name: str | None = None
     published: bool = True
+    # private = 仅创建者可见；public = 有后台集成权限者可见（绑定智能体后普通用户也可见）
+    visibility: str = Field(default="public", pattern="^(public|private)$")
     headers: dict[str, str] = Field(default_factory=dict)
     advanced_auth: dict = Field(default_factory=dict)
     default_credential_data: dict | None = None
@@ -110,6 +112,7 @@ class ExternalSystemUpdateRequest(BaseModel):
     login_inject_mode: str | None = Field(default=None, pattern="^(bearer|header)$")
     login_inject_header_name: str | None = None
     published: bool | None = None
+    visibility: str | None = Field(default=None, pattern="^(public|private)$")
     headers: dict[str, str] | None = None
     advanced_auth: dict | None = None
     enabled: bool | None = None
@@ -149,6 +152,7 @@ class ExternalSystemResponse(AppBaseModel):
     login_inject_mode: str | None
     login_inject_header_name: str | None
     published: bool
+    visibility: str = "public"
     headers: dict[str, str]
     advanced_auth: dict
     enabled: bool

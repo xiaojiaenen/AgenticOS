@@ -2,7 +2,7 @@
 
 - **批量操作**：用户批量启停/删除、API Key 批量吊销/启停 —— 消除
   「13+ 面板只能逐个点」的运营负担；删除类高危操作叠加 ``system:dangerous``
-  能力（8.6 红线：require_admin + CAP_DANGEROUS）。
+  能力（8.6 红线：require_perm + CAP_DANGEROUS）。
 - **配额管理**：每日全局 Token 配额的读取与调整（存 system_settings，
   不再只能改环境变量）；``check_daily_quota`` 优先读数据库配置。
 - **统一审批中心**：聚合网站部署 / 作品发布 / 智能体工具审批三类待办
@@ -19,8 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db, require_capability, require_perm
-from app.core.roles import CAP_DANGEROUS, CAP_USER_MANAGE
+from app.api.deps import get_db, require_any_perm, require_perm
 from app.core.timezone import app_now
 from app.db.models import (
     AgentUsageEventModel,
@@ -116,7 +115,7 @@ def quota_overview(
 @router.get("/quota", summary="读取配额配置（token/image + 个人覆盖）")
 def read_quota(_: UserModel = Depends(require_perm("settings:edit"))) -> dict[str, Any]:
     from app.db.session import SessionLocal
-    from app.services.quota_service import IMAGE_QUOTA_KEY, get_eff_quota
+    from app.services.quota_service import IMAGE_QUOTA_KEY
 
     with SessionLocal() as db:
         cfg = get_daily_quota_config(db)
@@ -147,6 +146,8 @@ class QuotaUpdateRequest(BaseModel):
 @router.put("/quota", summary="调整每日 Token 配额（0 = 关闭）")
 def update_quota(
     payload: QuotaUpdateRequest,
+    # 与 GET /quota 统一为 settings:edit：配额属系统设置，不该由 apikey:manage
+    # 控制（否则开发者拿 apikey:manage 就能改全站配额）。
     current_user: UserModel = Depends(require_perm("settings:edit")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -200,7 +201,10 @@ class UserBatchResult(BaseModel):
 async def batch_users(
     payload: UserBatchRequest,
     http_request: Request,
-    current_user: UserModel = Depends(require_capability(CAP_USER_MANAGE)),
+    # 权限点优先于 capability：capabilities_for_user 把 user:view 反推成
+    # CAP_USER_MANAGE（同 group），只勾了只读点的审计角色会误放行批量启停。
+    # 这里要求真正的写权限点（enable/disable 走 user:edit）。
+    current_user: UserModel = Depends(require_any_perm("user:edit", "user:delete")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     # 自身保护先于能力校验：无论有没有 capability 都不能删/停自己
@@ -208,10 +212,10 @@ async def batch_users(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能批量删除或停用当前登录账号")
     if payload.action == "delete":
         # 高危：删账号叠加 system:dangerous（8.6 红线）
-        from app.core.roles import has_capability
+        from app.services.permission_checker import has_permission
 
-        if not has_capability(current_user.role, CAP_DANGEROUS):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="批量删除需要 system:dangerous 能力")
+        if not has_permission(db, current_user, "system:dangerous"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="批量删除需要 system:dangerous 权限点")
 
     succeeded: list[int] = []
     failed: list[dict[str, Any]] = []
@@ -230,8 +234,12 @@ async def batch_users(
             elif payload.action == "disable":
                 user.is_active = False
             else:  # delete
-                if user.role == "superadmin":
-                    failed.append({"user_id": user_id, "reason": "不能删除 superadmin"})
+                # 不能删除拥有最高权限（system:dangerous）的角色 —— 不再硬编码
+                # superadmin slug，矩阵/自定义角色同样受保护
+                from app.services.permission_checker import has_permission
+
+                if has_permission(db, user, "system:dangerous"):
+                    failed.append({"user_id": user_id, "reason": "不能删除拥有高危权限的角色"})
                     nested.commit()
                     continue
                 user.is_active = False
@@ -268,22 +276,30 @@ async def batch_api_keys(
     current_user: UserModel = Depends(require_perm("settings:edit")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    import secrets
+
     from app.db.models import ApiKeyModel
+    from app.services.soft_delete import soft_delete
 
     succeeded: list[int] = []
     failed: list[dict[str, Any]] = []
     for key_id in payload.key_ids:
         key = db.get(ApiKeyModel, key_id)
-        if key is None:
+        if key is None or key.deleted_at is not None:
             failed.append({"key_id": key_id, "reason": "API Key 不存在"})
             continue
         if payload.action == "revoke":
-            # 与 api_key_service.revoke_api_key 语义一致：吊销 = 删除记录
-            # （key_hash 唯一索引即刻失效，无孤儿行）
-            db.delete(key)
+            # 软删 + 释放 key_hash 唯一键，与 api_key_service.revoke_api_key 一致
+            old_hash = key.key_hash
+            soft_delete(
+                key, db, actor_id=current_user.id,
+                scramble_unique={"key_hash": lambda: f"{old_hash}-revoked-{secrets.token_hex(4)}"},
+            )
+            key.enabled = False
         else:
             key.enabled = {"enable": True, "disable": False}[payload.action]
             key.updated_at = app_now()
+            key.updated_by = current_user.id
         succeeded.append(key_id)
     db.commit()
     audit_service.record_request(
@@ -304,7 +320,9 @@ async def batch_api_keys(
 async def unified_pending_approvals(
     limit: int = Query(8, ge=1, le=100, description="每类待办每页条数"),
     offset: int = Query(0, ge=0),
-    _: UserModel = Depends(require_perm("settings:edit")),
+    # 审批中心是聚合视图：有任一审批相关权限即可查看；具体审批动作
+    # 仍由各子端点（website / published_items / approval_manager）自己把关。
+    _: UserModel = Depends(require_any_perm("approval:review", "gallery:approve", "settings:edit")),
 ) -> dict[str, Any]:
     """聚合网站部署 / 作品发布 / 智能体工具审批的待办与计数。
 

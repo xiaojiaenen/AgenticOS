@@ -149,3 +149,32 @@ def _format_memory_block(hits: list[dict]) -> str:
 
     lines.append("\n（以上记忆自动注入，回答时自然参考即可，不必显式引用）")
     return "\n".join(lines)
+
+
+async def assemble_memory_context_bounded(
+    user_id: int,
+    query: str,
+    mode: str,
+    *,
+    timeout: float = 10.0,
+) -> str:
+    """带时间上限的记忆装配：超时返回空串，绝不让 run 卡在记忆上。
+
+    背景（线上实测）：本地 embedding 模型冷启动 / 索引构建可能耗时数十秒到
+    数分钟。它发生在 SSE 产出任何事件之前 —— 前端 60s 空闲超时会直接中断，
+    用户看到「没有任何输出就停止」。超时只是本轮不注入记忆；底层线程里的
+    模型加载不会被取消，后续请求（以及启动预热）已经把它变热。
+    """
+    import asyncio
+
+    try:
+        return await asyncio.wait_for(
+            assemble_memory_context(user_id, query, mode),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        _logger.warning(
+            "memory loadout timed out (%.0fs); skipping: user=%s mode=%s",
+            timeout, user_id, mode,
+        )
+        return ""

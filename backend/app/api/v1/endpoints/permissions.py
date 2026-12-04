@@ -6,7 +6,7 @@
 - ``/permissions``  Casbin 策略（p）与角色绑定（g）的读写
 - ``/audit-logs``   审计日志查询
 
-鉴权：管理面统一 ``require_admin``。
+鉴权：管理面统一 ``require_perm(权限点)``。
 
 > 部门（departments）已整体下线：权限只按「用户 → 角色 → 策略」组织，
 > 不再有部门树、部门域与 dept_admin 角色。知识库的授权同样落在全局域，
@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db, require_perm
+from app.api.deps import get_current_user, get_db, require_any_perm, require_perm
 from app.db.models import RoleModel, UserModel
 from app.schemas.base import AppBaseModel
 from app.services import audit_service
@@ -453,7 +453,7 @@ def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    _: UserModel = Depends(require_perm("role:manage")),
+    _: UserModel = Depends(require_perm("audit:logs")),
 ):
     rows, total = audit_service.query_logs(
         db,
@@ -714,9 +714,13 @@ def set_matrix_user_roles(
     payload: UserRolesUpdate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_perm("role:manage")),
+    current_user: UserModel = Depends(require_any_perm("user:role", "role:manage")),
 ):
-    """设置用户的额外角色（主角色不变）。role slug 白名单校验。"""
+    """设置用户的额外角色（主角色不变）。role slug 白名单校验。
+
+    ``user:role`` 是细粒度权限矩阵里的对应点；``role:manage`` 是旧 Capability
+    体系的兼容点，两者任一持有即可。
+    """
     from app.core.roles import VALID_ROLES, normalize_role
     from app.db.models import UserRoleModel
 

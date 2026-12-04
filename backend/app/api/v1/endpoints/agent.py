@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.orm import Session
 
 from app.core.roles import is_admin_like
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, require_perm
 from app.core.config import get_settings
 from app.db.models import UserModel
 from app.schemas.agent import AgentStreamRequest, ApprovalDecisionRequest, PptExportRequest
@@ -68,66 +68,9 @@ _MAX_STEPS_USER_MESSAGE = (
 # 旧正则净化可被实体编码（javascript&#58;）、`<script x=">">`、
 # `<use xlink:href=javascript:...>` 绕过；这里用 lxml 解析后逐元素清洗，
 # 未知元素/属性一律移除。只作用于「展示层」预览，不改动落盘原始 SVG。
-_SVG_ALLOWED_ELEMENTS = frozenset({
-    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline",
-    "polygon", "text", "tspan", "defs", "title", "desc", "clippath", "mask",
-    "lineargradient", "radialgradient", "stop", "pattern", "marker", "image",
-    "use", "symbol", "textpath", "filter", "fegaussianblur", "feoffset",
-    "femerge", "femergenode", "fecolormatrix", "feblend", "fecomposite",
-})
-_SVG_ALLOWED_ATTRS = frozenset({
-    "viewbox", "width", "height", "x", "y", "x1", "y1", "x2", "y2",
-    "cx", "cy", "r", "rx", "ry", "d", "points", "transform", "fill",
-    "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
-    "stroke-dasharray", "stroke-dashoffset", "opacity", "fill-opacity",
-    "stroke-opacity", "font-family", "font-size", "font-weight",
-    "font-style", "text-anchor", "dominant-baseline", "letter-spacing",
-    "class", "id", "clip-path", "mask", "filter", "style", "href",
-    "xmlns", "xmlns:xlink", "offset", "stop-color", "stop-opacity",
-    "gradientunits", "marker-start", "marker-end", "marker-mid",
-    "preserveaspectratio",
-})
-
-
-def _sanitize_svg(svg: str) -> str:
-    """白名单化 SVG（lxml 解析），移除所有脚本/事件/危险 URL 向量。
-
-    - 非白名单元素（script / foreignObject / animate / iframe …）连带子树移除；
-    - 属性必须是白名单名，且值不得含 javascript:/data:text/html/vbscript:
-      （HTML 实体编码在解析时已还原为原始字符，无法靠编码绕过）；
-    - 解析失败时退化成纯文本（转义全部标签），绝不让不可信内容原样入 HTML。
-    """
-    try:
-        from lxml import etree
-
-        root = etree.fromstring(svg.encode("utf-8"), parser=etree.XMLParser(resolve_entities=False))
-    except Exception:
-        import html as _html
-
-        return _html.escape(re.sub(r"<[^>]*>", "", svg))
-
-    for element in list(root.iter()):
-        tag = element.tag if isinstance(element.tag, str) else ""
-        local = tag.rsplit("}", 1)[-1].lower()
-        if local not in _SVG_ALLOWED_ELEMENTS:
-            parent = element.getparent()
-            if parent is not None:
-                parent.remove(element)
-            continue
-        for attr_name, value in list(element.attrib.items()):
-            local_attr = attr_name.rsplit("}", 1)[-1].lower()
-            is_href = local_attr == "href" or attr_name.endswith("}href")
-            if not is_href and local_attr not in _SVG_ALLOWED_ATTRS:
-                del element.attrib[attr_name]
-                continue
-            lowered = str(value).lower().replace(" ", "")
-            if "javascript:" in lowered or "data:text/html" in lowered or "vbscript:" in lowered:
-                del element.attrib[attr_name]
-
-    try:
-        return etree.tostring(root, encoding="unicode")
-    except Exception:
-        return ""
+# 实现已抽到 app/services/svg_sanitize.py（缩略图端点等也需要同一份白名单，
+# 此前只有这里净化、其他路径原样返回，是 XSS 载体）。保留本名作为稳定别名。
+from app.services.svg_sanitize import sanitize_svg as _sanitize_svg  # noqa: E402
 
 
 def _has_visible_body(msg: Any) -> bool:
@@ -317,7 +260,7 @@ async def get_model_capabilities(
 @router.get("/sessions/{session_id}", summary="获取智能体会话运行状态")
 async def get_session_state(
     session_id: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("conversation:view_own")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> dict[str, Any]:
     try:
@@ -330,7 +273,7 @@ async def get_session_state(
 @router.get("/sessions/{session_id}/messages", summary="获取会话的完整消息历史")
 async def get_session_messages(
     session_id: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("conversation:view_own")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> list[dict[str, Any]]:
     """加载指定会话的全部消息，用于前端刷新后恢复聊天记录。"""
@@ -435,7 +378,7 @@ async def get_session_messages(
         #    用户看不出「发生了什么 / 我该怎么办」。这里换成可操作的说法。
         #    只在**展示层**替换，不动上下文里的原文（那句是
         #    ThinkingHistoryCompatibilityMiddleware 的匹配键，必须与上游一致）。
-        if role == "assistant" and content.strip() == _MAX_STEPS_RAW_MESSAGE:
+        if role == "assistant" and content.strip().startswith(_MAX_STEPS_RAW_MESSAGE.rstrip("。")):
             content = _MAX_STEPS_USER_MESSAGE
 
         entry: dict[str, Any] = {
@@ -524,7 +467,7 @@ _OUTPUT_MEDIA_TYPES = {
 async def get_session_output_image(
     session_id: str,
     filename: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("artifact:download")),
     agent_service: AgentService = Depends(get_agent_service),
 ):
     """读取落在会话工作区 ``outputs/`` 的产物文件。
@@ -582,6 +525,75 @@ async def get_session_output_image(
             "Cache-Control": "private, max-age=300",
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": disposition,
+        },
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/uploads/{filename}",
+    summary="读取会话上传的附件（供消息里的图片预览）",
+)
+async def get_session_upload(
+    session_id: str,
+    filename: str,
+    current_user: UserModel = Depends(require_perm("artifact:download")),
+    agent_service: AgentService = Depends(get_agent_service),
+):
+    """按服务端路径读回会话上传的附件。
+
+    为什么需要这个端点（2026-12-04）：前端附件预览此前用
+    ``URL.createObjectURL(file)`` 生成 ``blob:`` URL，只在组件卸载时统一
+    revoke。用户切走页面再回来（或刷新后从 localStorage 恢复消息）时，
+    blob URL 已失效而消息里还留着它 → 图片裂开。附件必须走**服务端 URL**，
+    由后端按会话归属鉴权读盘。
+
+    安全边界与产物端点同口径：
+    - 先 ``ensure_session_access`` 校验会话归属（别人的会话读不到）；
+    - 文件名走白名单正则（无 ``/``、无 ``..``），再 ``resolve()`` +
+      ``relative_to()`` 双重确认没有逃出 ``uploads/``。
+    """
+    from fastapi.responses import FileResponse
+
+    from app.core.data_path import workspace_dir
+
+    try:
+        await agent_service.ensure_session_access(
+            AgentStreamRequest(message="load_upload", session_id=session_id), current_user
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    # 复用产物端点的文件名白名单（只放行已知安全扩展名、禁止路径分隔符）
+    if not _IMAGE_OUTPUT_RE.match(filename or ""):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    ws_root = workspace_dir(current_user.id, session_id).resolve()
+    upload_dir = (ws_root / "uploads").resolve()
+    candidate = (upload_dir / filename).resolve()
+    try:
+        candidate.relative_to(upload_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法文件名") from None
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="附件不存在")
+
+    import mimetypes
+
+    ext = candidate.suffix.lower().lstrip(".")
+    media_type, _ = mimetypes.guess_type(str(candidate))
+    media_type = _OUTPUT_MEDIA_TYPES.get(ext, media_type or "application/octet-stream")
+    # 图片内联（消息里 <img> 直接用），其余按附件下载
+    disposition = (
+        "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else f'attachment; filename="{filename}"'
+    )
+    return FileResponse(
+        candidate,
+        media_type=media_type,
+        headers={
+            # private：只允许浏览器私有缓存，不进共享代理
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": disposition,
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -701,17 +713,23 @@ async def save_document_artifact(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    from app.core.data_path import DOCUMENTS_DIR
+    from app.core.data_path import DOCUMENTS_DIR, parse_dir_name
     from app.services.office.document_service import read_snapshot, write_snapshot
 
     if not _VERSION_DIR_RE.match(directory):
         raise HTTPException(status_code=400, detail="非法的文档版本目录名")
+    parsed_dir = parse_dir_name(directory)
+    if parsed_dir is None or parsed_dir[0] != current_user.id or parsed_dir[1] != session_id:
+        raise HTTPException(status_code=403, detail="无权修改该文档版本目录")
 
     snapshot = payload.get("snapshot")
     if not isinstance(snapshot, dict) or not (snapshot.get("body") or {}).get("dataStream"):
         raise HTTPException(status_code=400, detail="文档快照格式不合法：缺少 body.dataStream")
 
-    target = DOCUMENTS_DIR / directory
+    base_dir = DOCUMENTS_DIR.resolve()
+    target = (base_dir / directory).resolve()
+    if not target.is_relative_to(base_dir):
+        raise HTTPException(status_code=400, detail="非法的文档版本目录名")
     if not target.is_dir():
         raise HTTPException(status_code=404, detail="该文档产物不存在")
     if read_snapshot(target) is None:
@@ -740,17 +758,23 @@ async def save_sheet_artifact(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    from app.core.data_path import SHEETS_DIR
+    from app.core.data_path import SHEETS_DIR, parse_dir_name
     from app.services.office.service import read_snapshot, write_snapshot
 
     if not _SHEET_DIR_RE.match(directory):
         raise HTTPException(status_code=400, detail="非法的表格版本目录名")
+    parsed_dir = parse_dir_name(directory)
+    if parsed_dir is None or parsed_dir[0] != current_user.id or parsed_dir[1] != session_id:
+        raise HTTPException(status_code=403, detail="无权修改该表格版本目录")
 
     snapshot = payload.get("snapshot")
     if not isinstance(snapshot, dict) or not snapshot.get("sheetOrder"):
         raise HTTPException(status_code=400, detail="表格快照格式不合法：缺少 sheetOrder")
 
-    target = SHEETS_DIR / directory
+    base_dir = SHEETS_DIR.resolve()
+    target = (base_dir / directory).resolve()
+    if not target.is_relative_to(base_dir):
+        raise HTTPException(status_code=400, detail="非法的表格版本目录名")
     if not target.is_dir():
         raise HTTPException(status_code=404, detail="该表格产物不存在")
     if read_snapshot(target) is None:
@@ -866,7 +890,7 @@ async def get_session_version(
 @router.delete("/sessions/{session_id}", summary="删除指定会话")
 async def delete_session(
     session_id: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("conversation:delete_own")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> dict[str, str]:
     try:
@@ -879,7 +903,7 @@ async def delete_session(
 @router.get("/artifacts/{artifact_id}", summary="获取 PPT 制品预览")
 async def get_ppt_artifact(
     artifact_id: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("artifact:download")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> dict[str, Any]:
     try:
@@ -894,7 +918,7 @@ async def get_ppt_artifact(
 @router.get("/ppt/preview/{artifact_id}", summary="PPT SVG 实时预览")
 async def preview_pptx(
     artifact_id: str,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("artifact:download")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> Response:
     """Return an HTML page that displays all SVG slides with keyboard navigation."""
@@ -1322,14 +1346,17 @@ async def update_ppt_slides(
         await agent_service.ppt_artifacts.update_svgs(artifact_id, cleaned_svgs, theme_name)
 
         return {"status": "ok", "slides_updated": len(cleaned_svgs)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _logger.exception("Update PPT slides failed for artifact=%s", artifact_id, exc_info=exc)
+        raise HTTPException(status_code=500, detail="更新幻灯片失败") from exc
 
 
 @router.post("/ppt/export", summary="导出 PPT 制品为原生 .pptx 文件")
 async def export_pptx(
     request: PptExportRequest,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("artifact:download")),
     agent_service: AgentService = Depends(get_agent_service),
 ) -> Response:
     try:
@@ -1357,6 +1384,77 @@ async def export_pptx(
     )
 
 
+def _inject_svg_preview_style(svg_content: str, css: str, *, scope_class: bool = True) -> str:
+    """把 <style> 插到 SVG **开标签之后**（合法子节点），可选加作用域 class。
+
+    不能直接 ``replace("<svg", f"<svg>{css}")`` —— 那会把 style 插进标签内部
+    （attributes 之前），产出非法标记。这里用正则定位开标签的 ``>``。
+    """
+    import re as _re
+
+    m = _re.match(r"<svg\b[^>]*>", svg_content, _re.S)
+    if not m or m.group(0).endswith("/>"):
+        return svg_content
+    open_tag = m.group(0)
+    if scope_class and "ppt-live-slide" not in open_tag:
+        open_tag = open_tag.replace("<svg", '<svg class="ppt-live-slide"', 1)
+    return svg_content[: m.start()] + open_tag + css + svg_content[m.end():]
+
+
+def _enrich_preview_slides(
+    raw: list[tuple[int, str, float]],
+) -> list[tuple[int, str, float]]:
+    """实时预览的幻灯片加工：内嵌图标 + 注入真实主题变量。
+
+    与最终成品 ``prepare_svg_preview`` 同一套语义：模型写的 ``var(--bg)``
+    等主题变量必须能在浏览器里解析，否则 CSS 变量未定义 = fill 黑，
+    整页黑屏（用户报「实时预览跟真实的不一致」的根因）。
+
+    变量作用域限定在幻灯片根节点（class=ppt-live-slide）：主题 token 里有
+    ``--border`` / ``--surface`` 等与平台 UI 同名的变量，注入 ``:root`` 会
+    污染整个页面。
+
+    任何一步失败都退回原文，不影响预览接口可用性。
+    """
+    if not raw:
+        return raw
+    try:
+        from app.core.data_path import DATA_DIR as _DATA_DIR
+        from app.services.ppt_artifact_service import _detect_theme_name_from_svg
+        from app.services.ppt.theme_token_resolver import load_theme_tokens
+
+        theme_name = _detect_theme_name_from_svg([s for _, s, _ in raw])
+        tokens = load_theme_tokens(theme_name) or load_theme_tokens("apple")
+        token_css = ""
+        if tokens:
+            token_lines = "".join(f"{k}:{v};" for k, v in sorted(tokens.items()))
+            token_css = f"<style>.ppt-live-slide{{{token_lines}}}</style>"
+
+        enriched: list[tuple[int, str, float]] = []
+        for num, svg_content, mtime in raw:
+            try:
+                from app.services.ppt.svg_finalize.embed_icons import process_svg_string
+
+                svg_content, _ = process_svg_string(svg_content, _DATA_DIR / "icons")
+            except Exception:  # noqa: BLE001 —— 图标内嵌失败不影响预览
+                pass
+            if token_css:
+                svg_content = _inject_svg_preview_style(svg_content, token_css)
+            elif '--bg:' not in svg_content and 'var(--' not in svg_content:
+                # 完全没有主题信息（早期格式/手工丢进来的裸 SVG）：给兜底色
+                fallback = (
+                    "<style>:root{--bg:#fff;--bg-soft:#f8fafc;--text-1:#0f172a;"
+                    "--accent:#2563eb;}</style>"
+                )
+                svg_content = _inject_svg_preview_style(
+                    svg_content, fallback, scope_class=False,
+                )
+            enriched.append((num, svg_content, mtime))
+        return enriched
+    except Exception:  # noqa: BLE001 —— 主题解析失败时按原文返回
+        return raw
+
+
 @router.get("/ppt/slides/{session_id}")
 async def get_ppt_slides(
     session_id: str,
@@ -1382,38 +1480,23 @@ async def get_ppt_slides(
     if not slides_dir.exists():
         return {"slides": []}
 
-    slides = []
+    # 读全部幻灯片原文（主题解析与图标内嵌在收集完后统一做）
+    raw: list[tuple[int, str, float]] = []
     for svg_file in sorted(slides_dir.glob("slide_*.svg")):
         match = re.search(r'slide_(\d+)', svg_file.name)
         if not match:
             continue
         num = int(match.group(1))
         svg_content = await asyncio.to_thread(svg_file.read_text, encoding="utf-8")
-        # 只在 SVG **完全没有**主题变量时补一份兜底色，绝不覆盖已有的。
-        #
-        # 这里原来无条件把一套蓝白 :root{--bg:#fff;--accent:#2563eb;…}
-        # 插进 <defs>。CSS 自定义属性后定义者胜，于是 agent 写的主题色
-        # （用 var(--token) 引用 design-theme 色板）全被这套蓝白盖掉 ——
-        # 用户报的「实时预览主题显示不对」就是它：不管生成时选了什么主题，
-        # 预览永远蓝白，和最终成品对不上。
-        #
-        # 现在只在文件里一个主题变量都没有（早期格式 / 手工丢进来的裸 SVG）
-        # 时才注入兜底，避免整页黑屏。
-        if '--bg:' not in svg_content and 'var(--' not in svg_content:
-            css_vars = (
-                '<style>:root{--bg:#fff;--bg-soft:#f8fafc;--surface:#f1f5f9;'
-                '--surface-2:#e2e8f0;--border:#e2e8f0;--border-strong:#cbd5e1;'
-                '--text-1:#0f172a;--text-2:#475569;--text-3:#94a3b8;'
-                '--accent:#2563eb;--accent-2:#7c3aed;--accent-3:#0891b2;'
-                '--good:#16a34a;--warn:#d97706;--bad:#dc2626;}</style>'
-            )
-            if '<defs>' in svg_content:
-                svg_content = svg_content.replace('<defs>', f'<defs>{css_vars}', 1)
-            else:
-                svg_content = svg_content.replace('<svg', f'<svg>{css_vars}<defs/>', 1)
         mtime = await asyncio.to_thread(lambda f=svg_file: f.stat().st_mtime)
-        slides.append({"num": num, "svg": svg_content, "updated_at": int(mtime * 1000)})
+        raw.append((num, svg_content, mtime))
 
+    raw = _enrich_preview_slides(raw)
+
+    slides = [
+        {"num": num, "svg": svg_content, "updated_at": int(mtime * 1000)}
+        for num, svg_content, mtime in raw
+    ]
     return {"slides": sorted(slides, key=lambda s: s["num"])}
 
 

@@ -99,7 +99,11 @@ DECK_STYLES: dict[str, dict] = {
         "radius": "0px — strictly no rounded corners",
         "shadow": "none — strictly forbidden",
         "forbidden": ["rounded corners (border-radius > 0)", "gradients", "drop shadows", "blur", "serif fonts", "decorative emoji", "more than 2 accent uses per slide"],
-        "recommended_themes": ["klein-blue", "swiss-grid", "minimal", "mono", "bauhaus", "brutalist"],
+        # 曾列 "klein-blue" / "brutalist"，但这两个主题 CSS 在
+        # data/design-themes/ 里不存在（真实的是 blueprint / brutalism）——
+        # 模型按推荐选它 → _detect_theme_name_from_svg 校验失败回退 apple →
+        # var(--token) 全部未解析 → 预览整页发黑。换成磁盘上真实存在的主题。
+        "recommended_themes": ["blueprint", "swiss-grid", "minimal", "mono", "bauhaus", "brutalism"],
         "best_for": ["商业报告", "AI/设计提案", "事实演讲", "工业分析"],
     },
     "glass_layers": {
@@ -172,7 +176,8 @@ DECK_STYLES: dict[str, dict] = {
         "radius": "4-8px",
         "shadow": "glow only, no drop shadow",
         "forbidden": ["warm colors", "serif fonts", "white backgrounds", "subtle palettes", "organic shapes"],
-        "recommended_themes": ["cyberpunk-neon", "dracula", "tokyo-night", "synthwave", "hud", "futuristic"],
+        # 同上：synthwave 主题 CSS 不存在，换成真实存在的 neon。
+        "recommended_themes": ["cyberpunk-neon", "dracula", "tokyo-night", "neon", "hud", "futuristic"],
         "best_for": ["黑客松", "游戏发布", "Web3 路演", "电子音乐"],
     },
 }

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -85,7 +85,7 @@ def _get_client_info(request: Request) -> dict:
     return {
         "ip": request.client.host if request.client else "unknown",
         "user_agent": request.headers.get("User-Agent", "unknown"),
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 

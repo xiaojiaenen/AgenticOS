@@ -113,6 +113,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
             from app.core.data_path import get_current_session_id
             from app.db.models import AgentProfileModel, AgentSessionModel
             from app.db.session import SessionLocal
+            from sqlalchemy import select as sa_select
             import json as _json
 
             sid = get_current_session_id()
@@ -120,9 +121,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                 return None
             with SessionLocal() as db:
                 row = db.scalar(
-                    __import__("sqlalchemy").select(AgentSessionModel).where(
-                        AgentSessionModel.session_id == sid
-                    )
+                    sa_select(AgentSessionModel).where(AgentSessionModel.session_id == sid)
                 )
                 if row is None:
                     return None
@@ -194,46 +193,65 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
         返回:
             知识库列表，包含 ID、名称、描述、页面数量等信息
         """
+        from app.core.data_path import get_current_session_id
         from app.db.session import SessionLocal
         from sqlalchemy import select, func
-        from app.db.models import KnowledgeBaseModel, KBWikiPageModel
+        from app.db.models import (
+            AgentProfileModel,
+            AgentSessionModel,
+            KnowledgeBaseModel,
+            KBWikiPageModel,
+        )
         from app.services.knowledge.retrieval import can_view_knowledge_base
+        import json as _json
 
         owner_id = await _current_owner_id()
         if not owner_id:
             return {"error": "无法获取当前会话", "knowledge_bases": [], "count": 0}
 
-        is_admin, _role = _load_owner_role(owner_id)
+        def _query_bases() -> list[dict[str, Any]]:
+            is_admin, _role = _load_owner_role(owner_id)
+            with SessionLocal() as db:
+                allowlist: set[int] | None = None
+                sid = get_current_session_id()
+                if sid:
+                    sess = db.scalar(select(AgentSessionModel).where(AgentSessionModel.session_id == sid))
+                    if sess is not None:
+                        pid = (_json.loads(sess.metadata_json or "{}") or {}).get("agent_profile_id")
+                        if pid:
+                            profile = db.get(AgentProfileModel, pid)
+                            if profile is not None:
+                                ids = [int(x) for x in _json.loads(profile.knowledge_base_ids_json or "[]")]
+                                if ids:
+                                    allowlist = set(ids)
 
-        db = SessionLocal()
-        try:
-            stmt = select(KnowledgeBaseModel).where(KnowledgeBaseModel.is_active.is_(True))
-            result = db.execute(stmt)
-            knowledge_bases = [
-                kb for kb in result.scalars().all()
-                if can_view_knowledge_base(kb, user_id=owner_id, is_admin=is_admin)
-            ]
+                stmt = select(KnowledgeBaseModel).where(KnowledgeBaseModel.is_active.is_(True))
+                result = db.execute(stmt)
+                knowledge_bases = [
+                    kb for kb in result.scalars().all()
+                    if (allowlist is None or kb.id in allowlist)
+                    and can_view_knowledge_base(kb, user_id=owner_id, is_admin=is_admin)
+                ]
 
-            bases = []
-            for kb in knowledge_bases:
-                page_count = db.execute(
-                    select(func.count()).select_from(KBWikiPageModel).where(
-                        KBWikiPageModel.knowledge_base_id == kb.id,
-                        KBWikiPageModel.is_active.is_(True),
+                bases = []
+                for kb in knowledge_bases:
+                    page_count = db.execute(
+                        select(func.count()).select_from(KBWikiPageModel).where(
+                            KBWikiPageModel.knowledge_base_id == kb.id,
+                            KBWikiPageModel.is_active.is_(True),
+                        )
                     )
-                )
+                    bases.append({
+                        "id": kb.id,
+                        "name": kb.name,
+                        "description": kb.description,
+                        "purpose": kb.purpose,
+                        "scope": kb.scope,
+                        "page_count": page_count.scalar() or 0,
+                    })
+                return bases
 
-                bases.append({
-                    "id": kb.id,
-                    "name": kb.name,
-                    "description": kb.description,
-                    "purpose": kb.purpose,
-                    "scope": kb.scope,
-                    "page_count": page_count.scalar() or 0,
-                })
-        finally:
-            db.close()
-
+        bases = await asyncio.to_thread(_query_bases)
         return {
             "knowledge_bases": bases,
             "count": len(bases),
@@ -253,45 +271,65 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
         返回:
             页面的完整内容
         """
+        from app.core.data_path import get_current_session_id
         from app.db.session import SessionLocal
-        from app.db.models import KBWikiPageModel, KnowledgeBaseModel
+        from app.db.models import (
+            AgentProfileModel,
+            AgentSessionModel,
+            KBWikiPageModel,
+            KnowledgeBaseModel,
+        )
         from app.services.knowledge.retrieval import can_view_knowledge_base
+        from sqlalchemy import select
         import json
 
         owner_id = await _current_owner_id()
         if not owner_id:
             return {"error": "无法获取当前会话"}
 
-        is_admin, _role = _load_owner_role(owner_id)
+        def _query_page() -> dict[str, Any]:
+            is_admin, _role = _load_owner_role(owner_id)
+            with SessionLocal() as db:
+                page = db.get(KBWikiPageModel, page_id)
+                if not page or not getattr(page, "is_active", True):
+                    return {"error": f"页面不存在: {page_id}"}
 
-        db = SessionLocal()
-        try:
-            page = db.get(KBWikiPageModel, page_id)
-            if not page:
-                return {"error": f"页面不存在: {page_id}"}
+                sid = get_current_session_id()
+                if sid:
+                    sess = db.scalar(select(AgentSessionModel).where(AgentSessionModel.session_id == sid))
+                    if sess is not None:
+                        pid = (json.loads(sess.metadata_json or "{}") or {}).get("agent_profile_id")
+                        if pid:
+                            profile = db.get(AgentProfileModel, pid)
+                            if profile is not None:
+                                ids = [int(x) for x in json.loads(profile.knowledge_base_ids_json or "[]")]
+                                if ids and page.knowledge_base_id not in ids:
+                                    return {"error": "当前智能体无权访问该页面"}
 
-            kb = db.get(KnowledgeBaseModel, page.knowledge_base_id)
-            if kb is None or not can_view_knowledge_base(kb, user_id=owner_id, is_admin=is_admin):
-                return {"error": "无权访问该页面"}
+                kb = db.get(KnowledgeBaseModel, page.knowledge_base_id)
+                if kb is None or not getattr(kb, "is_active", True) or not can_view_knowledge_base(
+                    kb, user_id=owner_id, is_admin=is_admin
+                ):
+                    return {"error": "无权访问该页面"}
 
-            try:
-                sources = json.loads(page.sources_json) if page.sources_json else []
-            except json.JSONDecodeError:
-                sources = []
+                try:
+                    sources = json.loads(page.sources_json) if page.sources_json else []
+                except json.JSONDecodeError:
+                    sources = []
 
-            try:
-                conflicts = json.loads(page.conflicts_json) if page.conflicts_json else []
-            except json.JSONDecodeError:
-                conflicts = []
+                try:
+                    conflicts = json.loads(page.conflicts_json) if page.conflicts_json else []
+                except json.JSONDecodeError:
+                    conflicts = []
 
-            return {
-                "page_id": page.id,
-                "title": page.title,
-                "content": page.content,
-                "page_type": page.page_type,
-                "sources": sources,
-                "authority_level": page.authority_level,
-                "conflicts": conflicts,
-            }
-        finally:
-            db.close()
+                return {
+                    "page_id": page.id,
+                    "title": page.title,
+                    "content": page.content,
+                    "page_type": page.page_type,
+                    "sources": sources,
+                    "authority_level": page.authority_level,
+                    "conflicts": conflicts,
+                }
+
+        return await asyncio.to_thread(_query_page)

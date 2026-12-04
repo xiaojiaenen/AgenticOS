@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import random
 import string
 from concurrent.futures import ThreadPoolExecutor
 
@@ -48,7 +47,9 @@ async def _reset_attempts(email: str, purpose: str) -> None:
 
 def _generate_code() -> str:
     """生成 6 位数字验证码"""
-    return "".join(random.choices(string.digits, k=CODE_LENGTH))
+    import secrets
+
+    return "".join(secrets.choice(string.digits) for _ in range(CODE_LENGTH))
 
 
 async def send_verification_code(email: str, purpose: str) -> dict:

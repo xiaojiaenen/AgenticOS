@@ -468,7 +468,20 @@ class DatabaseAgentStorage:
                 db.commit()
         await asyncio.to_thread(_run)
 
-    async def load(self, session_id: str):
+    async def load(self, session_id: str, *, tail: int | None = None):
+        """加载会话（含历史消息）。
+
+        ``tail``：只取最近 N 条消息（§5.2）。
+
+        为什么需要：这是每轮 stream 前重建 context 的热路径，此前
+        **完全无 limit** —— 一个聊了 500 轮、每轮带工具调用的大会话
+        每次运行都要把整段历史从 DB 搬进内存再喂给压缩器。
+        索引 `ix_agent_messages_session_ord` 一直存在，但没人用它做分页。
+
+        取最近 N 条（而不是最前 N 条）：对话的连续性靠**近期**上下文，
+        且压缩器本来就只保留最近若干轮。同时始终保留最早的一条 system
+        与首条 user（见下），避免摘要/开场指令丢失。
+        """
         from app.services.agent.native.types import AgentSession
         from app.services.agent.native.types import BaseMessage as Message
 
@@ -503,11 +516,32 @@ class DatabaseAgentStorage:
                 session.last_latency_ms = row.last_latency_ms
                 session.last_llm_calls = row.last_llm_calls
 
-                messages = db.scalars(
-                    select(AgentMessageModel)
-                    .where(AgentMessageModel.session_id == session_id)
-                    .order_by(AgentMessageModel.id.asc())
-                ).all()
+                if tail is None or tail <= 0:
+                    messages = db.scalars(
+                        select(AgentMessageModel)
+                        .where(AgentMessageModel.session_id == session_id)
+                        .order_by(AgentMessageModel.id.asc())
+                    ).all()
+                else:
+                    # 最近 tail 条（倒序取再翻回正序）
+                    recent = db.scalars(
+                        select(AgentMessageModel)
+                        .where(AgentMessageModel.session_id == session_id)
+                        .order_by(AgentMessageModel.id.desc())
+                        .limit(tail)
+                    ).all()
+                    recent = list(reversed(recent))
+                    # 始终保留最早的一条 system（开场指令）与首条 user
+                    # （用户最初的诉求）—— 压缩摘要可能引用它们。
+                    head = db.scalars(
+                        select(AgentMessageModel)
+                        .where(AgentMessageModel.session_id == session_id)
+                        .order_by(AgentMessageModel.id.asc())
+                        .limit(2)
+                    ).all()
+                    recent_ids = {m.id for m in recent}
+                    missing = [m for m in head if m.id not in recent_ids]
+                    messages = missing + recent
                 for message in messages:
                     parsed = _message_from_row(message, Message)
                     if parsed is None:
@@ -622,22 +656,48 @@ class DatabaseAgentStorage:
                     else:
                         pending.append(row.session_id)
                 if pending:
-                    first_messages = db.execute(
+                    # 每会话只取**首条 user 消息**（§5.2）。
+                    #
+                    # 旧实现：`WHERE session_id IN (pending)` 全局排序后
+                    # `.limit(2000)` —— 无 role 过滤、无会话分组。50 个会话 ×
+                    # 100 条消息就超过 2000 行，排在后面的会话**永远拿不到标题**
+                    # （回退成智能体名）。而且每行都要把完整 message_json blob
+                    # 搬进 Python 再 json.loads，只为读第一句用户输入。
+                    #
+                    # 现在：窗口函数按 session 分区、取序号 1，只返回每会话
+                    # 一行；同时优先读结构化列 `content_text`，只有它为 NULL
+                    # 的旧行才回退 `message_json`。
+                    row_number = (
+                        func.row_number()
+                        .over(
+                            partition_by=AgentMessageModel.session_id,
+                            order_by=(
+                                AgentMessageModel.created_at.asc(),
+                                AgentMessageModel.id.asc(),
+                            ),
+                        )
+                        .label("rn")
+                    )
+                    ranked = (
                         select(
-                            AgentMessageModel.session_id,
-                            AgentMessageModel.message_json,
+                            AgentMessageModel.session_id.label("sid"),
+                            AgentMessageModel.content_text.label("content_text"),
+                            AgentMessageModel.message_json.label("payload"),
+                            row_number,
                         )
                         .where(AgentMessageModel.session_id.in_(pending))
-                        .order_by(
-                            AgentMessageModel.created_at.asc(),
-                            AgentMessageModel.id.asc(),
-                        )
-                        .limit(2000)
+                        .where(AgentMessageModel.role == "user")
+                        .subquery()
+                    )
+                    first_messages = db.execute(
+                        select(ranked.c.sid, ranked.c.content_text, ranked.c.payload)
+                        .where(ranked.c.rn == 1)
                     ).all()
-                    for sid, payload in first_messages:
+                    for sid, content_text, payload in first_messages:
                         if sid in titles:
                             continue
-                        text = _first_user_text(payload)
+                        # 结构化列优先；旧行 content_text 为 NULL 才解析 blob
+                        text = (content_text or "").strip() or _first_user_text(payload)
                         if text:
                             titles[sid] = _clean_session_title(text)
 
@@ -670,8 +730,25 @@ class DatabaseAgentStorage:
                 try:
                     with self.session_factory() as db:
                         for msg in messages:
-                            # 阶段一双写：结构化列（可查询）+ message_json（灰度回退）。
-                            # 读路径在结构化列缺失时回退到 JSON，兼容迁移未覆盖的行。
+                            # 双写收敛（2026-12-04，§5.2）：**停止写 message_json**。
+                            #
+                            # 此前每条消息同时落 11 个结构化列 + 完整
+                            # `message_json` blob，存储翻倍。之所以不敢停写，
+                            # 是因为去重指纹只读 blob —— 一旦为 NULL，
+                            # `_loads(None, {})` 让所有指纹退化成同一个值，
+                            # 去重直接失效。
+                            #
+                            # 现在指纹已改为从结构化列
+                            # (role / tool_call_id / tool_calls_json / content_text)
+                            # 构造，blob 不再是任何逻辑的必要输入：
+                            # - 读路径：结构化列齐全直接用，只有 `role` 为空的老行
+                            #   才回退 blob（那些行是 0031 之前写的，本来就有 blob）
+                            # - `timestamp`：DB 行有 created_at，读路径从行上补回
+                            # - `AIMessage.usage`：读路径从不还原，usage 统计走
+                            #   `agent_usage_events` 表
+                            #
+                            # 所以新行写 NULL，老行的 blob 原样保留供回退。
+                            # drop 列的迁移留到确认线上无老行之后再做。
                             def _json_or_none(value):
                                 import json as _json
                                 return _json.dumps(value, ensure_ascii=False) if value else None
@@ -693,7 +770,8 @@ class DatabaseAgentStorage:
                                     reasoning_text=getattr(msg, "reasoning_content", None) or None,
                                     metadata_json=_json_or_none(getattr(msg, "metadata", None)),
                                     status=getattr(msg, "status", None),
-                                    message_json=msg.model_dump_json(exclude_none=True),
+                                    # 见上：新行不再写 blob（存储减半）
+                                    message_json=None,
                                 )
                             )
                         db.commit()
@@ -739,46 +817,54 @@ class DatabaseAgentStorage:
     async def load_message_signatures(self, session_id: str) -> list[str]:
         """按顺序返回已落库消息的指纹，供调用方对齐内存与 DB 的分界点。
 
-        指纹刻意只用「role + 工具调用 id + 正文长度」三样：既能区分
+        指纹刻意只用「role + 工具调用 id + 正文哈希」三样：既能区分
         assistant/tool 的不同轮次，又不会因为 JSON 序列化字段顺序或
         无关字段（如 reasoning）的增删而误判成不同消息。
+
+        **数据源（2026-12-04 修正）**：从结构化列
+        (role / tool_call_id / tool_calls_json / content_text) 构造，
+        不再读 ``message_json`` blob。此前指纹只读 message_json ——
+        一旦该列因任何原因为 NULL，`_loads(None,{})` 返回 `{}`，所有这类
+        行的指纹都退化成同一个值，去重直接失效。这也让 message_json
+        事实上无法下线（双写存储翻倍）。
         """
         def _run():
             with self.session_factory() as db:
                 rows = db.execute(
-                    select(AgentMessageModel.message_json)
+                    select(
+                        AgentMessageModel.role,
+                        AgentMessageModel.tool_call_id,
+                        AgentMessageModel.tool_calls_json,
+                        AgentMessageModel.content_text,
+                        AgentMessageModel.message_json,
+                    )
                     .where(AgentMessageModel.session_id == session_id)
                     .order_by(AgentMessageModel.created_at.asc(), AgentMessageModel.id.asc())
                 ).all()
-            return [message_signature(_loads(row[0], {})) for row in rows]
+            signatures: list[str] = []
+            for row in rows:
+                role, tool_call_id, tool_calls_json, content_text, message_json = row
+                # 结构化列全空（历史行只写了 message_json）时回退到 JSON，
+                # 保证 0031 之前的老库去重不回归。
+                if not role and not content_text:
+                    signatures.append(message_signature(_loads(message_json, {})) if message_json else "?")
+                    continue
+                try:
+                    calls = json.loads(tool_calls_json) if tool_calls_json else []
+                except (ValueError, TypeError):
+                    calls = []
+                signatures.append(message_signature({
+                    "role": role,
+                    "tool_call_id": tool_call_id,
+                    "tool_calls": calls,
+                    "content": content_text or "",
+                }))
+            return signatures
         return await asyncio.to_thread(_run)
 
-    async def assign_owner(self, session_id: str, user_id: int) -> None:
-        def _run():
-            with self.session_factory() as db:
-                row = db.get(AgentSessionModel, session_id)
-                if row is not None and row.user_id is None:
-                    row.user_id = user_id
-                    metadata = _loads(row.metadata_json, {})
-                    metadata["user_id"] = user_id
-                    row.metadata_json = _dumps(metadata)
-                    db.commit()
-        await asyncio.to_thread(_run)
-
-    async def assign_agent_profile(self, session_id: str, agent_profile_id: int | None) -> None:
-        if agent_profile_id is None:
-            return
-
-        def _run():
-            with self.session_factory() as db:
-                row = db.get(AgentSessionModel, session_id)
-                if row is not None and row.agent_profile_id is None:
-                    row.agent_profile_id = agent_profile_id
-                    metadata = _loads(row.metadata_json, {})
-                    metadata["agent_profile_id"] = agent_profile_id
-                    row.metadata_json = _dumps(metadata)
-                    db.commit()
-        await asyncio.to_thread(_run)
+    # `assign_owner` / `assign_agent_profile` 已删除（2026-12-04，§5.1）：
+    # 语义已合并进 `save_session_meta`（单事务完成 owner 绑定 + profile
+    # 绑定 + 元数据持久化），全仓零调用方。
 
     async def save_session_meta(
         self,

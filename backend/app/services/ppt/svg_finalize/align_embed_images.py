@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import os
 import re
 import sys
@@ -58,6 +59,8 @@ from xml.etree import ElementTree as ET
 from .crop_images import crop_image_to_size, get_crop_anchor, parse_preserve_aspect_ratio
 from .embed_images import _optimize_image_bytes, get_mime_type
 from .fix_image_aspect import calculate_fitted_dimensions
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover
     from PIL import Image as PILImage  # noqa: F401
@@ -105,36 +108,59 @@ def _resolve_image_path(href: str, svg_dir: Path) -> Path | None:
         return None
     decoded = unquote(href)
     if decoded.startswith(('http://', 'https://')):
-        # Download external image to temp file
-        import urllib.request
+        # SSRF 防护 + 超时 + 字节上限（10MB）
+        import hashlib
+
+        import httpx
+
+        # 门禁入口统一在 intranet_client（与图片工具 / 外部系统同一处）。
+        # 曾经误写成 `from app.services.intranet_policy import guard_url`，
+        # 该模块没有这个符号 → ImportError 被下面的 `except Exception` 吞掉，
+        # 结果所有网络图片在导出时静默丢失，SSRF 防护也一起失效。
+        from app.services.intranet_client import guard_url
+
         try:
-            # Determine file extension from URL or content type
-            ext = '.jpg'  # default
+            guard_url(decoded)
+        except PermissionError as exc:
+            logger.warning('image url blocked by intranet policy: %s (%s)', decoded, exc)
+            return None
+
+        try:
+            ext = '.jpg'
             for img_ext in ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg']:
                 if img_ext in decoded.lower():
                     ext = img_ext
                     break
 
-            # Create temp file in the SVG directory (so it persists during export)
             tmp_dir = svg_dir / '_tmp_images'
             tmp_dir.mkdir(exist_ok=True)
-            # Use hash of URL as filename
-            import hashlib
             url_hash = hashlib.md5(decoded.encode()).hexdigest()[:12]
             tmp_path = tmp_dir / f'{url_hash}{ext}'
 
             if not tmp_path.exists():
-                urllib.request.urlretrieve(decoded, str(tmp_path))
+                max_bytes = 10 * 1024 * 1024
+                with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+                    resp = client.get(decoded)
+                    resp.raise_for_status()
+                    if len(resp.content) > max_bytes:
+                        logger.warning('image exceeds size limit, skipped: %s', decoded)
+                        return None
+                    tmp_path.write_bytes(resp.content)
 
             return tmp_path
         except Exception:
+            # 下载失败要留痕：静默 return None 会让"导出丢图"无从排查。
+            logger.warning('image download failed, skipped: %s', decoded, exc_info=True)
             return None
     if decoded.startswith('file://'):
         return None
+    base_dir = svg_dir.resolve()
     if os.path.isabs(decoded):
-        candidate = Path(decoded)
+        candidate = Path(decoded).resolve()
     else:
-        candidate = (svg_dir / decoded).resolve()
+        candidate = (base_dir / decoded).resolve()
+    if not candidate.is_relative_to(base_dir):
+        return None
     return candidate if candidate.exists() else None
 
 

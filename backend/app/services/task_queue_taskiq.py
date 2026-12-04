@@ -50,13 +50,20 @@ QUEUE_NAME = "agenticos"
 def _queue_url() -> str:
     """队列 Redis 端点。
 
-    优先级：``ARQ_REDIS_URL``（沿用旧变量名，避免运维改两套配置）→ ``REDIS_URL``。
+    优先级：``TASK_QUEUE_REDIS_URL``（旧名 ``ARQ_REDIS_URL`` 仍作为别名接受，
+    见 `Settings.task_queue_redis_url`）→ ``REDIS_URL``。
     taskiq 原生支持 cluster，所以**不再拒绝多节点 URL** —— 这正是迁移目的。
     """
     from app.core.config import get_settings
 
     settings = get_settings()
-    url = (settings.arq_redis_url or "").strip() or (settings.redis_url or "").strip()
+    # 读规范名，回退到兼容属性 —— 后者覆盖「测试用 fake settings 只定义了
+    # 旧字段」以及「第三方代码/插件按旧名访问」两种情况。
+    url = (
+        getattr(settings, "task_queue_redis_url", "")
+        or getattr(settings, "arq_redis_url", "")
+        or ""
+    ).strip() or (settings.redis_url or "").strip()
     if not url:
         url = "redis://127.0.0.1:6379"
     return url

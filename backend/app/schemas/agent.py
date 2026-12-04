@@ -32,10 +32,6 @@ class AgentStreamRequest(BaseModel):
     published_slug: str | None = Field(
         default=None, max_length=64, description="Slug of a published agent profile (public access)."
     )
-    plan_mode: bool = Field(
-        default=False,
-        description="计划模式：只允许只读工具，产出可执行计划后再执行",
-    )
     approval_mode: str = Field(
         default="auto",
         pattern="^(ask|auto|full)$",

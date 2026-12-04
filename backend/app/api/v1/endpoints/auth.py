@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import bearer_scheme, get_current_user, get_db
 from app.core.config import Settings, get_settings
-from app.core.security import decode_access_token
+from app.core.security import TOKEN_TYP_PLATFORM, decode_access_token
 from app.db.models import UserModel
 from app.schemas.auth import (
     AuthLoginRequest,
@@ -504,12 +504,13 @@ def oidc_complete(
 
     这样前端只需要读 query 上的 token，不必为 SSO 单独写一套解析。
     """
-    from app.core.security import decode_access_token
 
     token = request.query_params.get("token", "")
     if not token:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing token")
-    payload = decode_access_token(token, secret=settings.auth_secret_key)
+    payload = decode_access_token(
+        token, secret=settings.auth_secret_key, expected_typ=TOKEN_TYP_PLATFORM
+    )
     if payload is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     try:
@@ -572,6 +573,7 @@ async def send_code(
 @router.post("/login-code", response_model=AuthResponse)
 def login_with_code(
     request: LoginWithCodeRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
@@ -582,7 +584,10 @@ def login_with_code(
         return AuthService(db, settings).login_with_code(
             email=request.email,
             code=request.code,
+            client_ip=http_request.client.host if http_request.client else None,
         )
+    except AuthRateLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 
@@ -590,6 +595,7 @@ def login_with_code(
 @router.post("/register-code", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 async def register_with_code(
     request: RegisterWithCodeRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
@@ -605,11 +611,14 @@ async def register_with_code(
             name=request.name,
             password=request.password,
             code=request.code,
+            client_ip=http_request.client.host if http_request.client else None,
         )
         # 发送欢迎邮件（异步，不阻塞响应）
         from app.services.notification_service import send_welcome_email
         frontend_base = settings.get_cors_allow_origins()[0] if settings.get_cors_allow_origins() else ""
         asyncio.create_task(send_welcome_email(request.email, request.name, frontend_base))
         return result
+    except AuthRateLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

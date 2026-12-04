@@ -37,7 +37,7 @@ def list_systems(
     admin: UserModel = Depends(require_perm("provider:manage")),
     db: Session = Depends(get_db),
 ):
-    return ExternalSystemListResponse(items=ExternalSystemService(db).list_systems())
+    return ExternalSystemListResponse(items=ExternalSystemService(db).list_systems(user_id=admin.id))
 
 
 @admin_router.post("", response_model=ExternalSystemResponse, status_code=status.HTTP_201_CREATED)
@@ -265,7 +265,9 @@ def list_integrations(
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return ExternalSystemListResponse(items=ExternalSystemService(db).list_published_systems(user_id=user.id))
+    return ExternalSystemListResponse(
+        items=ExternalSystemService(db).list_published_systems(user_id=user.id)
+    )
 
 
 @router.get("/{system_id}", response_model=ExternalSystemResponse)
@@ -278,6 +280,8 @@ def get_integration(
         svc = ExternalSystemService(db)
         sys = svc.get_system(system_id)
         if not sys.get("published"):
+            raise HTTPException(status_code=404, detail="集成不存在")
+        if sys.get("visibility") == "private" and sys.get("created_by") != user.id:
             raise HTTPException(status_code=404, detail="集成不存在")
         return sys
     except KeyError:

@@ -50,12 +50,21 @@ async def request_decision(
     event.setdefault("type", "user_decision")
     event.setdefault("status", "pending")
 
+    # 超时读统一配置 HITL_TIMEOUT_SECONDS（此前硬编码 300s，配置项形同虚设）。
+    if timeout_seconds is None:
+        try:
+            from app.core.config import get_settings
+
+            timeout_seconds = float(get_settings().hitl_timeout_seconds)
+        except Exception:  # noqa: BLE001 —— 配置读取失败退回常量
+            timeout_seconds = DECISION_TIMEOUT_SECONDS
+
     try:
         result = await broker.request(
             session_id,
             InteractionKind.DECISION,
             event,
-            timeout_seconds=timeout_seconds or DECISION_TIMEOUT_SECONDS,
+            timeout_seconds=timeout_seconds,
             interaction_id=decision_id,
         )
     except InteractionTimeout:

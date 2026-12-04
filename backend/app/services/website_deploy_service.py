@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +39,32 @@ def _public_url(short_code: str | None, project_slug: str, *, private: bool) -> 
     return f"/api/v1/website/site/{project_slug}/" if private else f"/sites/{project_slug}/"
 
 
+def _infer_title_from_dist(dist_path: Path) -> str | None:
+    """没填作品名时，用站点自身 <title> 兜底（比会话标题"继续"有意义得多）。
+
+    通用模板标题（Vite App / My Website 等）视为无意义，返回 None 继续回退。
+    """
+    try:
+        index = dist_path / "index.html"
+        if not index.is_file():
+            return None
+        html = index.read_text(encoding="utf-8", errors="ignore")[:20000]
+    except OSError:
+        return None
+    match = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+    if not match:
+        return None
+    title = re.sub(r"\s+", " ", match.group(1)).strip()
+    if not title:
+        return None
+    if title.lower() in {
+        "vite app", "vue app", "react app", "my website", "document",
+        "untitled", "home", "vite + vue", "vite + react",
+    }:
+        return None
+    return title[:200]
+
+
 def _self_port() -> int:
     """本机后端端口：封面截图要从容器/进程内部访问自己。"""
     try:
@@ -55,9 +82,101 @@ def _self_port() -> int:
     return 8000
 
 
+#: 封面自愈：本进程内已尝试过截图的 slug。
+#: 失败不反复重试（避免每次打开作品库都拉起 Chromium），进程重启后再试一次。
+_cover_attempted: set[str] = set()
+
+
+def _schedule_missing_cover(row, token: str | None = None) -> None:
+    """已部署但缺封面的站点：后台补截一次。
+
+    部署时的截图任务是 fire-and-forget —— 进程重启 / 截图失败都会永久丢封面
+    （线上实测：所有历史站点 cover_path 为空，作品库全是通用占位图）。
+    打开作品库时顺手自愈：没有封面文件的 deployed 站点补截一次。
+    """
+    slug = getattr(row, "project_slug", "") or ""
+    if not slug or slug in _cover_attempted:
+        return
+    try:
+        # 测试环境不拉起 Chromium：作品库端点会被大量测试调用，
+        # 每次自愈都起浏览器会把测试拖慢且无意义。
+        from app.core.config import get_settings
+
+        if (get_settings().environment or "").strip().lower() == "test":
+            return
+
+        from app.services.website_cover_service import _has_cover, capture_and_store
+
+        if _has_cover(slug):
+            return
+        visibility = getattr(row, "visibility", None) or "private"
+        if visibility == "public":
+            url = f"http://127.0.0.1:{_self_port()}/sites/{slug}/"
+        else:
+            token = token or getattr(row, "access_token", None) or ""
+            if not token:
+                return
+            url = f"http://127.0.0.1:{_self_port()}/api/v1/website/site/{slug}/?t={token}"
+
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        _cover_attempted.add(slug)
+        loop.create_task(capture_and_store(slug, url))
+    except RuntimeError:
+        # 同步上下文（脚本/测试）没有事件循环：不标记，留给下次请求
+        pass
+    except Exception:  # noqa: BLE001 —— 自愈失败不影响作品库
+        pass
+
+
 class WebsiteDeployService:
     def __init__(self, session_factory=create_db_session) -> None:
         self.session_factory = session_factory
+
+    @staticmethod
+    def self_heal_stuck_deploys() -> int:
+        """启动时自愈：把卡在 approved/publishing 的部署重新执行或标 failed。
+
+        进程在 decide() 写状态之后、真正发布之前被杀，会留下永久半状态
+        （status=approved 但 deploy_url 为空，decide() 只接受 pending，
+        没有任何重试入口）。这里扫描并重试；源产物已不存在的直接标 failed。
+        """
+        try:
+            from app.db.session import create_db_session
+
+            svc = WebsiteDeployService()
+            with create_db_session() as db:
+                stuck = db.scalars(
+                    select(WebsiteDeployModel).where(
+                        WebsiteDeployModel.status.in_(("approved", "publishing"))
+                    )
+                ).all()
+                targets = [str(row.id) for row in stuck]
+            handled = 0
+            for deploy_id in targets:
+                try:
+                    with svc.session_factory() as db:
+                        row = db.get(WebsiteDeployModel, deploy_id)
+                        if row is None or row.status not in ("approved", "publishing"):
+                            continue
+                        svc._execute_deploy(row)
+                        db.commit()
+                    handled += 1
+                except Exception:  # noqa: BLE001 —— 单条失败不阻断启动
+                    _logger.exception("self-heal deploy failed: id=%s", deploy_id)
+                    with svc.session_factory() as db:
+                        row = db.get(WebsiteDeployModel, deploy_id)
+                        if row is not None and row.status in ("approved", "publishing"):
+                            row.status = "failed"
+                            row.reason = "启动时自愈失败：源产物不可用，请重新提交部署"
+                            db.commit()
+            if handled:
+                _logger.info("website deploy self-heal: recovered %d stuck deploys", handled)
+            return handled
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("website deploy self-heal skipped: %s", exc)
+            return 0
 
     def request_deploy(
         self,
@@ -78,7 +197,7 @@ class WebsiteDeployService:
         """
         if visibility not in ("public", "private"):
             raise ValueError("visibility 必须是 public 或 private")
-        # 纵深防御：slug 必须是单一目录名，挡掉 ../ 之类的路径穿越
+        # 纵深防御：slug 必须是单一目录名，挡掉 ../ 之类的路径穿越，且校验归属当前用户
         if (
             not project_slug
             or Path(project_slug).name != project_slug
@@ -86,9 +205,20 @@ class WebsiteDeployService:
         ):
             raise ValueError(f"非法的项目标识: {project_slug}")
 
+        from app.core.data_path import parse_dir_name
+
+        parsed_slug = parse_dir_name(project_slug)
+        if parsed_slug is not None and requested_by and parsed_slug[0] != int(requested_by):
+            raise PermissionError(f"无权部署他人网站项目: {project_slug}")
+
         dist_path = _WEBSITES_DIR / project_slug / "dist"
         if not dist_path.exists():
             raise FileNotFoundError(f"dist/ not found for project '{project_slug}'. Build the project first.")
+
+        # 作品名兜底：优先调用方传入，其次站点自身 <title>（AI 生成页面时写的
+        # 标题），最后才交给序列化层回退会话标题/目录名。
+        if not (title or "").strip():
+            title = _infer_title_from_dist(dist_path) or ""
 
         with self.session_factory() as db:
             # 已上线过的项目要重新部署：**必须重新审批**。
@@ -98,7 +228,7 @@ class WebsiteDeployService:
                 select(WebsiteDeployModel)
                 .where(
                     WebsiteDeployModel.project_slug == project_slug,
-                    WebsiteDeployModel.status.in_(("deployed", "approved")),
+                    WebsiteDeployModel.status.in_(("deployed", "approved", "publishing")),
                 )
                 .order_by(WebsiteDeployModel.updated_at.desc())
             ).all()
@@ -204,6 +334,13 @@ class WebsiteDeployService:
 
             if status == "approved":
                 try:
+                    # 标记 publishing：进程在 approve commit 之后、执行之前被杀，
+                    # 库里会永久停在 approved（detect_deploy 只接受 pending），
+                    # 没有任何重试入口。publishing 是显式中间态，配合启动
+                    # self_heal_stuck_deploys() 重新执行。
+                    deploy.status = "publishing"
+                    db.commit()
+                    db.refresh(deploy)
                     self._execute_deploy(deploy)
                     # _execute_deploy mutates status/deploy_url in memory; persist it
                     db.commit()
@@ -313,6 +450,12 @@ class WebsiteDeployService:
         staging_dir = Path(tempfile.mkdtemp(
             prefix=f".{target_dir.name}-staging-", dir=str(target_dir.parent)
         ))
+        # mkdtemp 默认 0700，而 nginx worker 以非 root 用户运行 —— 不放开权限
+        # 会出现「部署成功但访问 404/403」（线上实测：目录 drwx------）。
+        try:
+            os.chmod(staging_dir, 0o755)
+        except OSError:
+            pass
         try:
             for item in dist_path.iterdir():
                 dest = staging_dir / item.name
@@ -320,6 +463,31 @@ class WebsiteDeployService:
                     shutil.copytree(item, dest)
                 else:
                     shutil.copy2(item, dest)
+
+            # 应用化 SDK 落到站点自己的 dist/sdk/agenticos.js：
+            # 生成站点常用相对路径 ./sdk/agenticos.js 动态注入（避免 Vite 构建
+            # 解析根相对路径失败）。这里写**真实 SDK**，覆盖构建期的占位文件。
+            try:
+                from app.api.v1.endpoints.app_platform import _SDK_JS
+
+                sdk_dir = staging_dir / "sdk"
+                sdk_dir.mkdir(parents=True, exist_ok=True)
+                (sdk_dir / "agenticos.js").write_text(_SDK_JS, encoding="utf-8")
+            except Exception:  # noqa: BLE001 —— SDK 写入失败不阻断部署
+                _logger.warning("写入站点 SDK 失败: slug=%s", deploy.project_slug, exc_info=True)
+
+            # 递归补齐读权限（nginx 需要 r-x/r--；copy 会保留源文件权限，
+            # 某些构建产物可能带 0600）
+            for root, dirs, files in os.walk(staging_dir):
+                try:
+                    os.chmod(root, 0o755)
+                except OSError:
+                    pass
+                for name in files:
+                    try:
+                        os.chmod(os.path.join(root, name), 0o644)
+                    except OSError:
+                        pass
 
             # 旧目录先改名让路（同盘 rename 原子）；若替换失败立即回滚。
             backup_dir = None
@@ -395,7 +563,7 @@ class WebsiteDeployService:
         import time as _time
 
         from app.core.config import get_settings
-        from app.core.security import create_access_token
+        from app.core.security import TOKEN_TYP_WEBSITE_PRIVATE, create_access_token
 
         settings = get_settings()
         return create_access_token(
@@ -404,6 +572,7 @@ class WebsiteDeployService:
              "iat": int(_time.time())},
             secret=settings.auth_secret_key,
             expires_in_seconds=days * 86400,
+            token_typ=TOKEN_TYP_WEBSITE_PRIVATE,
         )
 
     def reset_access_token(self, deploy_id: int, requested_by: int, is_admin: bool) -> dict[str, Any] | None:
@@ -468,6 +637,10 @@ class WebsiteDeployService:
                     if row.short_code
                     else f"/api/v1/website/site/{row.project_slug}/?t={token}"
                 )
+            else:
+                token = None
+            # 缺封面的已部署站点：后台补截（历史数据自愈）
+            _schedule_missing_cover(row, token=token)
             items.append(item)
         return items
 

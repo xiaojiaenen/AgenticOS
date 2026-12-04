@@ -173,18 +173,34 @@ def register_image_gen_tools(registry: ToolRegistry) -> None:
                 ext = (file_type.lower() or "jpg")
             target = out_dir / f"{stem}.{ext}"
             try:
-                async with httpx.AsyncClient(verify=False, timeout=120) as dl:
-                    r = await dl.get(file_url, headers={"User-Agent": "Mozilla/5.0"})
-                if r.status_code != 200:
-                    return f"图片下载失败（HTTP {r.status_code}）。URL：{file_url}"
-                target.write_bytes(r.content)
+                # 这个 URL 来自上游响应体，属于**不可信输入**：
+                # - 必须过 SSRF 门禁（内网地址 / 元数据端点一律拒绝）
+                # - 必须校验 TLS（曾经写成 verify=False）
+                # - 必须流式落盘并设上限（曾经整体读进内存）
+                from app.services.intranet_client import guard_url
+
+                guard_url(file_url)
+                max_bytes = 20 * 1024 * 1024
+                written = 0
+                async with httpx.AsyncClient(verify=True, timeout=120, follow_redirects=False) as dl:
+                    async with dl.stream("GET", file_url, headers={"User-Agent": "Mozilla/5.0"}) as r:
+                        if r.status_code != 200:
+                            return f"图片下载失败（HTTP {r.status_code}）。URL：{file_url}"
+                        with target.open("wb") as fh:
+                            async for chunk in r.aiter_bytes():
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    fh.close()
+                                    target.unlink(missing_ok=True)
+                                    return f"图片超过 20MB 上限，已放弃下载。URL：{file_url}"
+                                fh.write(chunk)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("图片下载失败", exc_info=True)
                 return f"图片下载失败：{type(exc).__name__}: {exc}"
             rel = f"outputs/{target.name}"
             return (
                 f"图片已生成并保存到工作区：{rel}\n"
-                f"尺寸 {size_value}，模型 {endpoint.model}，{len(r.content) // 1024} KB。\n"
+                f"尺寸 {size_value}，模型 {endpoint.model}，{written // 1024} KB。\n"
                 "可以直接在 PPT / SVG 里引用这个相对路径。"
             )
 

@@ -64,7 +64,8 @@ async def health_components() -> dict[str, object]:
     settings = get_settings()
     components["config"] = {
         "ok": True,
-        "agent_engine": settings.agent_engine,
+        # `agent_engine` 已删除（2026-12-04）：langgraph 是唯一引擎，
+        # 上报一个恒定值没有诊断价值。
         "sandbox_backend": resolve_backend(),
         "otel_enabled": settings.otel_enabled,
         "version": settings.app_version,

@@ -988,6 +988,30 @@ async def discover_provider_models(
                     sorted(disappearing), cleared_roles,
                 )
 
+        # 主模型下架同样要处理：只清 roles 不清主模型的话，界面仍显示旧名字、
+        # 每次对话都 404「模型不存在」，却没人知道是上次同步造成的。
+        # 自动切换到目录里第一个文本生成模型；目录为空则留空让管理员显式指定。
+        primary_replaced: str | None = None
+        old_primary = (row.model or "").strip()
+        if old_primary in disappearing and models:
+            replacement = next(
+                (
+                    str(m.get("model_name") or "").strip()
+                    for m in models
+                    if m.get("task_type") == "text-generation"
+                    and str(m.get("model_name") or "").strip()
+                ),
+                "",
+            )
+            provider_spec.update_provider(
+                db, row, fields={"model": replacement or ""}
+            )
+            primary_replaced = old_primary
+            logger.info(
+                "同步对齐：主模型 %s 已下架，切换为 %s",
+                old_primary, replacement or "（空，待指定）",
+            )
+
         db.commit()
 
     _audit(
@@ -1000,6 +1024,7 @@ async def discover_provider_models(
             "updated": updated,
             "removed": removed,
             "cleared_roles": cleared_roles,
+            "primary_replaced": primary_replaced,
             "persist": persist,
             "message": (meta.get("message") or "")[:200],
         },
@@ -1013,6 +1038,8 @@ async def discover_provider_models(
         "removed": removed,
         # 因模型下架而被清空的用途绑定，前端据此提示用户
         "cleared_roles": cleared_roles,
+        # 主模型已下架时被自动替换掉的旧名字（前端提示用户改用新模型）
+        "primary_replaced": primary_replaced,
     }
 
 

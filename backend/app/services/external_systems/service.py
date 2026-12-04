@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from sqlalchemy.orm import Session
 
 from app.core.encryption import decrypt_safe, encrypt
@@ -62,20 +62,37 @@ class ExternalSystemService:
 
     # ── systems ──
 
-    def list_systems(self) -> list[dict]:
-        systems = list(self.db.execute(select(ExternalSystemModel)).scalars().all())
+    def list_systems(self, user_id: int | None = None) -> list[dict]:
+        stmt = select(ExternalSystemModel)
+        if user_id is not None:
+            # private 只有创建者可见；public 所有有后台权限者可见
+            stmt = stmt.where(
+                or_(
+                    ExternalSystemModel.visibility != "private",
+                    ExternalSystemModel.created_by == user_id,
+                )
+            )
+        systems = list(self.db.execute(stmt).scalars().all())
         counts: dict[int, int] = {}
         for row in self.db.execute(select(ExternalApiModel.system_id, ExternalApiModel.id)).all():
             counts[row[0]] = counts.get(row[0], 0) + 1
         return [_serialize_system(s, counts.get(s.id, 0)) for s in systems]
 
-    def list_published_systems(self, user_id: int | None = None) -> list[dict]:
+    def list_published_systems(self, user_id: int | None = None, *, allow_private: bool = False) -> list[dict]:
         from app.db.models import UserInstalledAgentModel, AgentProfileExternalSystemModel
 
         conditions = [
             ExternalSystemModel.published.is_(True),
             ExternalSystemModel.enabled.is_(True),
         ]
+        # private 只对创建者本人可见；public 对所有人可见（都仍需绑定智能体）
+        if user_id is not None:
+            conditions.append(
+                or_(
+                    ExternalSystemModel.visibility != "private",
+                    ExternalSystemModel.created_by == user_id,
+                )
+            )
 
         if user_id is not None:
             # 只显示用户安装的智能体关联的集成
@@ -148,6 +165,7 @@ class ExternalSystemService:
             advanced_auth_json=json.dumps(data.advanced_auth) if data.advanced_auth else "{}",
             default_credential_data_encrypted=encrypt(json.dumps(data.default_credential_data)) if data.default_credential_data else None,
             created_by=user_id,
+            visibility=getattr(data, "visibility", "public") or "public",
         )
         self.db.add(sys)
         self.db.commit()
@@ -205,6 +223,8 @@ class ExternalSystemService:
             sys.login_inject_header_name = data.login_inject_header_name
         if data.published is not None:
             sys.published = data.published
+        if data.visibility is not None:
+            sys.visibility = data.visibility
         if data.headers is not None:
             sys.headers_json = json.dumps(data.headers)
         if data.advanced_auth is not None:
@@ -241,7 +261,8 @@ class ExternalSystemService:
         self.db.query(AgentProfileExternalSystemModel).filter(
             AgentProfileExternalSystemModel.system_id == system_id
         ).delete()
-        self.db.delete(sys)
+        from app.services.soft_delete import soft_delete
+        soft_delete(sys, self.db)
         self.db.commit()
 
     # ── APIs ──
@@ -363,8 +384,8 @@ class ExternalSystemService:
         api = self.db.get(ExternalApiModel, api_id)
         if not api:
             raise KeyError(f"External API {api_id} not found")
-        self.db.query(ExternalApiParamModel).filter(ExternalApiParamModel.api_id == api_id).delete()
-        self.db.delete(api)
+        from app.services.soft_delete import soft_delete
+        soft_delete(api, self.db)
         self.db.commit()
 
     # ── test call ──
@@ -503,6 +524,7 @@ class ExternalSystemService:
             user_id=user_id, system_id=system_id
         ).first()
         if cred:
+            # 凭据行是连接态而非业务数据：断开即物理删，允许同系统重新连接。
             self.db.delete(cred)
             self.db.commit()
 

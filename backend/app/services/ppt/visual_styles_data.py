@@ -62,7 +62,9 @@ VISUAL_STYLES: dict[str, dict] = {
         "texture": [
             "Strictly flat — no drop shadows, no elevation. Depth comes from rule weight and halftone texture, not material. Optional paper-grain / halftone `<pattern>` for a printed feel."
         ],
-        "paired_rendering": "screen-print` / `editorial",
+        # 曾写成 "screen-print` / `editorial"（带反引号的生成脚本脏值），
+        # 该字段是单个渲染风格 id，不是列表；取主值。
+        "paired_rendering": "screen-print",
         "illustration": "supportive",
         "illustration_note": ""
     },
@@ -248,7 +250,7 @@ VISUAL_STYLES: dict[str, dict] = {
         "texture": [
             "Flat — emptiness and brush weight carry depth, not shadow. Optional faint paper grain or low-opacity ink-bleed wash; no drop shadows."
         ],
-        "paired_rendering": "ink-notes` / `watercolor",
+        "paired_rendering": "ink-notes",
         "illustration": "supportive",
         "illustration_note": ""
     },

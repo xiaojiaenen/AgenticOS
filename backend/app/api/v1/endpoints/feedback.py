@@ -1,7 +1,7 @@
 """反馈广场端点（GitHub-Issue 式，仅登录用户可见）。
 
 用户路由 ``/feedback``：列表/详情/创建/投票/评论/统计/我的。
-管理路由 ``/admin/feedback``：状态流转/优先级/删除（require_admin + 审计）。
+管理路由 ``/admin/feedback``：状态流转/优先级/删除（require_perm + 审计）。
 """
 from __future__ import annotations
 

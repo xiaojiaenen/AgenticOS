@@ -19,10 +19,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.core.roles import is_admin_like
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_any_perm, require_perm
 from app.api.v1.endpoints.agent import _format_sse
 from app.core.config import get_settings
 from app.db.models import (
@@ -37,10 +37,26 @@ from app.db.session import create_db_session
 from app.schemas.agent import AgentStreamRequest
 from app.services.agent import AgentService, get_agent_service
 from app.services.agent_profile_service import AgentProfileService
+from app.services.permission_checker import has_permission
+from app.services.ownership import can_access_resource
 
 _logger = logging.getLogger("llmops.api")
 
 router = APIRouter()
+
+
+def _can_read_all_traces(db, user: UserModel) -> bool:
+    """是否能看**全量**运行追踪/标注：需 audit:stats（平台级行为分析）。
+
+    - ``audit:logs`` = 能看运行追踪（每个人的 trace 页都能看自己的）；
+    - ``audit:stats`` = 能看全站用户行为分析 → 才放行跨用户全量追踪。
+
+    开发者只授予 audit:logs：可进运行追踪页但只看自己的数据，符合
+    「开发者只看自己内容」的最小权限。
+    """
+    from app.services.permission_checker import has_permission
+
+    return has_permission(db, user, "audit:stats")
 
 
 # ────────────────────────── 运行追踪 ──────────────────────────
@@ -78,7 +94,7 @@ async def list_traces(
     with create_db_session() as db:
         stmt = select(AgentRunTraceModel).order_by(AgentRunTraceModel.started_at.desc())
         count_stmt = select(func.count(AgentRunTraceModel.id))
-        if not is_admin_like(current_user.role):
+        if not _can_read_all_traces(db, current_user):
             stmt = stmt.where(AgentRunTraceModel.user_id == current_user.id)
             count_stmt = count_stmt.where(AgentRunTraceModel.user_id == current_user.id)
         if session_id:
@@ -114,7 +130,7 @@ async def traces_trend(
             AgentRunTraceModel.tool_calls,
             AgentRunTraceModel.status,
         ).where(AgentRunTraceModel.started_at >= since)
-        if not is_admin_like(current_user.role):
+        if not _can_read_all_traces(db, current_user):
             stmt = stmt.where(AgentRunTraceModel.user_id == current_user.id)
         rows = db.execute(stmt).all()
 
@@ -146,9 +162,10 @@ async def traces_trend(
 async def get_trace(trace_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
     with create_db_session() as db:
         row = db.get(AgentRunTraceModel, trace_id)
+        can_read_all = _can_read_all_traces(db, current_user)
     if row is None:
         raise HTTPException(status_code=404, detail="trace not found")
-    if not is_admin_like(current_user.role) and row.user_id != current_user.id:
+    if not can_read_all and row.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="无权查看该追踪")
     data = _trace_summary(row)
     data["steps"] = json.loads(row.steps_json or "[]")
@@ -206,7 +223,7 @@ async def list_feedback(
             AgentMessageFeedbackModel.created_at.desc()
         )
         count_stmt = select(func.count(AgentMessageFeedbackModel.id))
-        if not is_admin_like(current_user.role):
+        if not _can_read_all_traces(db, current_user):
             stmt = stmt.where(AgentMessageFeedbackModel.user_id == current_user.id)
             count_stmt = count_stmt.where(AgentMessageFeedbackModel.user_id == current_user.id)
         if session_id:
@@ -238,18 +255,25 @@ async def list_feedback(
 def _load_profile_owned(profile_id: int, current_user: UserModel) -> AgentProfileModel:
     with create_db_session() as db:
         profile = db.get(AgentProfileModel, profile_id)
-    if profile is None:
-        raise HTTPException(status_code=404, detail="agent profile not found")
-    if not is_admin_like(current_user.role) and profile.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="无权管理该智能体")
-    return profile
+        if profile is None:
+            raise HTTPException(status_code=404, detail="agent profile not found")
+        # 统一归属判定（§8.7）：管理员可越过；无归属（owner_id=None）按
+        # 「私有资源归属丢失 → 拒绝」处理（allow_unowned=False）。
+        if not can_access_resource(
+            owner_id=profile.owner_id,
+            user_id=current_user.id,
+            is_admin=is_admin_like(current_user.role),
+            allow_unowned=False,
+        ):
+            raise HTTPException(status_code=403, detail="无权管理该智能体")
+        return profile
 
 
 @router.post("/agent/profiles/{profile_id}/versions/save", summary="保存当前配置为版本")
 async def save_version(
     profile_id: int,
     payload: dict[str, Any] | None = None,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create")),
 ) -> dict:
     _load_profile_owned(profile_id, current_user)
     version = AgentProfileService().save_profile_version(
@@ -263,13 +287,13 @@ async def save_version(
 
 
 @router.get("/agent/profiles/{profile_id}/versions", summary="版本列表")
-async def list_versions(profile_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
+async def list_versions(profile_id: int, current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create"))) -> dict:
     _load_profile_owned(profile_id, current_user)
     return {"items": AgentProfileService().list_profile_versions(profile_id)}
 
 
 @router.get("/agent/profiles/{profile_id}/versions/{version}", summary="版本详情")
-async def get_version(profile_id: int, version: int, current_user: UserModel = Depends(get_current_user)) -> dict:
+async def get_version(profile_id: int, version: int, current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create"))) -> dict:
     _load_profile_owned(profile_id, current_user)
     data = AgentProfileService().get_profile_version(profile_id, version)
     if data is None:
@@ -279,7 +303,7 @@ async def get_version(profile_id: int, version: int, current_user: UserModel = D
 
 @router.post("/agent/profiles/{profile_id}/versions/{version}/restore", summary="回滚到指定版本")
 async def restore_version(
-    profile_id: int, version: int, current_user: UserModel = Depends(get_current_user)
+    profile_id: int, version: int, current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create"))
 ) -> dict:
     _load_profile_owned(profile_id, current_user)
     ok = AgentProfileService().restore_profile_version(profile_id, version)
@@ -299,22 +323,71 @@ def _publish_config_of(profile: AgentProfileModel) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+# 发布配置的合法字段与边界。访客可见，所以要限制长度/数量，
+# 避免发布者塞入超长文案或几百个建议项撑爆公开页。
+_PUBLIC_THEMES = frozenset({"auto", "light", "dark"})
+
+
+def _normalize_publish_config(config: dict[str, Any], body: dict[str, Any], profile: AgentProfileModel) -> dict[str, Any]:
+    """把发布请求归一化进 config（原地修改并返回）。
+
+    决策（2026-12-04）：公开页**不做速率限流**，所以这里没有 rate_limit 字段。
+    唯一的用量闸是 daily_quota（发布者每日 token 上限）与平台全局额度取小。
+    """
+    config["title"] = str(body.get("title") or profile.name)[:60]
+    config["welcome"] = str(body.get("welcome") or "")[:500]
+
+    access_code = str(body.get("access_code") or "").strip()
+    if access_code:
+        config["access_code"] = access_code[:128]
+    elif "access_code" in body:  # 显式传空 = 清除访问码
+        config.pop("access_code", None)
+
+    # 建议追问：最多 6 条，每条 80 字
+    if "suggestions" in body:
+        raw = body.get("suggestions")
+        suggestions: list[str] = []
+        if isinstance(raw, list):
+            for item in raw[:6]:
+                text = str(item).strip()[:80]
+                if text:
+                    suggestions.append(text)
+        config["suggestions"] = suggestions
+
+    # 主题：auto/light/dark
+    if "theme" in body:
+        theme = str(body.get("theme") or "auto").strip().lower()
+        config["theme"] = theme if theme in _PUBLIC_THEMES else "auto"
+
+    # 允许访客上传附件
+    if "allow_upload" in body:
+        config["allow_upload"] = bool(body.get("allow_upload"))
+
+    # 是否显示平台品牌标识
+    if "show_branding" in body:
+        config["show_branding"] = bool(body.get("show_branding"))
+
+    # 每日 token 上限（可选；0/缺省 = 走平台全局额度）
+    if "daily_quota" in body:
+        try:
+            quota = int(body.get("daily_quota") or 0)
+        except (TypeError, ValueError):
+            quota = 0
+        config["daily_quota"] = max(0, min(quota, 100_000_000))
+
+    return config
+
+
 @router.post("/agent/profiles/{profile_id}/publish", summary="一键发布为独立应用")
 async def publish_profile(
     profile_id: int,
     payload: dict[str, Any] | None = None,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create")),
 ) -> dict:
     profile = _load_profile_owned(profile_id, current_user)
     config = _publish_config_of(profile)
     body = payload or {}
-    config["title"] = str(body.get("title") or profile.name)[:60]
-    config["welcome"] = str(body.get("welcome") or "")[:500]
-    access_code = str(body.get("access_code") or "").strip()
-    if access_code:
-        config["access_code"] = access_code
-    elif "access_code" in body:  # 显式传空 = 清除访问码
-        config.pop("access_code", None)
+    _normalize_publish_config(config, body, profile)
 
     with create_db_session() as db:
         row = db.get(AgentProfileModel, profile_id)
@@ -333,7 +406,7 @@ async def publish_profile(
 
 
 @router.delete("/agent/profiles/{profile_id}/publish", summary="下线已发布的应用")
-async def unpublish_profile(profile_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
+async def unpublish_profile(profile_id: int, current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create"))) -> dict:
     profile = _load_profile_owned(profile_id, current_user)
     with create_db_session() as db:
         row = db.get(AgentProfileModel, profile_id)
@@ -343,7 +416,7 @@ async def unpublish_profile(profile_id: int, current_user: UserModel = Depends(g
 
 
 @router.get("/agent/profiles/{profile_id}/publish", summary="查看发布状态")
-async def publish_status(profile_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
+async def publish_status(profile_id: int, current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create"))) -> dict:
     profile = _load_profile_owned(profile_id, current_user)
     config = _publish_config_of(profile)
     return {
@@ -354,8 +427,55 @@ async def publish_status(profile_id: int, current_user: UserModel = Depends(get_
             "title": config.get("title", profile.name),
             "welcome": config.get("welcome", ""),
             "has_access_code": bool(config.get("access_code")),
+            # 2.11 完整配置回显（前端编辑表单要用）
+            "suggestions": config.get("suggestions") or [],
+            "theme": config.get("theme") or "auto",
+            "allow_upload": bool(config.get("allow_upload", False)),
+            "show_branding": bool(config.get("show_branding", True)),
+            "daily_quota": int(config.get("daily_quota") or 0),
         },
     }
+
+
+@router.get("/admin/published-agents", summary="管理端：全部已公开智能体")
+async def admin_list_published_agents(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: UserModel = Depends(require_perm("agent:edit")),
+) -> dict:
+    """列出所有已发布为公开应用的智能体（决策 2.12）。
+
+    此前只有所有者能查自己的 publish_status，管理员看不到"哪些智能体被公开了"。
+    只返回管理需要的最小字段，不吐 system_prompt / 配置全文。
+    """
+    with create_db_session() as db:
+        rows = db.scalars(
+            select(AgentProfileModel)
+            .where(AgentProfileModel.published.is_(True))
+            .order_by(AgentProfileModel.id.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        total = db.scalar(
+            select(func.count()).select_from(AgentProfileModel).where(AgentProfileModel.published.is_(True))
+        )
+        items = []
+        for row in rows:
+            owner = db.get(UserModel, row.owner_id) if row.owner_id else None
+            cfg = _publish_config_of(row)
+            items.append({
+                "profile_id": row.id,
+                "name": row.name,
+                "slug": row.publish_slug,
+                "chat_url": f"/app/{row.publish_slug}" if row.publish_slug else None,
+                "owner_id": row.owner_id,
+                "owner_email": owner.email if owner else None,
+                "title": cfg.get("title") or row.name,
+                "require_code": bool(cfg.get("access_code")),
+                "enabled": bool(row.enabled),
+                "daily_quota": int(cfg.get("daily_quota") or 0),
+            })
+    return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset}
 
 
 # ────────────────────────── 公开访问（无需登录）──────────────────────────
@@ -375,6 +495,65 @@ def _published_agent_by_slug(slug: str) -> tuple[AgentProfileModel, dict[str, An
     return profile, _publish_config_of(profile)
 
 
+@router.get("/agent/profiles/{profile_id}/publish/stats", summary="发布者：公开应用用量统计")
+async def published_agent_stats(
+    profile_id: int,
+    days: int = Query(default=7, ge=1, le=90),
+    current_user: UserModel = Depends(require_any_perm("agent:edit", "agent:create")),
+) -> dict:
+    """公开应用的用量看板（Batch 7.5）。
+
+    只看自己的已发布智能体（_load_profile_owned 保证归属）。
+    统计口径：agent_usage_events 按 agent_profile_id 过滤（公开会话的 usage
+    已归属到该 profile），"对话数" 用 distinct session_id。
+    """
+    profile = _load_profile_owned(profile_id, current_user)
+    if not profile.published or not profile.publish_slug:
+        raise HTTPException(status_code=404, detail="该智能体尚未发布为公开应用")
+
+    from datetime import timedelta
+
+    from app.core.timezone import app_now
+    from app.db.models import AgentUsageEventModel
+
+    since = app_now() - timedelta(days=days)
+    with create_db_session() as db:
+        rows = db.execute(
+            select(
+                func.date(AgentUsageEventModel.created_at).label("day"),
+                func.count(AgentUsageEventModel.id).label("runs"),
+                func.count(func.distinct(AgentUsageEventModel.session_id)).label("conversations"),
+                func.coalesce(func.sum(AgentUsageEventModel.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(AgentUsageEventModel.output_tokens), 0).label("output_tokens"),
+            )
+            .where(
+                AgentUsageEventModel.agent_profile_id == profile_id,
+                AgentUsageEventModel.created_at >= since,
+            )
+            .group_by(func.date(AgentUsageEventModel.created_at))
+            .order_by(func.date(AgentUsageEventModel.created_at).asc())
+        ).all()
+        daily = [
+            {
+                "date": str(r.day),
+                "runs": int(r.runs),
+                "conversations": int(r.conversations),
+                "tokens": int(r.input_tokens or 0) + int(r.output_tokens or 0),
+            }
+            for r in rows
+        ]
+
+    return {
+        "profile_id": profile_id,
+        "slug": profile.publish_slug,
+        "days": days,
+        "runs": sum(d["runs"] for d in daily),
+        "conversations": sum(d["conversations"] for d in daily),
+        "tokens": sum(d["tokens"] for d in daily),
+        "daily": daily,
+    }
+
+
 @router.get("/public/agents/{slug}", summary="已发布应用信息（公开）")
 async def public_agent_info(slug: str) -> dict:
     profile, config = _published_agent_by_slug(slug)
@@ -383,6 +562,11 @@ async def public_agent_info(slug: str) -> dict:
         "avatar": profile.avatar,
         "welcome": config.get("welcome", ""),
         "require_code": bool(config.get("access_code")),
+        # 发布者配置（2.11）。只暴露访客需要的字段，不吐 profile 全文。
+        "suggestions": config.get("suggestions") or [],
+        "theme": config.get("theme") if config.get("theme") in _PUBLIC_THEMES else "auto",
+        "allow_upload": bool(config.get("allow_upload", False)),
+        "show_branding": bool(config.get("show_branding", True)),
     }
 
 
@@ -397,18 +581,64 @@ async def public_agent_chat(
     agent_service: AgentService = Depends(get_agent_service),
 ) -> StreamingResponse:
     profile, config = _published_agent_by_slug(slug)
-    access_code = config.get("access_code")
-    if access_code and str(payload.get("access_code") or "") != access_code:
+
+    from app.services.public_session import (
+        access_code_matches,
+        cap_max_steps,
+        check_public_quota,
+        issue_session_token,
+        resolve_session_from_token,
+    )
+
+    # 访问码：常量时间比较，避免时序侧信道。
+    # 决策（2026-12-04）：公开页**不做速率限流**，因此这里没有失败计数窗口。
+    if not access_code_matches(payload.get("access_code"), config.get("access_code")):
         raise HTTPException(status_code=403, detail="访问码错误")
 
-    request = AgentStreamRequest(
-        message=str(payload.get("message") or "").strip(),
-        session_id=payload.get("session_id") or None,
-        published_slug=slug,
-        max_steps=payload.get("max_steps"),
-    )
-    if not request.message:
+    message = str(payload.get("message") or "").strip()
+    if not message:
         raise HTTPException(status_code=422, detail="message 必填")
+
+    # ── 会话边界 ──────────────────────────────────────────────────────────
+    # 客户端**不能**直接指定 session_id：匿名调用者传他人会话 id 会载入对方的
+    # 全量历史、回传 metadata（含 user_email）、并把消息写进对方会话。
+    # 只接受本服务签发的 token（绑定 slug），换回服务端认可的 session_id。
+    incoming_token = str(payload.get("session_token") or "")
+    session_id = resolve_session_from_token(incoming_token, slug) if incoming_token else None
+    if incoming_token and session_id is None:
+        # token 非法/过期：当作新会话处理（不报错，避免用户卡死）
+        _logger.info("public chat: invalid session token, starting new session slug=%s", slug)
+    if session_id is None:
+        import uuid as _uuid
+
+        session_id = f"pub-{slug}-{_uuid.uuid4().hex}"
+    issued_token = issue_session_token(slug, session_id)
+
+    # ── 配额：归属发布者 ──────────────────────────────────────────────────
+    # 匿名访客不归属任何人；不计到发布者头上，公开入口就是一条"匿名、
+    # 无上限、烧平台额度"的管子。超限在 LLM 调用之前拒绝（零上游成本）。
+    owner_id = getattr(profile, "owner_id", None)
+    try:
+        app_daily_quota = int(config.get("daily_quota") or 0)
+    except (TypeError, ValueError):
+        app_daily_quota = 0
+    try:
+        await asyncio.to_thread(
+            check_public_quota,
+            owner_id,
+            profile_id=profile.id,
+            app_daily_quota=app_daily_quota,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    request = AgentStreamRequest(
+        message=message,
+        session_id=session_id,
+        published_slug=slug,
+        # 客户端可控的步数上限必须收敛到 profile / 全局上限之内
+        max_steps=cap_max_steps(payload.get("max_steps"), profile_max_steps=profile.max_steps),
+    )
 
     try:
         agent_service.ensure_ready()
@@ -416,12 +646,14 @@ async def public_agent_chat(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     async def event_stream():
+        # 先把会话 token 发给前端：后续请求带上它才能续上同一会话。
+        yield _format_sse("session", {"session_id": session_id, "session_token": issued_token})
         try:
             async for event in agent_service.stream_chat(request, None):
                 yield _format_sse(event["event"], event["data"])
         except Exception as exc:
             _logger.exception("public chat fatal error: slug=%s", slug)
-            yield _format_sse("error", {"message": str(exc), "session_id": request.session_id or "(new)"})
+            yield _format_sse("error", {"message": str(exc), "session_id": session_id})
 
     return StreamingResponse(
         event_stream(),
@@ -433,30 +665,62 @@ async def public_agent_chat(
 _WIDGET_TEMPLATE = """(function () {
   if (window.__agenticosAgentLoaded) return;
   window.__agenticosAgentLoaded = true;
+  var script = document.currentScript;
   var API = __API_BASE__;
   var SLUG = __SLUG__;
+  // 宿主可用 data-* 配置位置/主题/初始打开；默认值保持向后兼容。
+  var cfg = {
+    position: (script && script.getAttribute('data-position')) || 'right',
+    theme: (script && script.getAttribute('data-theme')) || 'auto',
+    brand: (script && script.getAttribute('data-brand')) || '#18181b',
+    open: (script && script.getAttribute('data-open')) === 'true'
+  };
+  var right = cfg.position === 'left' ? 'auto' : '24px';
+  var left = cfg.position === 'left' ? '24px' : 'auto';
   var style = document.createElement('style');
   style.textContent = [
-    '.agos-launcher{position:fixed;right:24px;bottom:24px;z-index:2147483000;width:56px;height:56px;',
-    'border-radius:50%;border:none;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,.2);',
-    'background:#0f172a;color:#fff;font-size:24px;line-height:56px;text-align:center;}',
-    '.agos-frame{position:fixed;right:24px;bottom:92px;z-index:2147483000;width:400px;height:600px;',
-    'max-height:80vh;max-width:calc(100vw - 32px);border:none;border-radius:16px;',
-    'box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;background:#fff;}',
-    '.agos-frame.agos-open{display:block;}'
+    '.agos-launcher{position:fixed;right:' + right + ';left:' + left + ';bottom:24px;z-index:2147483000;',
+    'width:56px;height:56px;border-radius:50%;border:none;cursor:pointer;',
+    'box-shadow:0 8px 24px rgba(0,0,0,.2);background:' + cfg.brand + ';',
+    'display:flex;align-items:center;justify-content:center;transition:transform .15s ease;}',
+    '.agos-launcher:hover{transform:translateY(-2px);}',
+    '.agos-launcher svg{width:24px;height:24px;fill:#fff;}',
+    '.agos-frame{position:fixed;right:' + right + ';left:' + left + ';bottom:92px;',
+    'z-index:2147483000;width:400px;height:600px;max-height:80vh;max-width:calc(100vw - 32px);',
+    'border:none;border-radius:16px;box-shadow:0 12px 40px rgba(0,0,0,.25);',
+    'display:none;background:#fff;}',
+    '.agos-frame.agos-open{display:block;}',
+    '@media (max-width:640px){.agos-frame{width:100vw;height:85vh;max-width:100vw;',
+    'right:0;left:0;bottom:0;border-radius:16px 16px 0 0;}}'
   ].join('');
   document.head.appendChild(style);
   var btn = document.createElement('button');
   btn.className = 'agos-launcher';
-  btn.textContent = '💬';
+  // 用 SVG 图标替代 emoji：跨平台一致，符合项目"克制装饰"的设计原则。
+  btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.5 2 2 6.1 2 11.2c0 1.6.4 3.1 1.2 4.5L2 21l5.3-1.1c1.4.7 3 1.1 4.7 1.1 5.5 0 10-4.1 10-9.2S17.5 2 12 2z"/></svg>';
   btn.setAttribute('aria-label', '打开智能助手');
   var frame = document.createElement('iframe');
   frame.className = 'agos-frame';
-  frame.src = API + '/app/' + SLUG + '?embed=1';
+  frame.title = '智能助手';
+  frame.src = API + '/app/' + SLUG + '?embed=1&theme=' + encodeURIComponent(cfg.theme);
+  // 安全：iframe 内容与宿主不同源（不给 allow-same-origin），
+  // 模型生成的页面读不到宿主的 localStorage / cookie。
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-downloads');
   frame.allow = 'clipboard-write';
-  btn.addEventListener('click', function () {
-    frame.classList.toggle('agos-open');
+  frame.referrerPolicy = 'no-referrer';
+  function toggle() {
+    var open = frame.classList.toggle('agos-open');
+    // 通知宿主页面（可选监听 agenticos:widget-toggle 事件）
+    try { window.dispatchEvent(new CustomEvent('agenticos:widget-toggle', { detail: { open: open } })); } catch (e) {}
+  }
+  btn.addEventListener('click', toggle);
+  // 公开页可通过 postMessage 请求关闭（例如"完成"按钮）
+  window.addEventListener('message', function (e) {
+    if (e.source === frame.contentWindow && e.data && e.data.type === 'agenticos:close') {
+      frame.classList.remove('agos-open');
+    }
   });
+  if (cfg.open) frame.classList.add('agos-open');
   document.body.appendChild(btn);
   document.body.appendChild(frame);
 })();
@@ -485,20 +749,30 @@ async def public_agent_widget(slug: str) -> PlainTextResponse:
 # ────────────────────────── 评测 ──────────────────────────
 
 
-def _load_dataset(dataset_id: int) -> EvalDatasetModel:
+def _load_dataset(dataset_id: int, *, current_user: UserModel | None = None) -> EvalDatasetModel:
+    """取评测数据集；传入 current_user 时同时校验归属。
+
+    历史坑：这些端点原本只 `get_current_user` 就放行，任何登录用户都能
+    删除/篡改他人的评测集与用例。现在普通用户只能操作自己创建的，
+    管理员（is_admin_like）可代管。
+    """
     with create_db_session() as db:
         row = db.get(EvalDatasetModel, dataset_id)
     if row is None:
         raise HTTPException(status_code=404, detail="dataset not found")
+    if current_user is not None:
+        if not is_admin_like(current_user.role) and row.created_by != current_user.id:
+            raise HTTPException(status_code=404, detail="dataset not found")
     return row
 
 
 @router.get("/agent/evals/datasets", summary="评测数据集列表")
 async def list_eval_datasets(current_user: UserModel = Depends(get_current_user)) -> dict:
     with create_db_session() as db:
-        rows = db.scalars(
-            select(EvalDatasetModel).order_by(EvalDatasetModel.created_at.desc())
-        ).all()
+        stmt = select(EvalDatasetModel).order_by(EvalDatasetModel.created_at.desc())
+        if not is_admin_like(current_user.role):
+            stmt = stmt.where(EvalDatasetModel.created_by == current_user.id)
+        rows = db.scalars(stmt).all()
         datasets = []
         for row in rows:
             cases = db.scalars(
@@ -535,7 +809,7 @@ async def create_eval_dataset(
 
 @router.delete("/agent/evals/datasets/{dataset_id}", summary="删除评测数据集（级联删除用例）")
 async def delete_eval_dataset(dataset_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
-    _load_dataset(dataset_id)
+    _load_dataset(dataset_id, current_user=current_user)
     with create_db_session() as db:
         db.execute(delete(EvalCaseModel).where(EvalCaseModel.dataset_id == dataset_id))
         db.execute(delete(EvalRunModel).where(EvalRunModel.dataset_id == dataset_id))
@@ -546,7 +820,7 @@ async def delete_eval_dataset(dataset_id: int, current_user: UserModel = Depends
 
 @router.get("/agent/evals/datasets/{dataset_id}", summary="数据集详情（含用例）")
 async def get_eval_dataset(dataset_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
-    row = _load_dataset(dataset_id)
+    row = _load_dataset(dataset_id, current_user=current_user)
     with create_db_session() as db:
         cases = db.scalars(
             select(EvalCaseModel).where(EvalCaseModel.dataset_id == dataset_id)
@@ -569,7 +843,7 @@ async def get_eval_dataset(dataset_id: int, current_user: UserModel = Depends(ge
 
 @router.post("/agent/evals/datasets/{dataset_id}/cases", summary="添加评测用例")
 async def add_eval_case(dataset_id: int, payload: dict[str, Any], current_user: UserModel = Depends(get_current_user)) -> dict:
-    _load_dataset(dataset_id)
+    _load_dataset(dataset_id, current_user=current_user)
     text = str(payload.get("input") or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="input 必填")
@@ -591,7 +865,16 @@ async def add_eval_case(dataset_id: int, payload: dict[str, Any], current_user: 
 @router.delete("/agent/evals/cases/{case_id}", summary="删除评测用例")
 async def delete_eval_case(case_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
     with create_db_session() as db:
-        db.execute(delete(EvalCaseModel).where(EvalCaseModel.id == case_id))
+        case = db.get(EvalCaseModel, case_id)
+        if case is None:
+            raise HTTPException(status_code=404, detail="case not found")
+        # 通过所属数据集校验归属，避免任意登录用户删除他人用例
+        dataset = db.get(EvalDatasetModel, case.dataset_id)
+        if dataset is None or (
+            not is_admin_like(current_user.role) and dataset.created_by != current_user.id
+        ):
+            raise HTTPException(status_code=404, detail="case not found")
+        db.delete(case)
         db.commit()
     return {"success": True}
 
@@ -735,11 +1018,10 @@ async def _execute_eval(run_id: int, dataset_id: int, profile_id: int, admin: Us
 async def start_eval_run(
     dataset_id: int,
     payload: dict[str, Any],
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_perm("audit:metrics")),
 ) -> dict:
-    if not is_admin_like(current_user.role):
-        raise HTTPException(status_code=403, detail="仅管理员可执行评测")
-    _load_dataset(dataset_id)
+    # 评测执行是质量指标操作：走权限点 audit:metrics，前后端口径一致。
+    _load_dataset(dataset_id, current_user=current_user)
     profile_id = int(payload.get("profile_id") or 0)
     with create_db_session() as db:
         if db.get(AgentProfileModel, profile_id) is None:
@@ -766,9 +1048,10 @@ async def list_eval_runs(
     limit: int = Query(default=30, ge=1, le=100),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict:
-    if not is_admin_like(current_user.role):
-        raise HTTPException(status_code=403, detail="仅管理员")
+    # 评测运行列表：用权限点判定，不再硬编码角色（最小权限 + 矩阵一致）
     with create_db_session() as db:
+        if not has_permission(db, current_user, "audit:metrics"):
+            raise HTTPException(status_code=403, detail="缺少权限：audit:metrics")
         stmt = select(EvalRunModel).order_by(EvalRunModel.created_at.desc()).limit(limit)
         if dataset_id:
             stmt = stmt.where(EvalRunModel.dataset_id == dataset_id)
@@ -793,9 +1076,9 @@ async def list_eval_runs(
 
 @router.get("/agent/evals/runs/{run_id}", summary="评测运行详情（含每用例结果）")
 async def get_eval_run(run_id: int, current_user: UserModel = Depends(get_current_user)) -> dict:
-    if not is_admin_like(current_user.role):
-        raise HTTPException(status_code=403, detail="仅管理员")
     with create_db_session() as db:
+        if not has_permission(db, current_user, "audit:metrics"):
+            raise HTTPException(status_code=403, detail="缺少权限：audit:metrics")
         run = db.get(EvalRunModel, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")

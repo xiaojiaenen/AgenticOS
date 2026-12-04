@@ -1289,9 +1289,25 @@ def seed_preset_external_systems() -> None:
                         api.description = api_def.get("description", "")
                         api.display_name = api_def["display_name"]
                         api.requires_approval = api_def["method"] in ("POST", "PUT", "DELETE", "PATCH")
-                        # 删除旧参数，重建
-                        db.query(ExternalApiParamModel).filter(ExternalApiParamModel.api_id == api.id).delete()
+                        # **不再「删光重建」**（2026-12-04，§5.1）。
+                        #
+                        # 旧逻辑每次启动都把该 API 的参数整批删除再按预设重建 ——
+                        # 管理员在后台手动加的参数、改过的 default_value /
+                        # required / description 每次重启都被静默抹回预设值。
+                        # 这是"幂等 seed"最危险的一种：看起来幂等，实际是
+                        # "每次启动覆盖用户配置"。
+                        #
+                        # 现在只做**补缺**：预设里有、库里没有的参数才插入；
+                        # 已存在的参数一律不动（管理员改过的值保留）。
+                        existing_names = {
+                            row.name
+                            for row in db.query(ExternalApiParamModel)
+                            .filter(ExternalApiParamModel.api_id == api.id)
+                            .all()
+                        }
                         for p in api_def.get("params", []):
+                            if p["name"] in existing_names:
+                                continue
                             db.add(ExternalApiParamModel(
                                 api_id=api.id,
                                 name=p["name"],

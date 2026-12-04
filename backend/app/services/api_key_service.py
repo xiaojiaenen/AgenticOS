@@ -12,6 +12,7 @@ from sqlalchemy import select
 from app.core.timezone import app_now
 from app.db.models import ApiKeyModel, UserModel
 from app.db.session import create_db_session
+from app.services.soft_delete import active_only, soft_delete
 
 logger = logging.getLogger("agenticos.apikey")
 
@@ -59,7 +60,7 @@ def create_api_key(user_id: int, name: str = "default") -> dict[str, Any]:
 
 def list_api_keys(user_id: int, *, is_admin: bool = False) -> list[dict[str, Any]]:
     with create_db_session() as db:
-        stmt = select(ApiKeyModel)
+        stmt = active_only(select(ApiKeyModel), ApiKeyModel)
         if not is_admin:
             stmt = stmt.where(ApiKeyModel.user_id == user_id)
         rows = db.scalars(stmt.order_by(ApiKeyModel.created_at.desc())).all()
@@ -83,11 +84,18 @@ def list_api_keys(user_id: int, *, is_admin: bool = False) -> list[dict[str, Any
 def revoke_api_key(user_id: int, key_id: int, *, is_admin: bool = False) -> bool:
     with create_db_session() as db:
         row = db.get(ApiKeyModel, key_id)
-        if row is None:
+        if row is None or row.deleted_at is not None:
             return False
         if not is_admin and row.user_id != user_id:
             return False
-        db.delete(row)
+        # 软删 + 释放 key_hash 唯一键（吊销后同 hash 不可重建；hash 本身随机，
+        # 但保留唯一约束完整性）。disabled 一并置 False，双保险。
+        old_hash = row.key_hash
+        soft_delete(
+            row, db, actor_id=user_id,
+            scramble_unique={"key_hash": lambda: f"{old_hash}-revoked-{secrets.token_hex(4)}"},
+        )
+        row.enabled = False
         db.commit()
         return True
 
@@ -95,7 +103,7 @@ def revoke_api_key(user_id: int, key_id: int, *, is_admin: bool = False) -> bool
 def set_api_key_enabled(user_id: int, key_id: int, enabled: bool, *, is_admin: bool = False) -> dict[str, Any] | None:
     with create_db_session() as db:
         row = db.get(ApiKeyModel, key_id)
-        if row is None or (not is_admin and row.user_id != user_id):
+        if row is None or row.deleted_at is not None or (not is_admin and row.user_id != user_id):
             return None
         row.enabled = enabled
         row.updated_at = app_now()
@@ -116,6 +124,7 @@ def authenticate_api_key(raw_key: str) -> UserModel | None:
             select(ApiKeyModel).where(
                 ApiKeyModel.key_hash == key_hash,
                 ApiKeyModel.enabled.is_(True),
+                ApiKeyModel.deleted_at.is_(None),
             )
         )
         if row is None:

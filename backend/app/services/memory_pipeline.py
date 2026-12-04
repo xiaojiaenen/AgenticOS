@@ -38,6 +38,26 @@ from app.services.memory_vector_store import get_vector_store
 _logger = logging.getLogger("memory_pipeline")
 _settings = get_settings()
 
+
+async def _embed_many(embedder: Any, texts: list[str]) -> list[list[float] | None]:
+    """优先批量 embed；兼容只实现了单条 ``embed`` 的 embedder（测试桩等）。
+
+    注意：这里**不在** batch 抛错后逐条重试 —— 后端不可用时逐条调用只会
+    把失败次数放大 N 倍；调用方按"本轮无向量"降级即可。
+    """
+    if not texts:
+        return []
+    batch = getattr(embedder, "embed_batch", None)
+    if batch is None:
+        vectors: list[list[float] | None] = []
+        for text in texts:
+            try:
+                vectors.append(await embedder.embed(text))
+            except Exception:  # noqa: BLE001
+                vectors.append(None)
+        return vectors
+    return await batch(texts)
+
 # LLM 蒸馏/提取任务的并发上限（fire-and-forget 任务也受此约束，防止打满上游）
 _LLM_CONCURRENCY = 3
 _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
@@ -178,24 +198,34 @@ class MemoryPipeline:
                     ).all()
 
             rows = await asyncio.to_thread(_fetch_recent)
-            scored: list[tuple[float, str]] = []
-            for row in rows:
-                try:
-                    vec = await embedder.embed(row.content)
-                except Exception:  # noqa: BLE001 -- 无向量条目不参与对照
+            # 批量 embed（走内容哈希缓存）：逐条调用会在记忆多时把蒸馏拖慢数秒
+            try:
+                vectors = await _embed_many(embedder, [row.content for row in rows])
+            except Exception:  # noqa: BLE001 -- 对照检索失败按无对照提取
+                vectors = []
+            scored: list[tuple[float, int, str]] = []
+            for index, row in enumerate(rows):
+                vec = vectors[index] if index < len(vectors) else None
+                if not vec:
                     continue
                 score = self._cosine(query_vector, vec)
                 if score >= _CONSOLIDATION_MIN_RELEVANCE:
-                    scored.append((score, row.content))
+                    scored.append((score, row.id, row.content))
             scored.sort(reverse=True)
-            existing = [{"memory_id": 0, "content": c} for _, c in scored[:_CONSOLIDATION_RETRIEVE_K]]
+            existing = [
+                {"memory_id": memory_id, "content": content}
+                for _, memory_id, content in scored[:_CONSOLIDATION_RETRIEVE_K]
+            ]
         except Exception as e:
             _logger.debug(f"L1 既有记忆检索失败，退化为无对照提取: {e}")
             existing = []
 
-        # Phase 2: 单次 LLM 提取（prompt 里带既有记忆，让模型只输出净新增）
+        # Phase 2: 单次 LLM 提取（prompt 里带既有记忆与编号，让模型只输出净新增）
         existing_block = (
-            "\n".join(f"{i + 1}. {item['content']}" for i, item in enumerate(existing))
+            "\n".join(
+                f"{i + 1}. [memory_id={item['memory_id']}] {item['content']}"
+                for i, item in enumerate(existing)
+            )
             if existing
             else "（暂无相关记忆）"
         )
@@ -210,10 +240,25 @@ class MemoryPipeline:
                     SystemMessage(content="你是记忆提取器，只输出 JSON 对象。"),
                     HumanMessage(content=prompt),
                 ])
-            atoms = _parse_extraction_json(resp.message.content)
+            parsed = _parse_extraction_json(resp.message.content)
         except Exception as e:
             _logger.debug(f"L1 提取失败: {e}")
             return []
+
+        atoms = parsed.get("memories", [])
+        # 本轮对话明确否定了哪些旧记忆：保存新事实后把它们软删，
+        # 避免「ORION 已改成 VEGA，但检索仍把 ORION 注入上下文」。
+        existing_ids = {item["memory_id"] for item in existing}
+        supersede_ids: list[int] = []
+        for item in parsed.get("supersedes", []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                memory_id = int(item.get("memory_id"))
+            except (TypeError, ValueError):
+                continue
+            if memory_id in existing_ids:
+                supersede_ids.append(memory_id)
 
         if not isinstance(atoms, list):
             return []
@@ -227,11 +272,14 @@ class MemoryPipeline:
         # 字符相似度并不可靠），语义重复主要靠余弦；existing/新记忆的
         # 向量都有 Redis 缓存，稳态下近乎零成本。
         existing_vectors: list[list[float] | None] = []
-        for item in existing:
-            try:
-                existing_vectors.append(await get_embedder().embed(item["content"]))
-            except Exception:  # noqa: BLE001 -- 单条向量失败只降级该条的余弦闸
-                existing_vectors.append(None)
+        try:
+            batch_vectors = await _embed_many(get_embedder(), [item["content"] for item in existing])
+            existing_vectors = [
+                batch_vectors[i] if i < len(batch_vectors) else None
+                for i in range(len(existing))
+            ]
+        except Exception:  # noqa: BLE001 -- 整批失败时降低为无向量闸（MD5/前缀仍生效）
+            existing_vectors = [None] * len(existing)
 
         kept: list[dict] = []
         kept_vectors: list[list[float]] = []
@@ -257,7 +305,70 @@ class MemoryPipeline:
             kept.append(atom)
             if new_vector is not None:
                 kept_vectors.append(new_vector)
+
+        # 只有真的提取到替换事实时才动旧记忆 —— 防止模型误报 supersedes
+        # 却一条新事实都没留下，把用户原有的记忆删空。
+        if kept and supersede_ids:
+            await self._supersede_atoms(user_id, supersede_ids)
+
         return kept
+
+    async def _supersede_atoms(self, user_id: int, memory_ids: list[int]) -> None:
+        """把被本轮对话推翻的旧记忆软删（并清理 FTS / 向量索引）。
+
+        与普通「删除记忆」不同：这些旧事实已经确定过时，必须从检索里消失，
+        否则 BM25/向量还会把矛盾内容注入上下文。FTS 索引同步移除，
+        避免 deleted_at 过滤之外的第二道泄漏。
+        """
+        if not memory_ids:
+            return
+
+        def _run() -> list[tuple[int, str]]:
+            with create_db_session() as db:
+                rows = db.scalars(
+                    select(MemoryModel).where(
+                        MemoryModel.id.in_(memory_ids),
+                        MemoryModel.user_id == user_id,
+                        MemoryModel.layer == "L1",
+                    )
+                ).all()
+                removed: list[tuple[int, str]] = []
+                from app.services.soft_delete import soft_delete
+
+                for row in rows:
+                    removed.append((row.id, row.content))
+                    soft_delete(row, db, actor_id=user_id)
+                db.commit()
+                return removed
+
+        try:
+            removed = await asyncio.to_thread(_run)
+        except Exception as e:  # noqa: BLE001 -- 冲突处理失败不能拖垮本轮
+            _logger.warning(f"supersede 旧记忆失败 ids={memory_ids}: {e}")
+            return
+
+        if not removed:
+            return
+
+        try:
+            from app.services.memory_bm25 import get_bm25_backend
+
+            bm25 = get_bm25_backend()
+            for memory_id, content in removed:
+                await bm25.remove_document(memory_id, content)
+        except Exception as e:  # noqa: BLE001
+            _logger.debug(f"supersede 清理 FTS 失败: {e}")
+
+        try:
+            from app.services.memory_vector_store import get_vector_store
+
+            store = get_vector_store()
+            for memory_id, _ in removed:
+                await store.delete("atom", memory_id)
+        except Exception as e:  # noqa: BLE001
+            _logger.debug(f"supersede 清理向量失败: {e}")
+
+        _logger.info(f"supersede 已淘汰 {len(removed)} 条过时记忆 user={user_id}")
 
     async def _fetch_existing_contents(self, memory_ids: list[int]) -> list[dict[str, Any]]:
         """按向量检索命中的 entity_id 取回既有记忆内容（保持检索排序）。"""
@@ -688,22 +799,23 @@ class MemoryPipeline:
         def _run():
             with create_db_session() as db:
                 if existing:
-                    existing.identity_json = json.dumps(
+                    attached = db.merge(existing)
+                    attached.identity_json = json.dumps(
                         profile.get("identity", {}), ensure_ascii=False
                     )
-                    existing.preferences_json = json.dumps(
+                    attached.preferences_json = json.dumps(
                         profile.get("preferences", {}), ensure_ascii=False
                     )
-                    existing.tech_stack_json = json.dumps(
+                    attached.tech_stack_json = json.dumps(
                         profile.get("tech_stack", []), ensure_ascii=False
                     )
-                    existing.goals_json = json.dumps(
+                    attached.goals_json = json.dumps(
                         profile.get("goals", []), ensure_ascii=False
                     )
-                    existing.projects_json = json.dumps(
+                    attached.projects_json = json.dumps(
                         profile.get("projects", []), ensure_ascii=False
                     )
-                    existing.version += 1
+                    attached.version += 1
                 else:
                     db.add(MemoryPersonaModel(
                         user_id=user_id,
@@ -731,10 +843,16 @@ class MemoryPipeline:
             _logger.warning(f"画像保存失败: {e}")
 
 
-def _parse_extraction_json(raw: str | None) -> list[dict]:
-    """解析 LLM 提取输出。新格式是 {"memories": [...]}，兼容旧的裸数组。"""
+def _parse_extraction_json(raw: str | None) -> dict[str, list]:
+    """解析 LLM 提取输出。
+
+    新格式：``{"memories": [...], "supersedes": [{"memory_id": 12}]}``；
+    兼容旧的裸数组与只有 memories 的对象。返回结构统一为
+    ``{"memories": list, "supersedes": list}``。
+    """
+    empty: dict[str, list] = {"memories": [], "supersedes": []}
     if not raw:
-        return []
+        return empty
     content = raw.strip()
     if "```json" in content:
         content = content.split("```json")[1].split("```")[0]
@@ -743,10 +861,17 @@ def _parse_extraction_json(raw: str | None) -> list[dict]:
     try:
         parsed = json.loads(content.strip())
     except json.JSONDecodeError:
-        return []
+        return empty
+    if isinstance(parsed, list):
+        return {"memories": parsed, "supersedes": []}
     if isinstance(parsed, dict):
-        parsed = parsed.get("memories", [])
-    return parsed if isinstance(parsed, list) else []
+        memories = parsed.get("memories", [])
+        supersedes = parsed.get("supersedes", [])
+        return {
+            "memories": memories if isinstance(memories, list) else [],
+            "supersedes": supersedes if isinstance(supersedes, list) else [],
+        }
+    return empty
 
 
 _pipeline_singleton: MemoryPipeline | None = None
@@ -779,13 +904,16 @@ ATOM_EXTRACTION_PROMPT = """你是用户的长期记忆管理员。从下面这�
 - AI 回复中对用户原话的复述、客套话、总结
 - 与「已有记忆」语义相同的内容 —— 换了个说法也算重复
 
-## 已有记忆（这些事实系统已经记住了，不要重复提取）
+## 已有记忆（这些事实系统已经记住了，不要重复提取；方括号内是其 memory_id）
 
 {existing_memories}
 
 规则：
 - 若本轮对话与某条已有记忆**语义相同**（只是措辞不同）→ 不要输出
 - 若本轮对话在已有记忆之上**有真正的新增细节**（新模块、新决定、新变化）→ 只提取新增的那部分
+- 若本轮对话**推翻了某条已有记忆**（例如项目代号从 ORION 改成 VEGA、职位/偏好发生变化）→
+  必须把变化后的新事实写进 memories，并把这些被推翻的旧记忆的 memory_id 放进 supersedes。
+  否则新旧两条会同时留在记忆里，回答时自相矛盾
 - 每条记忆必须自包含（脱离本轮对话也能看懂），简短明确
 - 最多输出 3 条；没有值得记的就输出空数组
 
@@ -796,9 +924,12 @@ ATOM_EXTRACTION_PROMPT = """你是用户的长期记忆管理员。从下面这�
 输出 JSON 对象（不要输出其他文字）：
 {{"memories": [
   {{"content": "简短明确的记忆内容", "type": "fact|preference|tech|project", "importance": 0.1-1.0}}
+],
+ "supersedes": [
+  {{"memory_id": 12, "reason": "旧事实已被本轮对话更新"}}
 ]}}
 
-没有值得提取的信息时输出 {{"memories": []}}。"""
+没有值得提取的信息时输出 {{"memories": [], "supersedes": []}}。"""
 
 SCENARIO_AGGREGATION_PROMPT = """基于以下 L1 atom 列表，识别可聚合的场景块（L2 scenario）。
 

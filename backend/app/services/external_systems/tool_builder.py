@@ -114,6 +114,19 @@ def _build_system_tool_handler(
                     return json.dumps({
                         "error": f"操作 {api.display_name} 已被用户拒绝",
                     }, ensure_ascii=False)
+            else:
+                # 拿不到会话 ID 时**必须拒绝**，不能免审批直通。
+                # 曾经这里是"没有 else"：contextvar 为空（工具在非会话上下文执行、
+                # 子代理链路、并发任务未 set）就直接落到下面的 HTTP 调用，用户
+                # 看不到任何审批 —— 等于"需要审批"的 API 在特定链路下变成免审批。
+                # 与下方 user_input 分支的口径保持一致（那里同样是拒绝）。
+                logger.warning(
+                    "ApprovalRequired but no session_id; refusing call: system=%s api=%s",
+                    system.name, api_name,
+                )
+                return json.dumps({
+                    "error": "内部错误：无法获取会话 ID，审批无法发起，调用已取消",
+                }, ensure_ascii=False)
 
         # 检查是否有需要用户输入的参数
         user_input_params = [
@@ -230,9 +243,18 @@ def _build_system_tool_handler(
             last_error = None
             for base in base_urls:
                 url = base + _resolve_path(api.path, path_params)
-                logger.warning("API call: %s %s, params=%s, body=%s", api.method, url,
-                             {k: v for k, v in params.items() if k != 'password'},
-                             {k: v for k, v in (body_params if isinstance(body_params, dict) else {}).items() if k != 'password'})
+                # 只记方法/URL/参数**键名**，不记值（P1-14）。
+                # 此前把 params/body 整包以 WARNING 打出来：外部系统调用常携带
+                # 用户输入的身份信息、手机号、内部 token，日志是长期留存且
+                # 面向运维可见的，等于把业务敏感数据写进日志归档。
+                # 排障需要的"调了哪个接口、带了哪些字段"在键名里已经够了。
+                logger.debug(
+                    "API call: %s %s, param_keys=%s, body_keys=%s",
+                    api.method,
+                    url,
+                    sorted(k for k in params if k != 'password'),
+                    sorted(k for k in (body_params if isinstance(body_params, dict) else {}) if k != 'password'),
+                )
                 # SSRF：逐跳校验每个 HA 地址（含用户占位符解析后的 path），
                 # 不跟随重定向；被策略拒绝的地址按不可达处理，继续下一个 HA。
                 from app.services.intranet_client import guard_url
@@ -305,13 +327,13 @@ def _build_system_tool_handler(
     return handler
 
 
-def register_external_tools(registry, system_ids: list[int], db: Session) -> list[str]:
+def register_external_tools(registry, system_ids: list[int], db: Session, user_id: int | None = None) -> list[str]:
     """Register one wuwei tool per external system.
 
     Each tool's description lists available APIs. The handler dispatches by api_name.
     Returns list of system names that were successfully registered.
     """
-    user_id = get_ext_user_id()
+    user_id = user_id or get_ext_user_id()
     if not user_id:
         return []
 

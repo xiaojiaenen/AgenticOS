@@ -53,15 +53,22 @@ async def capture_cover(slug: str, url: str, *, timeout_ms: int = COVER_TIMEOUT_
     在独立 incognito context 里加载（不带任何 Cookie），加载完成后等
     字体与首屏资源稳定再截，避免截到半渲染状态。
     """
+    return await capture_cover_to(cover_file(slug), url, timeout_ms=timeout_ms)
+
+
+async def capture_cover_to(target: Path, url: str, *, timeout_ms: int = COVER_TIMEOUT_MS) -> bool:
+    """截取任意页面到指定文件（作品封面 / 文件型作品缩略图共用）。
+
+    ``url`` 可以是 http(s)，也可以是 ``file://``（文档导出的自包含 HTML）。
+    """
     try:
         from playwright.async_api import async_playwright
     except Exception:  # noqa: BLE001 —— 未装 playwright：封面功能降级
-        _logger.info("playwright 不可用，跳过封面截图: slug=%s", slug)
+        _logger.info("playwright 不可用，跳过封面截图: target=%s", target)
         return False
 
-    COVER_DIR.mkdir(parents=True, exist_ok=True)
-    target = cover_file(slug)
-    tmp_png = COVER_DIR / f"{slug}.tmp.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = target.with_suffix(".tmp.png")
 
     try:
         async with async_playwright() as pw:
@@ -77,13 +84,31 @@ async def capture_cover(slug: str, url: str, *, timeout_ms: int = COVER_TIMEOUT_
                     ),
                 )
                 page = await context.new_page()
-                await page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+
+                # 离线环境防挂死：阻断外网请求（Google Fonts / CDN 等）。
+                # 这些资源在内网容器里永远 pending，networkidle 会一直等不到，
+                # 实测一次封面截图卡了 3 分钟以上。只放行本机与 data:。
+                async def _route(route):  # noqa: ANN001
+                    req_url = route.request.url
+                    try:
+                        from urllib.parse import urlparse
+
+                        host = urlparse(req_url).hostname or ""
+                    except Exception:  # noqa: BLE001
+                        host = ""
+                    if req_url.startswith("data:") or host in ("127.0.0.1", "localhost"):
+                        await route.continue_()
+                    else:
+                        await route.abort()
+
+                await context.route("**/*", _route)
+                await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                 # 字体与图片解码完成后再截，避免豆腐块/半张图
                 try:
                     await page.evaluate("document.fonts && document.fonts.ready")
                 except Exception:  # noqa: BLE001
                     pass
-                await page.wait_for_timeout(600)
+                await page.wait_for_timeout(800)
                 await page.screenshot(path=str(tmp_png), type="png", full_page=False)
                 await context.close()
             finally:
@@ -105,14 +130,14 @@ async def capture_cover(slug: str, url: str, *, timeout_ms: int = COVER_TIMEOUT_
             await asyncio.to_thread(_compress_sync)
             tmp_png.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001 —— 无 Pillow 时直接保留 PNG 作封面
-            _logger.info("WebP 压缩不可用，保留 PNG 封面: slug=%s", slug)
+            _logger.info("WebP 压缩不可用，保留 PNG 封面: target=%s", target)
             tmp_png.replace(target.with_suffix(".png"))
             target = target.with_suffix(".png")
 
-        _logger.info("封面已生成: slug=%s file=%s size=%s", slug, target.name, target.stat().st_size)
+        _logger.info("封面已生成: file=%s size=%s", target.name, target.stat().st_size)
         return True
     except Exception:  # noqa: BLE001 —— 截图失败不影响部署结果
-        _logger.warning("封面截图失败: slug=%s url=%s", slug, url, exc_info=True)
+        _logger.warning("封面截图失败: target=%s url=%s", target, url, exc_info=True)
         try:
             tmp_png.unlink(missing_ok=True)
         except OSError:

@@ -419,10 +419,25 @@ class PptArtifactService:
                 _logger.warning(f"Slide file doesn't start with <svg>: {f}")
 
         # Run SVG quality check
-        _CRITICAL_KEYWORDS = [
-            "forbidden element", "viewBox mismatch", "Invalid XML",
-            "rgba()", "Missing viewBox",
-        ]
+        #
+        # 判定策略（2026-12-04 修正，P0-10）：**默认阻断**，只对明确可降级的
+        # 项放行。
+        #
+        # 此前是反过来的——用 `_CRITICAL_KEYWORDS` 子串白名单挑出 critical：
+        #   ["forbidden element", "viewBox mismatch", "Invalid XML", "rgba()", ...]
+        # 但 checker 的 forbidden 报错文案是
+        #   "Detected forbidden <script> element (scripts and event handlers forbidden)"
+        # 里没有字面量 "forbidden element"（中间隔着 `<script>`），
+        # 于是 <script> / <style> / <foreignObject> / 事件属性**全部落进
+        # all_warnings 并照常建产物** —— 质量门形同装饰，且与未净化的预览
+        # 共同构成完整 XSS 链。
+        #
+        # 现在：凡 checker 判为 error 的一律阻断，只有这些"可接受噪声"降级：
+        _DOWNGRADEABLE_ERROR_PATTERNS = (
+            # 仅提示性的排版建议（不影响安全与渲染正确性）
+            "font size",
+            "text overflow",
+        )
         quality_errors: list[str] = []
         quality_warnings: list[str] = []
 
@@ -438,10 +453,12 @@ class PptArtifactService:
             for f in svg_files:
                 result = checker.check_file(str(f), "ppt169")
                 for err in result.get("errors", []):
-                    if any(kw.lower() in err.lower() for kw in _CRITICAL_KEYWORDS):
-                        critical_errors.append(f"{f.name}: {err}")
-                    else:
+                    lowered = err.lower()
+                    if any(pat in lowered for pat in _DOWNGRADEABLE_ERROR_PATTERNS):
                         all_warnings.append(f"{f.name}: {err}")
+                    else:
+                        # 默认阻断：安全检查失败必须拦住产物
+                        critical_errors.append(f"{f.name}: {err}")
                 for w in result.get("warnings", []):
                     all_warnings.append(f"{f.name}: {w}")
 
@@ -459,7 +476,16 @@ class PptArtifactService:
                     slop_findings = check_anti_slop(svg_content)
                     for f in slop_findings:
                         msg = f"{slide_name}: [{f.severity}] {f.code} — {f.message}"
-                        all_warnings.append(msg)
+                        # P1-16：anti-slop 的 P0 发现必须**阻断**，不能只记 warning。
+                        # 此前一律进 all_warnings → 导出照常进行，anti_slop 成了
+                        # "报告器"而不是"质量门"（`has_critical_slops()` 也因此
+                        # 全仓零调用、形同死代码）。
+                        # P0 的语义是"这页有必须修的设计硬伤"（如品牌色误用、
+                        # 布局塌陷），放行等于把检查器的判断当建议。
+                        if f.severity == "P0":
+                            critical_errors.append(msg)
+                        else:
+                            all_warnings.append(msg)
             except Exception as exc:
                 _logger.debug("Anti-slop check skipped: %s", exc)
 

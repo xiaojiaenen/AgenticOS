@@ -25,6 +25,7 @@ import platform
 import re
 import shutil
 import signal
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -50,11 +51,47 @@ _BLOCKED_COMMANDS = [
 ]
 
 # Environment variables to strip (sensitive)
+#
+# 2026-12-04 补全：此前只有 9 个，漏掉了本项目实际使用的多类凭据 ——
+# 沙箱里跑 `env` 就能把外部系统加密密钥、SOPS 注入的键全部读走。
 _SENSITIVE_ENV = {
+    # 核心密钥
     "OPENAI_API_KEY", "AUTH_SECRET_KEY", "DATABASE_URL",
     "REDIS_URL", "EMAIL_PASSWORD", "DOUBAO_API_KEY",
-    "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GITLAB_TOKEN",
+    # 本项目专有：外部系统凭据加密密钥（泄露=所有集成凭据可解密）
+    "EXTERNAL_SYSTEM_ENCRYPTION_KEY",
+    # 公开会话 token 签名密钥（泄露=可伪造公开页会话）
+    "PUBLIC_SESSION_SECRET",
+    # SOPS 解密入口（拿到文件路径 + 环境即可尝试解密）
+    "SOPS_FILE", "SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE",
+    # 云与代码托管
+    "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN", "GITLAB_TOKEN",
+    # 常见第三方 LLM / 服务凭据
+    "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+    # 邮件 / 通知
+    "SMTP_PASSWORD", "LDAP_BIND_PASSWORD",
 }
+
+
+def _is_sensitive_env(key: str) -> bool:
+    """判断环境变量是否敏感。
+
+    精确名单之外再加**模式匹配**：漏配一个新凭据变量名的代价是它被
+    沙箱命令读走，所以宁可多剥（剥离只影响沙箱内的子进程，
+    正常构建不需要这些变量）。
+    """
+    if key in _SENSITIVE_ENV:
+        return True
+    upper = key.upper()
+    return any(
+        token in upper
+        for token in (
+            "SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY",
+            "PRIVATE_KEY", "CREDENTIAL", "ACCESS_KEY", "ENCRYPTION_KEY",
+        )
+    )
 
 
 @dataclass
@@ -129,10 +166,12 @@ def build_isolation_argv(backend: str, workspace: Path, env: dict) -> tuple[list
     """
     workspace = str(workspace.resolve())
     if backend == "bubblewrap":
-        # bwrap：unshare 进程/IPC/mount（保留网络供 npm install），根文件系统
-        # 整体只读、工作区读写、/tmp 独立 tmpfs、环境变量逐项回灌。
+        # bwrap：unshare 进程/IPC/mount（保留网络供 npm install），仅只读挂载
+        # 系统运行所需目录（不把整个 / 暴露出去，避免读取宿主 .env/data/），
+        # 工作区读写、/tmp 独立 tmpfs、环境变量逐项回灌。
         argv = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session"]
-        argv += ["--ro-bind", "/", "/"]
+        for ro in _SYSTEM_RO_DIRS:
+            argv += ["--ro-bind-try", ro, ro]
         argv += ["--bind", workspace, workspace]
         argv += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
         argv += ["--clearenv"]
@@ -204,10 +243,15 @@ class Sandbox:
         return None
 
     def _sanitize_env(self) -> dict:
-        """Create a clean environment without sensitive variables."""
+        """Create a clean environment without sensitive variables.
+
+        用 `_is_sensitive_env`（精确名单 + 模式匹配）而不是只查名单 ——
+        漏配一个新凭据变量名的代价是它被沙箱命令读走。
+        """
         env = os.environ.copy()
-        for key in _SENSITIVE_ENV:
-            env.pop(key, None)
+        for key in list(env):
+            if _is_sensitive_env(key):
+                env.pop(key, None)
         # Add basic safety
         env["HOME"] = str(self.workspace)
         env["TMPDIR"] = str(self.workspace / ".tmp")
@@ -224,11 +268,42 @@ class Sandbox:
         （实测 rollup 的 ``.node`` 文件被截断，dlopen 报
         ``segment '__TEXT' extends beyond end of file``）。
         npm 之后会认为包已装好而跳过重装，于是项目永久构建失败。
+
+        **Windows 分支（2026-12-04 修正）**：Windows 没有 ``killpg``，
+        此前直接 ``proc.kill()`` 只杀 shell —— 正是 docstring 声称已修的
+        那个问题在 Windows 上依然存在。改用 ``taskkill /T /F`` 按**进程树**
+        终止（``/T`` 递归子进程），这是 Windows 上等价的进程组清理。
         """
+        if sys.platform == "win32":
+            # /T = 终止整棵进程树，/F = 强制
+            try:
+                import subprocess as _sp
+
+                await asyncio.to_thread(
+                    _sp.run,
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except Exception:  # noqa: BLE001 —— taskkill 不可用时退回单进程
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+            # 等进程真正退出，否则调用方可能立刻读文件读到半截
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                pass
+            return
+
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            # 进程组已消失或不允许操作 —— 退回杀单个进程
+            if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except (ProcessLookupError, PermissionError, OSError, AttributeError):
+            # 进程组已消失 / Windows 无 killpg —— 退回杀单个进程
             try:
                 proc.kill()
             except (ProcessLookupError, OSError):

@@ -46,7 +46,14 @@ _FORBIDDEN_NAMES = frozenset({
     "input", "breakpoint",
     "exit", "quit", "help", "globals", "locals", "vars", "dir", "getattr",
     "setattr", "delattr", "memoryview", "super", "property", "classmethod",
-    "staticmethod", "type", "object", "classmethod",
+    "staticmethod", "type", "object",
+    "read_csv", "read_table", "read_excel", "read_json", "read_html",
+    "read_parquet", "read_feather", "read_pickle", "read_sql",
+    "read_sql_query", "read_sql_table", "read_xml", "read_clipboard",
+    "read_fwf", "read_sas", "read_stata", "read_gbq", "read_hdf",
+    "read_orc", "read_spss", "loadtxt", "genfromtxt", "fromfile",
+    "to_pickle", "to_csv", "to_excel", "to_json", "to_parquet",
+    "to_sql", "to_hdf", "to_feather", "to_clipboard", "savetxt",
 })
 
 # pandas/numpy 的文件/网络/进程 IO 入口一律禁止：本工具的数据只来自入参 data，
@@ -130,13 +137,32 @@ def _validate_code(code: str) -> ast.Module:
         if not isinstance(node, _ALLOWED_NODES):
             raise CodeRejected(f"不允许的语法节点：{type(node).__name__}")
 
-        # 1.5) 防止死循环：while 的条件不能是字面真值（True/非零数字）。
-        # exec 在线程池里跑，无法硬超时 kill；拒绝 `while True` 这类无界循环，
-        # 有界循环（while i < 10）和 for 遍历 DataFrame 仍可用。
+        # 1.5) 防止死循环。exec 在线程池里跑，无法硬超时 kill，
+        # 所以必须在静态检查阶段把**可能无界**的 while 挡掉。
+        #
+        # 此前只拦字面真值（`while True` / `while 1`），于是
+        # `flag = True` + `while flag:` 直接绕过 —— 而后者恰恰是模型
+        # 写重试循环时最自然的写法（P1-15）。
+        #
+        # 现在收紧为：while 的条件必须是**有界比较**或**成员测试**，
+        # 即 Compare / In / NotIn / BoolOp 这几种。裸名字（`while flag`）、
+        # 属性访问（`while obj.ok`）、调用（`while check()`）一律拒绝 ——
+        # 它们都能在循环体里维持为真而永不退出。
+        # 有界循环（`while i < 10`、`while x in items`）不受影响；
+        # for 遍历 DataFrame 完全不受影响。
         if isinstance(node, ast.While):
             cond = node.test
             if isinstance(cond, ast.Constant) and bool(cond.value):
                 raise CodeRejected("不允许 while True / while 1 这类无界循环（防止超时卡死）")
+            # Compare 覆盖 <, <=, >, >=, ==, !=, in, not in（后两者是 cmpop）；
+            # BoolOp 覆盖 `a < 10 and b` 这类组合条件。
+            bounded = (ast.Compare, ast.BoolOp)
+            if not isinstance(cond, bounded):
+                raise CodeRejected(
+                    "while 的条件必须是有界比较（如 i < 10）或成员测试"
+                    f"（如 x in items），不允许 {type(cond).__name__} 形式"
+                    "（无法静态证明会退出，可能超时卡死）"
+                )
 
         # 2) import 白名单
         if isinstance(node, ast.Import):
@@ -149,6 +175,9 @@ def _validate_code(code: str) -> ast.Module:
                 raise CodeRejected(f"不允许从模块导入：{node.module}")
             if node.level:  # 相对导入
                 raise CodeRejected("不允许相对导入")
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_NAMES or alias.name in _FORBIDDEN_LIB_ATTRS:
+                    raise CodeRejected(f"不允许导入 IO/危险符号：{alias.name}")
 
         # 3) 危险名字（直接 Name 或 attribute）
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
@@ -158,12 +187,11 @@ def _validate_code(code: str) -> ast.Module:
                 raise CodeRejected(f"不允许访问私有属性：{node.attr}")
             if node.attr in ("__class__", "__globals__", "__builtins__", "__subclasses__"):
                 raise CodeRejected(f"不允许访问：{node.attr}")
-            # 安全边界：pandas/numpy 的 IO 入口能读宿主机任意文件
-            # （pd.read_csv("/etc/hosts") 已实测可越界）。本工具只操作传入的
-            # data，禁止代码侧自行读文件/网络；导出走受控的 export 参数。
-            if isinstance(node.value, ast.Name) and node.value.id in ("pd", "pandas", "np", "numpy", "pl", "polars"):
-                if node.attr in _FORBIDDEN_LIB_ATTRS:
-                    raise CodeRejected(f"不允许调用 IO 接口：{node.value.id}.{node.attr}")
+            # 安全边界：无论通过别名（import pandas as p）、变量重绑定（x = pd）、
+            # 深层子模块（pd.io.parsers.readers.read_csv）或 DataFrame 实例（df.to_csv）
+            # 调用文件/网络/反序列化 IO 一律禁止；导出只走受控的 export 参数。
+            if node.attr in _FORBIDDEN_LIB_ATTRS or node.attr in _FORBIDDEN_NAMES:
+                raise CodeRejected(f"不允许调用 IO 接口：.{node.attr}")
 
         # 4) 格式化字符串 gadget：`'{0.__class__}'.format(...)` 把属性表达式
         # 藏在字符串常量里，ast.walk 只能看到 .format，绕过上面的私有属性检查
@@ -243,11 +271,33 @@ def _data_to_dataframe(data: str | list | dict) -> Any:
                 except Exception:
                     return pd.DataFrame([parsed])
             raise ValueError("data 必须是 JSON 数组/对象或 CSV 文本")
+        # Markdown 表格（markitdown 对 xlsx/csv 的输出就是这个格式）：
+        #   | 部门 | 金额 |
+        #   | --- | --- |
+        #   | 销售 | 100 |
+        # 转成 CSV 再交给 pandas，数字列仍会自动推断为数值类型 ——
+        # 模型只需 file_to_md(xlsx) 拿到文本再传给本工具，无需自己拼 CSV。
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        table_lines = [l for l in lines if l.startswith("|") and l.endswith("|")]
+        if len(table_lines) >= 2:
+            def _cells(line: str) -> list[str]:
+                return [c.strip().replace("\\|", "|") for c in line.strip("|").split("|")]
+
+            rows = [_cells(l) for l in table_lines]
+            # 丢掉 Markdown 分隔行（| --- | --- |）
+            rows = [r for r in rows if not all(set(c) <= set("-: ") for c in r)]
+            if len(rows) >= 2:
+                import csv as _csv
+
+                buf = io.StringIO()
+                _csv.writer(buf).writerows(rows)
+                buf.seek(0)
+                return pd.read_csv(buf)
         # CSV（表头 + 逗号/制表符分隔）
         if "\n" in text or "," in text or "\t" in text:
             sep = "\t" if "\t" in text.splitlines()[0] else ","
             return pd.read_csv(io.StringIO(text), sep=sep)
-        raise ValueError("无法识别的 data 格式（需要 JSON 数组或 CSV）")
+        raise ValueError("无法识别的 data 格式（需要 JSON 数组、Markdown 表格或 CSV）")
     raise ValueError("无法识别的 data 格式")
 
 
@@ -273,7 +323,9 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
 
         用法约定：
         - data：要分析的数据，JSON 数组字符串（如 '[{"部门":"销售","金额":100}]'）
-          或 CSV 文本；会在执行前解析为 DataFrame 并注入为变量 `df`。
+          或 CSV 文本，也支持 Markdown 表格（file_to_md 对 xlsx/csv 的输出
+          可直接传入）；会在执行前解析为 DataFrame 并注入为变量 `df`，
+          数字列自动推断为数值类型。
         - code：Python 代码，可直接用 df / pd / np / math 等；用 print() 输出结果。
         - export（可选）：要把结果导出成文件时，设为 'csv' / 'excel' / 'json'。
           导出对象取代码中名为 `result` 的 DataFrame/Series（没有则用 df）。

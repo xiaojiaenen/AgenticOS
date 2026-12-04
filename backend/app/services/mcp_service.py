@@ -358,9 +358,16 @@ class McpService:
                 if row is not None:
                     self._check_server_url(server_cfg.url, row)
                 client = http_cls(server_cfg)
-                if row is not None and not row.verify_tls:
+                if (
+                    row is not None
+                    and not row.verify_tls
+                    and server_cfg.transport == "http"
+                ):
                     # 官方客户端走默认 verify=True，自签证书握手必失败。
                     # 这里替换成平台自建客户端（不改 site-packages）。
+                    # 仅对 streamable-http 生效：_VerifiableHTTPMCPClient 的
+                    # _open_streams 只实现 http，若用于 sse 会走错传输，把
+                    # 本来能连的 SSE 服务改成必然失败。
                     client = _VerifiableHTTPMCPClient(
                         server_cfg, verify_tls=False
                     )
@@ -486,8 +493,12 @@ class McpService:
         for tool in self._tools:
             name = getattr(tool, "name", None) or str(tool)
             description = (getattr(tool, "description", "") or "").strip()
+            # adapter 产出的工具名已经是 mcp__<server>__<tool>，这里不再加
+            # 第二层前缀（历史上会出现 mcp__mcp__...，与注册表里的真实名字
+            # 对不上，前端按名字关联时匹配失败）。
+            catalogue_name = name if name.startswith("mcp__") else f"mcp__{name}"
             entries.append({
-                "name": f"mcp__{name}",
+                "name": catalogue_name,
                 "label": f"MCP · {name}",
                 "description": description or f"来自 MCP 服务器的工具：{name}",
                 "approval_scope": [],
@@ -622,7 +633,8 @@ def delete_server(name: str) -> None:
         row = db.scalar(select(MCPServerModel).where(MCPServerModel.name == name))
         if row is None:
             raise KeyError(name)
-        db.delete(row)
+        from app.services.soft_delete import soft_delete
+        soft_delete(row, db, scramble_unique={"name": lambda: f"{row.name}-deleted-{row.id}"})
         db.commit()
 
 

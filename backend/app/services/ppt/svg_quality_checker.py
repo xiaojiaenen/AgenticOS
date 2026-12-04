@@ -414,8 +414,15 @@ class SVGQualityChecker:
         stack must END with a cross-platform pre-installed family. See
         strategist.md §g "PPT-safe font discipline".
         """
+        # P1-17 追加发现：这个正则此前是
+        #     r'font-family[:\s]*["\']([^"\']+)["\']'
+        # —— 字符类 `[:\s]*` 只允许冒号或空白，**不允许等号**。
+        # 而 SVG 里字体是 `font-family="..."`（属性形式，带 =），
+        # 于是 `font_matches` 永远为空、`_check_fonts` 直接 return，
+        # 整个字体检查从未生效过（`info.fonts` 恒为 None）。
+        # 现在把 `=` 加进字符类，同时保留 `font-family: ...`（CSS 形式）。
         font_matches = re.findall(
-            r'font-family[:\s]*["\']([^"\']+)["\']', content, re.IGNORECASE)
+            r'font-family\s*[:=]\s*["\']([^"\']+)["\']', content, re.IGNORECASE)
 
         if not font_matches:
             return
@@ -433,6 +440,15 @@ class SVGQualityChecker:
             'times new roman', 'times', 'georgia', 'cambria', 'palatino',
             'consolas', 'courier new', 'menlo', 'monaco',
             'impact',
+            # P1-17：deck_styles.py 的 font_display / font_body 明确推荐的
+            # 字体，此前不在安全集里 → 每份 deck 每一页都报一条
+            # "Font stack does not end on a PPT-safe family"。
+            # 这份告警永远是噪声（推荐值与检查值互相矛盾），
+            # 既淹没真正的字体问题，也让模型误以为自己做错了。
+            # 这几个字体在目标环境（Windows + macOS + 装了 Noto 的 Linux）
+            # 都可用，PPTX 往返后由 FONT_FALLBACK_WIN 兜底。
+            'noto sans sc', 'noto serif sc', 'noto sans', 'noto serif',
+            'inter', 'inter tight', 'jetbrains mono', 'playfair display',
         }
 
         for font_family in font_matches:

@@ -35,50 +35,21 @@ class CacheService:
         return f"{cls.KEY_PREFIX}{name}"
 
     async def load_history_from_db(self) -> None:
-        """启动时从数据库加载历史用户输入到缓存"""
+        """启动预热：**已停用**（保留空实现以免调用方报错）。
+
+        原实现读全库最近 2000 条消息，把其中**每一个用户**的输入塞进
+        ``suggest:global`` 这个全员共享的 Redis key，``/agent/suggest`` 在
+        本人历史不足时用它补齐 —— 等于 A 用户的提问原文会成为 B 用户输入框
+        的补全建议（跨用户隐私泄漏，且是明文）。
+
+        现在补全只读「本人历史」与「管理员显式维护的词条」，不再从用户
+        原文构建全局池。真正的清理见 ``load_history_from_db`` 的调用方
+        （app/main.py 的 lifespan）与 ``add_global_input``。
+        """
         if self._input_cache_loaded:
             return
         self._input_cache_loaded = True
-        try:
-            from app.db.session import create_db_session
-            from app.db.models import AgentMessageModel
-            from sqlalchemy import select
-
-            def _load():
-                with create_db_session() as db:
-                    rows = db.scalars(
-                        select(AgentMessageModel.message_json)
-                        .order_by(AgentMessageModel.id.desc())
-                        .limit(2000)
-                    ).all()
-                    return rows
-
-            import asyncio
-
-            try:
-                rows = await asyncio.to_thread(_load)
-            except RuntimeError:
-                # 容器线程/进程上限打满时 `asyncio.to_thread` 会抛
-                # `RuntimeError: can't start new thread`（pthread_create EAGAIN）。
-                # 这只是启动期预热缓存，不值得让整个启动失败 —— 直接在当前
-                # 线程里同步读一次。这里读的是几千行 JSON，耗时在百毫秒级。
-                _logger.warning("线程池不可用，历史输入缓存改为同步加载")
-                rows = _load()
-            count = 0
-            for raw in rows:
-                try:
-                    import json
-                    data = json.loads(raw)
-                    if data.get("role") == "user" and data.get("content"):
-                        text = data["content"].strip()
-                        if len(text) >= 2:
-                            await self.add_global_input(text)
-                            count += 1
-                except Exception:
-                    continue
-            _logger.info(f"Loaded {count} historical inputs into cache")
-        except Exception as e:
-            _logger.warning(f"Failed to load history into cache: {e}")
+        _logger.info("全局输入补全预热已停用（避免跨用户原文泄漏）")
 
     # ============================================================
     # 1. 输入补全 — Sorted Set 前缀匹配
@@ -121,7 +92,16 @@ class CacheService:
         return self._match_and_rank(items, search_query, limit)
 
     async def add_global_input(self, text: str) -> None:
-        """记录全局输入（按标点拆分为短语，所有用户共享）"""
+        """**已停用**：不再把用户原文写入全员共享池。
+
+        保留函数签名只是为了让旧调用点不再 import 失败；调用即 no-op。
+        若产品需要"热门输入"，只允许灌入管理员显式维护的词条或脱敏后的
+        高频模板，绝不能来自用户原文。
+        """
+        return
+
+    async def _add_global_input_legacy(self, text: str) -> None:  # pragma: no cover - 保留参考
+        """旧实现（仅供对照，禁止重新接线）。"""
         if not text or len(text) < 2:
             return
         redis = get_redis()
@@ -249,60 +229,15 @@ class CacheService:
         """窗口内在线用户数。"""
         return len(await self.get_online_users())
 
-    # ============================================================
-    # 4. 会话缓存 — Hash
-    # ============================================================
-
-    async def cache_session(self, session_id: str, data: dict[str, Any], ttl: int = 3600) -> None:
-        """缓存会话数据"""
-        redis = get_redis()
-        key = self._key(f"session:{session_id}")
-        for k, v in data.items():
-            await redis.hset(key, field=k, value=json.dumps(v) if not isinstance(v, str) else v)
-        await redis.expire(key, ttl)
-
-    async def get_cached_session(self, session_id: str) -> dict[str, Any] | None:
-        """获取缓存的会话数据"""
-        redis = get_redis()
-        key = self._key(f"session:{session_id}")
-        data = await redis.hgetall(key)
-        if not data:
-            return None
-        result = {}
-        for k, v in data.items():
-            try:
-                result[k] = json.loads(v)
-            except (json.JSONDecodeError, TypeError):
-                result[k] = v
-        return result
-
-    async def invalidate_session_cache(self, session_id: str) -> None:
-        """清除会话缓存"""
-        redis = get_redis()
-        await redis.delete(self._key(f"session:{session_id}"))
+    # 会话缓存 / 审批队列方法已删除（2026-12-04，§5.1）：
+    # `cache_session` / `get_cached_session` / `invalidate_session_cache` /
+    # `push_approval` / `pop_approval` 全仓零调用方。会话持久化早已由
+    # `session_storage`（DB）承担，审批队列走 `ApprovalManager`（Redis
+    # pub/sub + DB 审计）。其中 `pop_approval` 还是非原子的
+    # lrange+ltrim（并发下会丢或重复弹）。
 
     # ============================================================
-    # 5. 审批队列 — List
-    # ============================================================
-
-    async def push_approval(self, session_id: str, approval_data: dict[str, Any]) -> None:
-        """推送审批请求到队列"""
-        redis = get_redis()
-        key = self._key(f"approvals:{session_id}")
-        await redis.rpush(key, json.dumps(approval_data, ensure_ascii=False))
-
-    async def pop_approval(self, session_id: str) -> dict[str, Any] | None:
-        """弹出审批请求"""
-        redis = get_redis()
-        key = self._key(f"approvals:{session_id}")
-        items = await redis.lrange(key, 0, 0)
-        if not items:
-            return None
-        await redis.ltrim(key, 1, -1)
-        return json.loads(items[0])
-
-    # ============================================================
-    # 6. 通用工具
+    # 4. 通用工具
     # ============================================================
 
     async def cache_json(self, key: str, data: Any, ttl: int = 300) -> None:

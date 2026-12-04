@@ -79,14 +79,14 @@ _MODEL_SCHEMA: dict[str, Any] = {
 _AUTH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        # none = 公开只读；builtin = 平台托管账号；oauth = 外部 IdP（第二步）
-        "mode": {"type": "string", "enum": ["none", "builtin", "oauth"]},
+        # none = 公开无登录；platform = **直接使用 AgenticOS 平台账号**
+        # （应用自有账号 builtin 已停用：用户明确要求「用 AgenticOS 的登录注册」）
+        "mode": {"type": "string", "enum": ["none", "platform"]},
         "loginMethods": {
             "type": "array",
             "items": {"type": "string", "enum": ["email", "sms", "sso"]},
         },
         "loginPath": {"type": "string"},
-        "allowSignup": {"type": "boolean"},
         "roles": {"type": "array", "items": {"type": "string", "pattern": ROLE_NAME_PATTERN}},
     },
     "required": ["mode"],
@@ -430,10 +430,8 @@ def generate_plan(old: dict[str, Any] | None, new: dict[str, Any]) -> list[dict[
             if item is not None:
                 plan.append(item)
 
-    # auth：allowSignup 打开是扩权（任何人可注册）；其余属普通调整
+    # auth：登录策略变化属于普通调整（自有账号已停用，无注册扩权项）
     old_auth, new_auth = (old or {}).get("auth") or {}, new.get("auth") or {}
-    if not old_auth.get("allowSignup") and new_auth.get("allowSignup"):
-        plan.append(_plan_item("!", "auth.allowSignup", "allowSignup false → true（开放注册）", risk=True, old=False, new=True))
     for key in ("mode", "loginMethods", "loginPath", "roles"):
         if old_auth.get(key) != new_auth.get(key):
             plan.append(_plan_item("~", f"auth.{key}", f"{_short(old_auth.get(key))} → {_short(new_auth.get(key))}", old=old_auth.get(key), new=new_auth.get(key)))

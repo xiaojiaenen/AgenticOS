@@ -70,6 +70,7 @@ def _serialize_system(sys: ExternalSystemModel, api_count: int = 0) -> dict:
         "login_inject_mode": sys.login_inject_mode,
         "login_inject_header_name": sys.login_inject_header_name,
         "published": sys.published,
+        "visibility": getattr(sys, "visibility", "public") or "public",
         "headers": _serialize_headers(sys.headers_json),
         "advanced_auth": json.loads(sys.advanced_auth_json) if sys.advanced_auth_json else {},
         "enabled": sys.enabled,

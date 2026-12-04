@@ -1,8 +1,10 @@
 """记忆工具
 
-LLM 可主动搜索和保存用户记忆（多层记忆系统 L0-L3）：
+LLM 可主动搜索、保存、修改和删除用户记忆（多层记忆系统 L0-L3）：
 - search_memory: 搜索用户记忆（L1+L2 混合检索）
 - save_memory: 保存新的用户记忆（L1 atom）
+- update_memory: 修改已有记忆（纠正记错 / 消解前后矛盾）
+- delete_memory: 删除已有记忆（用户要求遗忘时）
 - get_user_persona: 获取用户长期画像（L3）
 - list_memory_scenarios: 列出用户场景块（L2）
 
@@ -81,6 +83,70 @@ def register_memory_tools(registry: ToolRegistry) -> None:
             "memory_id": memory_id,
             "message": f"已保存记忆：{content}",
         }
+
+    @registry.tool(
+        name="update_memory",
+        display_name="更新记忆",
+        description=(
+            "修改一条已有记忆的内容。先用 search_memory 找到目标记忆的 memory_id。"
+            "当用户纠正你记错的信息，或两条记忆前后矛盾（如项目代号从旧值改成新值）、"
+            "旧记忆已经过时时，用它更新而不是再 save_memory 一条新的。"
+            "只传需要修改的字段即可。"
+        ),
+        side_effect=True,
+    )
+    async def update_memory(
+        memory_id: int,
+        content: str = "",
+        memory_type: str = "",
+        importance: float = -1.0,
+    ) -> dict[str, Any]:
+        """更新用户记忆（内容 / 类型 / 重要度）。"""
+        from app.services.memory_service import get_memory_service
+
+        user_id = await _current_session_owner_id()
+        if not user_id:
+            return {"error": "无法获取当前会话用户"}
+
+        updated = await get_memory_service().update_memory(
+            memory_id,
+            user_id,
+            content=content.strip() or None,
+            memory_type=memory_type.strip() or None,
+            importance=importance if importance >= 0 else None,
+        )
+        if updated is None:
+            return {"ok": False, "error": f"记忆 {memory_id} 不存在或不属于当前用户"}
+        return {
+            "ok": True,
+            "memory_id": memory_id,
+            "memory": updated,
+            "message": f"已更新记忆：{updated['content']}",
+        }
+
+    @registry.tool(
+        name="delete_memory",
+        display_name="删除记忆",
+        description=(
+            "删除一条已有记忆。先用 search_memory 找到目标记忆的 memory_id。"
+            "仅在用户明确要求忘记某件事、或该记忆已被用户否认/证伪时使用；"
+            "只是信息过时就改用 update_memory。"
+        ),
+        side_effect=True,
+        requires_approval=True,
+    )
+    async def delete_memory(memory_id: int) -> dict[str, Any]:
+        """删除用户记忆（软删除，检索侧立即失效）。"""
+        from app.services.memory_service import get_memory_service
+
+        user_id = await _current_session_owner_id()
+        if not user_id:
+            return {"error": "无法获取当前会话用户"}
+
+        deleted = await get_memory_service().delete_memory(memory_id, user_id)
+        if not deleted:
+            return {"ok": False, "error": f"记忆 {memory_id} 不存在或不属于当前用户"}
+        return {"ok": True, "memory_id": memory_id, "message": f"已删除记忆 {memory_id}"}
 
     @registry.tool(
         name="get_user_persona",

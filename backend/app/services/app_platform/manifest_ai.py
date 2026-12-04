@@ -35,9 +35,8 @@ _PROMPT_TEMPLATE = """你要为 AgenticOS 应用平台把一段业务描述翻�
     "description": "一句话描述",
     "icon": "单个 emoji",
     "auth": {{
-      "mode": "builtin | none",
+      "mode": "platform | none",
       "loginMethods": ["email"],
-      "allowSignup": false,
       "roles": ["viewer", "editor", "admin"]
     }},
     "models": [
@@ -68,7 +67,8 @@ _PROMPT_TEMPLATE = """你要为 AgenticOS 应用平台把一段业务描述翻�
 ## 翻译规则
 1. 「只有作者能改自己的」→ update: ["owner", "role:editor", "role:admin"]；「所有人可看」→ read: ["*"]。
 2. 权限**默认收窄**：没有明确说「所有人可写」就绝不给 create: ["*"]；outbound.allow 留空（默认拒绝出站）。
-3. 涉及登录需求才用 mode=builtin；纯展示类用 none。
+3. 涉及登录需求一律用 mode=platform（**AgenticOS 平台账号**，不支持应用自有
+   账号）；纯展示类用 none。
 4. 字段类型只有 string/text/number/boolean/enum；引用用户身份用 "ref": "user"（如 ownerId）。
 5. roles 只从 viewer/editor/admin 里选，够用即可。
 """

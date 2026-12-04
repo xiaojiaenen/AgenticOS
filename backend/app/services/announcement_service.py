@@ -100,7 +100,8 @@ class AnnouncementService:
             row = db.get(AnnouncementModel, announcement_id)
             if row is None:
                 raise KeyError("Announcement not found")
-            db.delete(row)
+            from app.services.soft_delete import soft_delete
+            soft_delete(row, db)
             db.commit()
 
     @staticmethod

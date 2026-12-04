@@ -4,7 +4,8 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.core.roles import is_admin_like
@@ -436,7 +437,13 @@ def list_gallery(user: UserModel = Depends(get_current_user)):
             item["item_type"] = pub.get("kind", "website")
             item["stack"] = pub.get("kind_label", "")
             item["deploy_url"] = pub.get("short_url")
-            item["cover_url"] = pub.get("cover_url")
+            # 封面：PPT 首屏 SVG / 文档截图 / 表格网格 SVG，统一走缩略图端点 ——
+            # 作品库/首页卡片因此能看到真实画面，而不是通用矢量占位图。
+            item["cover_url"] = (
+                f"/api/v1/published-items/{pub.get('id')}/thumbnail"
+                if pub.get("id") is not None
+                else None
+            )
             items.append(item)
     except Exception:  # noqa: BLE001 —— 文件型作品读取失败不影响网站作品
         _logger.warning("作品库合并文件型作品失败", exc_info=True)
@@ -461,11 +468,84 @@ def reset_private_access(
     return result
 
 
+def _private_site_notice(*, title: str, desc: str) -> "HTMLResponse":
+    """私密站点入口的说明页（替代裸 JSON 403）。
+
+    用户直接敲地址/误点无令牌链接时，看到 ``{"detail": "..."}`` 只会困惑。
+    这里给一张克制的说明卡：系统字体、中性灰阶、无渐变无表情 —— 和公开作品
+    的预览页同一套视觉，不做营销腔。
+
+    注意：`HTMLResponse` 必须**模块级**导入。此前它在函数体内 import，
+    导致返回类型注解 `"HTMLResponse"` 在求值时找不到名字（F821）——
+    注解是字符串形式所以运行时没炸，但任何 `get_type_hints()` 调用
+    （FastAPI 生成 OpenAPI、pydantic 校验、IDE 跳转）都会失败。
+    """
+    from html import escape
+
+    html = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{escape(title)}</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: #fafafa; color: #18181b;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }}
+  .card {{
+    max-width: 440px; width: 100%; background: #fff;
+    border: 1px solid #e4e4e7; border-radius: 16px; padding: 28px 28px 26px;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  }}
+  .badge {{
+    display: inline-block; font-size: 12px; font-weight: 600;
+    padding: 3px 10px; border-radius: 999px;
+    background: #f4f4f5; color: #52525b; margin-bottom: 14px;
+  }}
+  h1 {{ font-size: 19px; line-height: 1.45; margin: 0 0 10px; font-weight: 600; }}
+  .hint {{ font-size: 13.5px; line-height: 1.75; color: #71717a; margin: 0; }}
+  /* 深色模式规则必须放在基础规则**之后**：同优先级下后者覆盖前者，
+     反过来写会出现「深色背景 + 白卡片 + 浅色标题」的不可读组合。 */
+  @media (prefers-color-scheme: dark) {{
+    body {{ background: #09090b; color: #fafafa; }}
+    .card {{ background: #18181b; border-color: #27272a; }}
+    .badge {{ background: #27272a; color: #a1a1aa; }}
+    .hint {{ color: #a1a1aa; }}
+  }}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">私密作品</div>
+    <h1>{escape(title)}</h1>
+    <p class="hint">{escape(desc)}</p>
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(
+        html,
+        status_code=status.HTTP_403_FORBIDDEN,
+        headers={
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'"
+            )
+        },
+    )
+
+
 @router.get("/site/{slug}/{rel_path:path}")
 def serve_private_site(
     slug: str,
     rel_path: str,
     response: Response,
+    background_tasks: BackgroundTasks,
     t: str | None = Query(None, description="私密站点访问令牌（30 天，部署完成时签发）"),
     request: Request = None,  # type: ignore[assignment]
 ):
@@ -481,7 +561,7 @@ def serve_private_site(
     就是这么坏的）。所以首次带 ``t`` 访问时，把令牌种成该路径下的 cookie，
     后续子资源请求浏览器会自动带上，签名校验照旧生效。
     """
-    from app.core.security import decode_access_token
+    from app.core.security import TOKEN_TYP_WEBSITE_PRIVATE, decode_access_token
     from fastapi.responses import FileResponse
     import mimetypes
 
@@ -490,8 +570,6 @@ def serve_private_site(
     # 的落点。写库失败不影响响应。
     if (rel_path or "").strip().lstrip("/") in ("", "index.html", "./index.html"):
         try:
-            import asyncio as _aio
-
             from app.services.website_cover_service import record_view
 
             _ref = (request.headers.get("referer") or "") if request is not None else ""
@@ -505,13 +583,9 @@ def serve_private_site(
                 except Exception:  # noqa: BLE001
                     _host = ""
             _src = "gallery" if "gallery" in _ref else ("direct" if not _ref else "external")
-            _aio.get_running_loop().create_task(
-                _aio.to_thread(
-                    record_view, slug, source=_src, referer_host=_host, user_agent=_ua
-                )
+            background_tasks.add_task(
+                record_view, slug, source=_src, referer_host=_host, user_agent=_ua
             )
-        except RuntimeError:
-            pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -530,9 +604,11 @@ def serve_private_site(
     set_cookie = False
     if not token:
         if is_entry:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="缺少访问令牌：请通过作品库里的完整链接打开",
+            # 误点/直接敲地址：给说明页而不是裸 JSON（用户会困惑）
+            return _private_site_notice(
+                title="这个作品仅作者可见",
+                desc="该作品是私密作品，需要访问令牌才能打开。请回到 AgenticOS 作品库，"
+                     "从作品卡片重新进入；如果你是作者，作品库里的链接自带访问权限。",
             )
         # 子资源请求：浏览器只会回传 path 匹配的 cookie
         if request is not None:
@@ -545,11 +621,47 @@ def serve_private_site(
     else:
         set_cookie = True
 
-    payload = decode_access_token(token, secret=settings.auth_secret_key)
+    payload = decode_access_token(
+        token,
+        secret=settings.auth_secret_key,
+        expected_typ=TOKEN_TYP_WEBSITE_PRIVATE,
+    )
     if payload is None or payload.get("scope") != "website_private":
+        if is_entry:
+            return _private_site_notice(
+                title="访问链接无效或已过期",
+                desc="请回到 AgenticOS 作品库重新打开该作品；作者可以在作品库重置访问链接。",
+            )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="访问链接无效或已过期")
     if str(payload.get("slug")) != slug:
+        if is_entry:
+            return _private_site_notice(
+                title="访问链接与作品不匹配",
+                desc="请回到 AgenticOS 作品库重新打开该作品。",
+            )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="访问链接与项目不匹配")
+
+    # 查库校验站点仍处于 deployed 状态且 access_token 未被重置/撤销
+    from app.db.models import WebsiteDeployModel
+    from app.db.session import create_db_session
+    from sqlalchemy import select as _select
+
+    with create_db_session() as _db:
+        _deploy = _db.scalar(
+            _select(WebsiteDeployModel)
+            .where(WebsiteDeployModel.project_slug == slug)
+            .order_by(WebsiteDeployModel.created_at.desc())
+        )
+        if _deploy is None or _deploy.status != "deployed" or _deploy.access_token != token:
+            if is_entry:
+                return _private_site_notice(
+                    title="访问链接已失效或站点已下线",
+                    desc="请回到 AgenticOS 作品库重新打开；作者可以在作品库重置访问链接。",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="访问链接已失效或站点已下线",
+            )
 
     dist_dir = (Path(_WEBSITES_DIR) / slug / "dist").resolve()
     if not dist_dir.is_dir():

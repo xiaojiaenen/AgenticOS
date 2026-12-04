@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
@@ -97,6 +96,9 @@ class KnowledgeBaseCreate(BaseModel):
     slug: Optional[str] = Field(None, max_length=200)
     description: str = ""
     purpose: str = ""
+    # scope 是内部兼容字段（org=可共享 / personal=个人专属），产品上不再有
+    # 「组织」概念。用户侧创建时显式传 visibility="private" 即为「我的知识库」，
+    # 要分享时改成 public/restricted 即可，无需理解 scope。
     scope: str = Field("org", pattern="^(org|personal)$")
     visibility: str = Field("public", pattern="^(public|restricted|private)$")
 
@@ -429,7 +431,10 @@ def delete_knowledge_base(
     db.execute(delete(KBDocumentModel).where(KBDocumentModel.knowledge_base_id == kb_id))
     db.execute(delete(KBIngestTaskModel).where(KBIngestTaskModel.knowledge_base_id == kb_id))
     db.execute(delete(KBReviewItemModel).where(KBReviewItemModel.knowledge_base_id == kb_id))
-    db.delete(kb)
+    # 软删知识库本身：释放 slug 唯一键；子表已清但物理文件不动（恢复需重建索引）。
+    from app.services.soft_delete import soft_delete
+    soft_delete(kb, db, actor_id=current_user.id,
+                scramble_unique={"slug": lambda: f"{slug}-deleted-{kb_id}"})
     db.commit()
     # 删除知识库后必须失效检索器进程内缓存，否则最长 5 分钟内仍能搜到
     # 已删除库的 Wiki 页内容（编译链路已有此调用，删除路径曾遗漏）。
@@ -458,7 +463,7 @@ def list_kb_acl(
     """列出显式共享给谁（owner 与 admin 不在列表中，他们天生可见）。"""
     from app.services.knowledge.acl import list_grants
 
-    _kb_access(db, http_request, current_user, kb_id, "read")
+    _kb_access(db, http_request, current_user, kb_id, "read", permission_point="kb:acl")
     return {"knowledge_base_id": kb_id, "items": list_grants(db, kb_id)}
 
 
@@ -480,16 +485,10 @@ def replace_kb_acl(
     """
     from app.services.knowledge.acl import list_grants, replace_grants
 
-    kb = _kb_access(db, http_request, current_user, kb_id, "read", permission_point="kb:acl")
-    if not is_admin_like(current_user.role) and kb.owner_id != current_user.id:
-        _audit(
-            http_request, db, action="knowledge.acl_update", current_user=current_user,
-            result="deny", resource_type="knowledge_base", resource_id=kb_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="只有知识库创建者或管理员可以修改共享成员",
-        )
+    # 归属/全局权限由 _kb_access 统一裁决：显式 ACL 授权、owner 兜底、
+    # 以及矩阵里的 kb:acl 全局放行任选其一即可。旧版在此额外要求 owner，
+    # 导致被授予 kb:acl 的人仍无法操作，权限点形同虚设。
+    _kb_access(db, http_request, current_user, kb_id, "read", permission_point="kb:acl")
 
     # 解析 email → id，并校验被授权用户真实存在（避免写入悬空授权）
     resolved: list[dict] = []
@@ -585,9 +584,13 @@ async def upload_document(
     kb_id: int,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_perm("kb:upload_own", "kb:upload")),
 ):
-    """上传文档并提交编译任务到后台队列（需 kb:write）"""
+    """上传文档并提交编译任务。
+
+    ``kb:upload_own`` 是基础用户权利（只允许传自己的库，行级 ACL 继续校验），
+    ``kb:upload`` 是可管任意库的全局点。矩阵里关掉 upload_own 会真正挡住上传。
+    """
     # 检查知识库
     kb = _kb_access(db, http_request, current_user, kb_id, "write", permission_point="kb:upload")
 
@@ -673,7 +676,8 @@ async def upload_documents_batch(
     kb_id: int,
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    # 与单文件上传同一权限口径：批量入口不能绕过 kb:upload_own 开关
+    current_user: UserModel = Depends(require_any_perm("kb:upload_own", "kb:upload")),
 ):
     """批量导入文档（最多 50 个），逐个走与单文件上传完全相同的
     校验/落盘/编译流程，返回逐文件结果。
@@ -768,11 +772,9 @@ def delete_document(
             if page:
                 db.delete(page)
 
-    # 3) 删除物理文件
-    if doc.file_path and os.path.exists(doc.file_path):
-        os.remove(doc.file_path)
-
-    db.delete(doc)
+    # 软删文档：物理文件保留（恢复后仍可读），Wiki 页随全局过滤隐藏。
+    from app.services.soft_delete import soft_delete
+    soft_delete(doc, db, actor_id=current_user.id)
     db.commit()
     # 删除文档会连带删 Wiki 页，同样必须失效检索缓存（否则脏读 5 分钟）
     from app.services.knowledge.retrieval import invalidate_knowledge_cache
@@ -1136,7 +1138,7 @@ def update_review_item(
     current_user: UserModel = Depends(get_current_user),
 ):
     """处理审核任务（需 kb:write）"""
-    _kb_access(db, http_request, current_user, kb_id, "write")
+    _kb_access(db, http_request, current_user, kb_id, "write", permission_point="kb:edit")
     review = db.get(KBReviewItemModel, review_id)
     if not review or review.knowledge_base_id != kb_id:
         raise HTTPException(status_code=404, detail="审核项不存在")
@@ -1144,7 +1146,7 @@ def update_review_item(
     review.status = status
     review.resolution_note = resolution_note
     review.resolved_by = current_user.id
-    review.resolved_at = datetime.utcnow()
+    review.resolved_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(review)
 
@@ -1176,12 +1178,16 @@ def get_knowledge_graph(
         KBWikiPageModel.is_active.is_(True),
     )
     pages = db.execute(pages_stmt).scalars().all()
+    page_ids = {p.id for p in pages}
 
     # 获取所有链接作为边
-    links_stmt = select(KBWikiLinkModel).where(
-        KBWikiLinkModel.source_page_id.in_([p.id for p in pages])
+    links = (
+        db.execute(
+            select(KBWikiLinkModel).where(KBWikiLinkModel.source_page_id.in_(page_ids))
+        ).scalars().all()
+        if page_ids
+        else []
     )
-    links = db.execute(links_stmt).scalars().all()
 
     return {
         "nodes": [
@@ -1200,7 +1206,7 @@ def get_knowledge_graph(
                 "type": l.link_type,
             }
             for l in links
-            if l.target_page_id in [p.id for p in pages]
+            if l.target_page_id in page_ids
         ],
     }
 

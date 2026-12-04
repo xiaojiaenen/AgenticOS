@@ -13,7 +13,6 @@ from pathlib import Path
 
 from app.services.agent.native.builtin.file import (
     _collect_files,
-    _resolve_workspace_path,
     _truncate_text,
     DEFAULT_READ_LIMIT,
 )
@@ -27,7 +26,7 @@ _SCOPED_FILE_TOOL_NAMES = (
     "read_text_file",
     "write_text_file",
     "append_text_file",
-    "replace_in_file",
+    "replace_text_in_file",
     "delete_file",
     "list_files",
     "file_to_md",
@@ -46,15 +45,42 @@ def _effective_workspace() -> str:
 
     优先级：
       1. website 模式已绑定项目目录 → 用它（建站工具链依赖这个语义）
-      2. 否则 → 当前会话工作区 ``data/workspaces/u<uid>/s<sid>/``
+      2. website 模式但绑定丢失 → 按 user/session 前缀探测最新项目目录
+      3. 否则 → 当前会话工作区 ``data/workspaces/u<uid>/s<sid>/``
 
     **绝不回退到 ``"."``**：那等于把进程 cwd（容器里是 ``/app``，含后端源码与
     全部用户数据）当成用户的 workspace。会话上下文缺失时抛错，让上层看到
     真实原因，而不是悄悄把 AI 放进 /app。
     """
-    wd = get_current_website_dir()
-    if wd:
-        return wd
+    from app.core.data_path import get_current_response_mode
+
+    # 只有 website 模式才认网站项目绑定。会话级缓存（_website_dir_cache）
+    # 会跨轮保留，同一会话切到「通用助手」后 ContextVar 里仍可能是旧项目
+    # 目录 —— 不按模式隔离的话，通用模式的文件工具会悄悄绑到网站项目，
+    # 表现为「工作区根目录在轮次间漂移」，读写位置完全不可预测。
+    if get_current_response_mode() == "website":
+        wd = get_current_website_dir()
+        if wd:
+            return wd
+
+    # 绑定丢失兜底（线上实测）：LangGraph 每个工具调用跑在独立 task，
+    # ``copy_template`` 里 set() 的 ContextVar 不会回写父上下文 —— 同一轮里
+    # 后续文件工具看不到刚复制的项目目录；后端重启也会清空进程内缓存。
+    # 此时若仍是 website 模式，按 user/session 前缀探测最新项目目录，
+    # 绝不能落到会话工作区（否则读 js/main.js 全是「文件不存在」）。
+    if get_current_response_mode() == "website":
+        try:
+            from app.tools.website_tools import _resolve_current_project
+
+            project = _resolve_current_project()
+        except Exception:  # noqa: BLE001 —— 探测失败走会话工作区
+            project = None
+        if project is not None:
+            from app.core.data_path import set_current_website_dir
+
+            set_current_website_dir(str(project))
+            return str(project)
+
     workspace = current_workspace_dir(create=True)
     if workspace is None:
         raise RuntimeError(
@@ -72,6 +98,59 @@ def _effective_workspace() -> str:
 # 用 set 而非单个标记：同一进程会服务多个会话。集合本身无上限风险 ——
 # 每个元素只是一个路径字符串，且工作区数量远小于会话数量级。
 _layout_ready: set[str] = set()
+
+
+def _scope_roots() -> list[Path]:
+    """本次调用允许访问的两个根：当前网站项目 + 当前会话工作区。"""
+    roots: list[Path] = [Path(_effective_workspace()).resolve()]
+    session_ws = current_workspace_dir(create=False)
+    if session_ws is not None:
+        resolved = Path(session_ws).resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _root_containing(target: Path) -> Path:
+    for root in _scope_roots():
+        if target == root or root in target.parents:
+            return root
+    raise ValueError(
+        f"路径不在当前项目/会话工作区内: {target}。"
+        "项目文件请用相对路径（如 index.html、src/main.js）；"
+        "如果这是本会话的网站项目，请让用户切换到「网站工程师」智能体后再修改，"
+        "不要在通用模式下反复尝试。"
+    )
+
+
+def _resolve_scoped_path(path: str) -> Path:
+    """解析作用域内路径，并兼容内置文件工具的 data/ 虚拟绝对路径。
+
+    为什么需要这一层：DeepAgents 内置的 ``ls`` / ``glob`` / ``read_file``
+    以 ``data/`` 为根，模型看到并自然复用的是 ``/websites/<slug>/src/x.js``
+    这类虚拟绝对路径；而本模块的 ``read_text_file`` / ``write_text_file``
+    以项目目录为根。两套路径语义并存时，模型会拿虚拟路径调作用域工具，
+    得到「路径必须位于 workspace 内」，然后在两套工具间反复试错
+    （线上实测：一次修复跑出 30+ 次失败调用）。
+
+    这里把落在**当前项目或当前会话工作区**内的虚拟路径归一成目标路径；
+    越界仍然拒绝 —— 不因为兼容路径写法而扩大可访问范围。
+    """
+    raw = (path or "").strip() or "."
+    ws = Path(_effective_workspace()).resolve()
+    if raw.startswith("/"):
+        from app.core.data_path import DATA_DIR
+
+        candidate = (Path(DATA_DIR) / raw.lstrip("/")).resolve()
+        _root_containing(candidate)
+        return candidate
+    target = (ws / raw).resolve()
+    if target != ws and ws not in target.parents:
+        raise ValueError(
+            f"路径必须位于 workspace 内: {raw}。"
+            "项目文件请用相对路径（如 index.html、src/main.js）。"
+        )
+    return target
 
 
 def _ensure_workspace_layout(workspace: str) -> None:
@@ -114,14 +193,13 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="read_text_file",
-        description="读取当前网站项目内的文本文件内容。路径为相对路径（如 css/style.css）。",
+        description="读取当前工作区内的文本文件。网站模式根目录是当前项目，其他模式是会话工作区。优先用相对路径（如 css/style.css）；也接受 ls/glob 显示的 /websites/... 虚拟路径。",
         display_name="读取文本文件",
     )
     def read_text_file(
-        path: str, max_chars: int = DEFAULT_READ_LIMIT, workspace: str | None = None,
+        path: str, max_chars: int = DEFAULT_READ_LIMIT,
     ) -> dict:
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         if not target.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
         text = target.read_text(encoding="utf-8")
@@ -136,7 +214,7 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="write_text_file",
-        description="写入当前网站项目内的文本文件。路径为相对路径（如 src/main.js）。默认不覆盖已有文件，overwrite=true 时才覆盖。",
+        description="写入当前工作区内的文本文件。网站模式根目录是当前项目，其他模式是会话工作区。优先用相对路径（如 src/main.js）；也接受 /websites/... 虚拟路径。已有文件会被覆盖。",
         side_effect=True,
         requires_approval=True,
         display_name="写入文本文件",
@@ -144,11 +222,11 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
     def write_text_file(
         path: str,
         content: str,
-        overwrite: bool = False,
-        workspace: str | None = None,
+        # 网站项目里的文件全部来自模板复制/本会话生成：默认覆盖，否则模型每次
+        # 改模板都要先失败一次（"文件已存在，设置 overwrite=true 可覆盖"）。
+        overwrite: bool = True,
     ) -> dict:
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         if target.exists() and target.is_dir():
             raise IsADirectoryError(f"目标是目录，不能写入文件: {path}")
         if target.exists() and not overwrite:
@@ -161,16 +239,15 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="append_text_file",
-        description="追加内容到当前网站项目内的文本文件。路径为相对路径。",
+        description="追加内容到当前工作区内的文本文件。优先用相对路径；也接受 /websites/... 虚拟路径。",
         side_effect=True,
         requires_approval=True,
         display_name="追加文本文件",
     )
     def append_text_file(
-        path: str, content: str, workspace: str | None = None,
+        path: str, content: str,
     ) -> dict:
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         if target.exists() and target.is_dir():
             raise IsADirectoryError(f"目标是目录，不能追加文件: {path}")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -180,7 +257,7 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="replace_text_in_file",
-        description="修改当前网站项目内文本文件：把 old_text 替换为 new_text。路径为相对路径。",
+        description="修改当前工作区内文本文件：把 old_text 替换为 new_text。优先用相对路径；也接受 /websites/... 虚拟路径。",
         side_effect=True,
         requires_approval=True,
         display_name="替换文件内容",
@@ -190,12 +267,10 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
         old_text: str,
         new_text: str,
         count: int = -1,
-        workspace: str | None = None,
     ) -> dict:
         if not old_text:
             raise ValueError("old_text 不能为空")
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         if not target.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
         text = target.read_text(encoding="utf-8")
@@ -213,14 +288,13 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="delete_file",
-        description="删除当前网站项目内的单个文件。只删除文件，不删除目录。路径为相对路径。",
+        description="删除当前工作区内的单个文件（不删目录）。优先用相对路径；也接受 /websites/... 虚拟路径。",
         side_effect=True,
         requires_approval=True,
         display_name="删除文件",
     )
-    def delete_file(path: str, workspace: str | None = None) -> dict:
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+    def delete_file(path: str) -> dict:
+        target = _resolve_scoped_path(path)
         if not target.exists():
             raise FileNotFoundError(f"文件不存在: {path}")
         if not target.is_file():
@@ -230,22 +304,20 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="list_files",
-        description="列出当前网站项目内指定目录下的文件和子目录（默认递归 3 层，最多返回 200 项）。路径为相对路径。",
+        description="列出当前工作区内指定目录下的文件和子目录（默认递归 3 层，最多 200 项）。优先用相对路径；也接受 /websites/... 虚拟路径。",
         display_name="列出文件",
     )
     def list_files(
         path: str = ".",
         max_depth: int = 3,
         max_files: int = 200,
-        workspace: str | None = None,
     ) -> dict:
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         if not target.exists():
             raise FileNotFoundError(f"路径不存在: {path}")
         if not target.is_dir():
             raise NotADirectoryError(f"路径不是目录: {path}")
-        workspace_root = Path(ws).resolve()
+        workspace_root = _root_containing(target)
         entries, truncated = _collect_files(target, max_depth, max_files, workspace_root)
         return {
             "ok": True,
@@ -257,14 +329,13 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
 
     @registry.tool(
         name="file_to_md",
-        description="将文件转换为 markdown 供大模型阅读，支持常见文本文件、pptx,docx,xlsx,xls,pdf 等。路径为相对路径。",
+        description="将文件转换为 markdown 供大模型阅读，支持常见文本文件、pptx、docx、xlsx、xls、pdf 等。优先用相对路径；也接受 /websites/... 虚拟路径。",
         display_name="文件转Markdown",
     )
-    def file_to_md(path: str, workspace: str | None = None):
+    def file_to_md(path: str):
         from markitdown import MarkItDown
 
-        ws = workspace or _effective_workspace()
-        target = _resolve_workspace_path(path, workspace=ws)
+        target = _resolve_scoped_path(path)
         try:
             md_converter = MarkItDown()
             result = md_converter.convert(str(target))

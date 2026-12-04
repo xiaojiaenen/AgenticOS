@@ -27,7 +27,11 @@ from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.data_path import WEBSITES_DIR, _parse_dir_name
 from app.core.roles import is_admin_like
-from app.core.security import create_access_token, decode_access_token
+from app.core.security import (
+    TOKEN_TYP_WEBSITE_PREVIEW,
+    create_access_token,
+    decode_access_token,
+)
 from app.db.models import UserModel
 
 _logger = logging.getLogger("website.preview")
@@ -43,6 +47,7 @@ def issue_preview_token(*, user_id: int, session_id: str, slug: str) -> str:
         {"sub": str(user_id), "scope": "website_preview", "sid": session_id, "slug": slug},
         secret=get_settings().auth_secret_key,
         expires_in_seconds=_PREVIEW_TTL_SECONDS,
+        token_typ=TOKEN_TYP_WEBSITE_PREVIEW,
     )
 
 
@@ -89,7 +94,11 @@ def serve_preview(
     靠短时签名 —— 签名绑定 user_id / session_id / slug，别人拿不到有效
     令牌，也无法把令牌挪用到别的项目上。
     """
-    payload = decode_access_token(token, secret=get_settings().auth_secret_key)
+    payload = decode_access_token(
+        token,
+        secret=get_settings().auth_secret_key,
+        expected_typ=TOKEN_TYP_WEBSITE_PREVIEW,
+    )
     if payload is None or payload.get("scope") != "website_preview":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="预览令牌无效或已过期")
     if str(payload.get("slug")) != slug:

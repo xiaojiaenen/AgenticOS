@@ -30,23 +30,19 @@ async def get_suggestions(
 ) -> dict:
     """根据用户输入前缀，返回历史输入建议。
 
-    优先匹配当前用户的输入，不足时补充全局热门输入。
+    只匹配**当前用户自己**的历史输入。曾经的"不足时补充全局热门输入"
+    已下线：那个全局池是从所有用户的私聊原文里抽出来的（跨用户隐私泄漏）。
+    若要提供公共词条，应由管理员显式维护一份白名单，而不是从用户原文生成。
     """
     cache = get_cache_service()
 
-    # 先搜当前用户的
+    # 只搜当前用户的
     user_suggestions = await cache.suggest_input(current_user.id, q, limit=limit)
 
-    # 不足时补充全局的
-    remaining = limit - len(user_suggestions)
-    global_suggestions = []
-    if remaining > 0:
-        global_suggestions = await cache.suggest_global(q, limit=remaining)
-
-    # 合并去重
+    # 去重（同一次输入可能命中多个片段）
     seen = set()
     suggestions = []
-    for s in user_suggestions + global_suggestions:
+    for s in user_suggestions:
         if s not in seen:
             seen.add(s)
             suggestions.append(s)

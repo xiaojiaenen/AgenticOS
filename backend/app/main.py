@@ -59,6 +59,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         logger.critical("Database initialization failed. Check DATABASE_URL and disk space.", exc_info=True)
         raise
 
+    # 网站部署自愈：上次进程在"批准之后、发布之前"被杀会留下
+    # status=approved/publishing 的半状态。启动时重新执行或标 failed，
+    # 否则这些记录卡在没有重试入口的中间态。
+    try:
+        from app.services.website_deploy_service import WebsiteDeployService
+
+        recovered = await asyncio.to_thread(WebsiteDeployService.self_heal_stuck_deploys)
+        if recovered:
+            logger.warning("startup: recovered %d stuck website deploys", recovered)
+    except Exception:  # noqa: BLE001 —— 自愈失败不阻断启动
+        logger.warning("website deploy self-heal skipped at startup", exc_info=True)
+
     # 初始化 Redis（留空则使用内存 fallback）
     await init_redis(settings.redis_url, settings.redis_cluster)
 
@@ -95,6 +107,25 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # 从数据库加载历史输入到缓存
     from app.services.cache_service import get_cache_service
     await get_cache_service().load_history_from_db()
+
+    # 记忆检索预热（后台，不阻塞启动）：
+    # 本地 embedding 模型首次加载 + 索引构建在冷启动时可能是数十秒甚至
+    # 数分钟级。若发生在用户第一个请求里，SSE 在产出任何事件前就静默长时间
+    # 无数据，前端 60s 空闲超时会中断请求 —— 用户看到「没有任何输出就停止」。
+    async def _warm_memory_retriever() -> None:
+        try:
+            from app.services.memory_retriever import get_retriever
+
+            await get_retriever().retrieve(0, "warmup", layers=("L1",), char_budget=128, limit=1)
+            logger.info("memory retriever warmed up")
+        except Exception:  # noqa: BLE001 —— 预热失败不影响启动
+            logger.debug("memory retriever warmup failed", exc_info=True)
+
+    if (settings.environment or "").strip().lower() != "test":
+        try:
+            asyncio.create_task(_warm_memory_retriever())
+        except RuntimeError:
+            pass
 
     # M6-C：幂等写入 Casbin 内置策略与内置角色（失败不阻断启动）
     try:
@@ -138,6 +169,29 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await llm_gate.shutdown()
     except Exception:
         logger.warning("Failed to release LLM gate slots on shutdown", exc_info=True)
+
+    # 关闭所有缓存 agent 的 LLM 网关连接池（§5.2）。
+    # 正常情况下淘汰钩子会关，但进程退出时缓存里还有存活 agent ——
+    # 不显式关就靠 GC，httpx.AsyncClient 的连接与 SSL 上下文会拖到
+    # 解释器退出，容器里表现为"优雅停止超时后被 SIGKILL"。
+    try:
+        from app.services.agent.service import get_agent_service
+
+        _svc = get_agent_service()
+        _closed = 0
+        for _key, _agent in list(getattr(_svc, "_agents", {}).items()):
+            _aclose = getattr(getattr(_agent, "llm", None), "aclose", None)
+            if _aclose is None:
+                continue
+            try:
+                await _aclose()
+                _closed += 1
+            except Exception:  # noqa: BLE001 —— 单个关闭失败不阻断其余
+                logger.debug("关闭 agent 网关失败", exc_info=True)
+        if _closed:
+            logger.info("shutdown: closed %d cached agent LLM gateways", _closed)
+    except Exception:  # noqa: BLE001 —— 关闭失败不该阻断进程退出
+        logger.warning("Failed to close cached agent gateways on shutdown", exc_info=True)
     from app.services.otel_service import shutdown_otel
     try:
         shutdown_otel()
@@ -148,6 +202,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await stop_policy_listener()
     except Exception:
         logger.warning("Failed to stop policy listener on shutdown", exc_info=True)
+    from app.services.agent.checkpointer import close_async_checkpointers
+    try:
+        await close_async_checkpointers()
+    except Exception:
+        logger.warning("Failed to close checkpointers on shutdown", exc_info=True)
     await close_redis()
 
 
@@ -194,12 +253,20 @@ async def value_error_handler(_request: Request, exc: ValueError) -> JSONRespons
 async def limit_request_size(request: Request, call_next):
     max_size = 32 * 1024 * 1024  # 32 MB
     content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > max_size:
-        return JSONResponse(
-            status_code=413,
-            content={"detail": "Request body too large."},
-        )
-    return await call_next(request)
+    if content_length:
+        try:
+            parsed_len = int(content_length)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+        if parsed_len > max_size:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "Request body too large."},
+            )
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 @app.middleware("http")

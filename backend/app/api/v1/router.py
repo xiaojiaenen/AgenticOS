@@ -24,6 +24,7 @@ from app.api.v1.endpoints.llmops import router as llmops_router
 from app.api.v1.endpoints.mcp_admin import router as mcp_admin_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.permissions import router as permissions_router
+from app.api.v1.endpoints.recycle_bin import router as recycle_bin_router
 from app.api.v1.endpoints.settings import router as settings_router
 from app.api.v1.endpoints.skills import router as skills_router
 from app.api.v1.endpoints.suggest import router as suggest_router
@@ -63,6 +64,7 @@ router.include_router(llm_providers_router)
 router.include_router(llmops_router)
 router.include_router(memory_router)
 router.include_router(permissions_router)
+router.include_router(recycle_bin_router)
 router.include_router(settings_router)
 router.include_router(skills_router)
 router.include_router(suggest_router)

@@ -27,12 +27,16 @@ import secrets
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
-from app.db.models import AppMembershipModel, AppModel, AppRecordModel, AppUserModel
+from app.core.security import (
+    TOKEN_TYP_APP_USER,
+    create_access_token,
+    decode_access_token,
+)
+from app.db.models import AppAccessModel, AppMembershipModel, AppModel, AppRecordModel, AppUserModel
 from app.services.app_platform import manifest as manifest_module
 
 logger = logging.getLogger("agenticos.app_platform")
@@ -168,60 +172,6 @@ class AppPlatformService:
 
     # ── 应用账号与令牌 ────────────────────────────────────────────────
 
-    def signup_app_user(
-        self,
-        db: Session,
-        app: AppModel,
-        *,
-        email: str,
-        password: str,
-        display_name: str = "",
-    ) -> tuple[AppUserModel, list[str]]:
-        """注册应用终端用户（仅 manifest auth.allowSignup = true 时）。
-
-        初始角色取 manifest.auth.roles 的第一个（viewer 优先）；角色随时可由
-        membership 调整 —— 令牌里不写角色，改完立即生效。
-        """
-        manifest = _load_manifest(app)
-        if manifest.get("auth", {}).get("mode") != "builtin":
-            raise AppForbidden("该应用未启用平台托管登录")
-        if not manifest.get("auth", {}).get("allowSignup"):
-            raise AppForbidden("该应用未开放注册", status_code=403)
-
-        email = (email or "").strip().lower()
-        if not email or "@" not in email:
-            raise AppPlatformError("邮箱格式不正确")
-        if not password or len(password) < 8:
-            raise AppPlatformError("密码长度至少 8 位")
-
-        existing = db.scalar(select(AppUserModel).where(AppUserModel.app_id == app.id, AppUserModel.email == email))
-        if existing is not None:
-            raise AppPlatformError("该邮箱已注册", status_code=409)
-
-        user = AppUserModel(
-            app_id=app.id,
-            email=email,
-            password_hash=hash_password(password),
-            display_name=(display_name or "").strip()[:120],
-        )
-        db.add(user)
-        db.flush()  # 拿到自增 id 再建 membership
-        roles = self.default_roles(manifest)
-        db.add(AppMembershipModel(app_id=app.id, app_user_id=user.id, roles=roles))
-        db.commit()
-        db.refresh(user)
-        return user, roles
-
-    def authenticate_app_user(self, db: Session, app: AppModel, *, email: str, password: str) -> AppUserModel | None:
-        """应用终端用户登录校验：邮箱 + 密码（Argon2id 双验）。"""
-        email = (email or "").strip().lower()
-        user = db.scalar(select(AppUserModel).where(AppUserModel.app_id == app.id, AppUserModel.email == email))
-        if user is None or not user.is_active:
-            return None
-        if not verify_password(password, user.password_hash):
-            return None
-        return user
-
     def sign_app_token(self, app_id: str, user_id: int) -> str:
         """签发应用级用户令牌：payload 只有 app_id / user_id（+ iat/exp），24h。
 
@@ -231,11 +181,84 @@ class AppPlatformService:
             {"app_id": app_id, "user_id": user_id},
             secret=get_settings().auth_secret_key,
             expires_in_seconds=APP_TOKEN_EXPIRE_SECONDS,
+            token_typ=TOKEN_TYP_APP_USER,
         )
+
+    def login_with_platform(
+        self,
+        db: Session,
+        app: AppModel,
+        *,
+        platform_user_id: int,
+        email: str,
+        display_name: str = "",
+    ) -> tuple[AppUserModel, list[str], bool]:
+        """平台账号登录 → 映射/创建应用账号（auth.mode = platform）。
+
+        - 同一平台用户在**同一应用内只有一条** app_user（platform_user_id
+          唯一索引兜底），重复登录复用；
+        - 若该邮箱已存在历史 builtin 应用账号，直接关联平台账号，避免一个
+          用户两条记录（后续 builtin 密码登录仍可用，但账号已绑定平台身份）；
+        - 应用内角色仍来自 membership（默认按 manifest roles 取 viewer），
+          与平台账号的角色无关 —— 权限语义不变。
+
+        返回 (app_user, roles, created)。
+        """
+        manifest = _load_manifest(app)
+        auth = manifest.get("auth") or {}
+        if auth.get("mode") != "platform":
+            raise AppForbidden("该应用未启用 AgenticOS 账号登录（auth.mode != platform）")
+        if not self.has_access(db, app, platform_user_id):
+            raise AppForbidden("该应用仅限指定成员访问", status_code=403)
+
+        email = (email or "").strip().lower()
+        user = db.scalar(
+            select(AppUserModel).where(
+                AppUserModel.app_id == app.id,
+                AppUserModel.platform_user_id == platform_user_id,
+            )
+        )
+        created = False
+        if user is None:
+            # 同邮箱的历史应用账号：直接关联，避免重复账号
+            user = db.scalar(
+                select(AppUserModel).where(
+                    AppUserModel.app_id == app.id,
+                    AppUserModel.email == email,
+                )
+            )
+            if user is not None:
+                user.platform_user_id = platform_user_id
+            else:
+                user = AppUserModel(
+                    app_id=app.id,
+                    email=email or f"user-{platform_user_id}@platform.local",
+                    platform_user_id=platform_user_id,
+                    display_name=(display_name or "").strip()[:120],
+                )
+                db.add(user)
+                db.flush()
+                created = True
+
+        if not user.is_active:
+            raise AppForbidden("该应用账号已被禁用")
+
+        roles = self.get_membership(db, app.id, user.id)
+        if not roles:
+            roles = self.default_roles(manifest)
+            db.add(AppMembershipModel(app_id=app.id, app_user_id=user.id, roles=roles))
+        db.commit()
+        db.refresh(user)
+        return user, roles, created
+
 
     def decode_app_token(self, token: str) -> dict[str, Any] | None:
         """校验并解码应用令牌；签名/过期/格式任何失败返回 None。"""
-        payload = decode_access_token(token, secret=get_settings().auth_secret_key)
+        payload = decode_access_token(
+            token,
+            secret=get_settings().auth_secret_key,
+            expected_typ=TOKEN_TYP_APP_USER,
+        )
         if payload is None or not isinstance(payload.get("app_id"), str) or payload.get("user_id") is None:
             return None
         return payload
@@ -281,6 +304,25 @@ class AppPlatformService:
         db.refresh(row)
         return row
 
+    @staticmethod
+    def has_access(db: Session, app: AppModel, platform_user_id: int | None) -> bool:
+        """平台账号访问控制：access_mode=all 放行；allowlist 实时查名单。
+
+        实时查而不是查令牌：管理员把某人移出名单后，其已签发的应用令牌
+        立即失效（与 membership 实时查同一原则）。
+        """
+        if (app.access_mode or "all") != "allowlist":
+            return True
+        if platform_user_id is None:
+            return False
+        row = db.scalar(
+            select(AppAccessModel.id).where(
+                AppAccessModel.app_id == app.id,
+                AppAccessModel.user_id == platform_user_id,
+            )
+        )
+        return row is not None
+
     def resolve_principal(
         self,
         db: Session,
@@ -294,7 +336,7 @@ class AppPlatformService:
         - 无令牌且应用为公开只读（auth.mode = none）→ 匿名主体（roles=[]）；
         - 令牌无效/过期 → 401；**令牌的 app_id 与路径应用不一致 → 403**
           （安全清单第一条：防跨应用越权，本场景令牌本身签名有效，是作用域错）；
-        - 命中令牌后实时查 membership 得到角色。
+        - 命中令牌后实时查 membership 得到角色；白名单应用实时查访问权限。
         """
         if not token:
             if allow_anonymous and _auth_mode(_load_manifest(app)) == "none":
@@ -313,6 +355,8 @@ class AppPlatformService:
         )
         if user is None or not user.is_active:
             raise AppAuthError("应用账号不存在或已停用")
+        if (app.access_mode or "all") == "allowlist" and not self.has_access(db, app, user.platform_user_id):
+            raise AppForbidden("该应用仅限指定成员访问", status_code=403)
 
         return {
             "user_id": user.id,
@@ -435,7 +479,16 @@ class AppPlatformService:
     # ── 记录 CRUD ────────────────────────────────────────────────────
 
     def _require_deployed_model(self, app: AppModel, model_name: str) -> dict[str, Any]:
-        """数据端点前置检查：应用已部署 + 模型在生效 manifest 里声明。"""
+        """数据端点前置检查：应用已审批生效 + 模型在生效 manifest 里声明。
+
+        **审批闸门**：agent 自动创建的应用只是 pending 候选版本，管理员批准前
+        数据接口一律 403（明确说明原因），不允许"先用了再说"。
+        """
+        if app.status != "deployed" or not app.manifest_json:
+            raise AppForbidden(
+                "应用尚未通过管理员审批，数据接口不可用；请等待审批通过后再使用",
+                status_code=403,
+            )
         manifest = _load_manifest(app)
         for model_def in manifest.get("models") or []:
             if isinstance(model_def, dict) and model_def.get("name") == model_name:
@@ -470,11 +523,18 @@ class AppPlatformService:
         order: str = "desc",
         limit: int = 50,
         offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int]:
         """列表：行级过滤在查询层注入（3.2「平台在查询层直接注入条件」）。
 
-        where 等值过滤当前在 Python 侧做（SQLite/PG JSON 方言差异大，
-        第一步优先正确性）；行集硬上限 MAX_LIST_FETCH 防失控。
+        **返回 `(items, total)`**（§5.3/§5.4）：此前只返回 list，且
+        `offset/limit` 是在 Python 里对已加载的行切片 —— 客户端无法区分
+        "没有更多数据" 和 "被截断"，`offset > MAX_LIST_FETCH` 时静默返回空。
+
+        分页与计数下推到 SQL：
+        - 无条件时 `count(*)` + `limit/offset` 全在库里做
+        - 有 `where` 时 JSON 等值过滤在 Python 侧做（SQLite/PG 的 JSON
+          方言差异大，第一步优先正确性），但**仍返回真实 total**
+          （过滤后的长度），客户端能正确翻页
         """
         model_def = self._require_deployed_model(app, model_name)
         perms = self._model_perms(model_def)
@@ -496,15 +556,32 @@ class AppPlatformService:
         order_column = {"createdAt": AppRecordModel.created_at, "updatedAt": AppRecordModel.updated_at}.get(order_by)
         if order_column is None:
             raise AppPlatformError("order_by 只支持 createdAt / updatedAt")
-        stmt = stmt.order_by(order_column.desc() if order == "desc" else order_column.asc()).limit(MAX_LIST_FETCH)
+        stmt = stmt.order_by(order_column.desc() if order == "desc" else order_column.asc())
 
-        rows = list(db.scalars(stmt).all())
+        eff_limit = max(1, min(limit, MAX_LIST_LIMIT))
+        eff_offset = max(0, offset)
+
         if where:
             unknown = [k for k in where if k not in {f.get("name") for f in model_def.get("fields") or []}]
             if unknown:
                 raise AppPlatformError(f"where 含未声明字段: {unknown}")
+            # 有 JSON 过滤：只能在 Python 侧筛（方言差异），但保留
+            # MAX_LIST_FETCH 硬上限防内存失控，并返回过滤后的真实 total。
+            rows = list(db.scalars(stmt.limit(MAX_LIST_FETCH)).all())
             rows = [r for r in rows if isinstance(r.data, dict) and all(r.data.get(k) == v for k, v in where.items())]
-        return [self._serialize(r) for r in rows[offset : offset + max(1, min(limit, MAX_LIST_LIMIT))]]
+            total = len(rows)
+            page = rows[eff_offset : eff_offset + eff_limit]
+            return [self._serialize(r) for r in page], total
+
+        # 无条件：计数与分页全部下推 SQL（不再把整表拉进内存）
+        total = int(
+            db.scalar(
+                select(func.count()).select_from(stmt.subquery())
+            )
+            or 0
+        )
+        page_rows = list(db.scalars(stmt.offset(eff_offset).limit(eff_limit)).all())
+        return [self._serialize(r) for r in page_rows], total
 
     def get_record(
         self, db: Session, app: AppModel, env: str, model_name: str, record_id: str, principal: dict[str, Any] | None

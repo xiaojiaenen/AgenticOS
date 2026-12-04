@@ -177,7 +177,7 @@ class SkillService:
 
         with tempfile.TemporaryDirectory(prefix="agenticos-skill-") as temp_dir_name:
             temp_dir = Path(temp_dir_name)
-            archive_path = temp_dir / filename
+            archive_path = temp_dir / "upload.zip"
             archive_path.write_bytes(content)
 
             with zipfile.ZipFile(archive_path) as archive:
@@ -221,7 +221,7 @@ class SkillService:
                 # 数量不一致 = 至少有一个静默漏装，同样按整体失败处理
                 for installed in results:
                     try:
-                        self.delete(int(installed["id"]))
+                        self.purge(int(installed["id"]))
                     except Exception:  # noqa: BLE001 - 回滚尽最大努力
                         _logger.warning("回滚 skill 安装失败: %s", installed.get("slug"), exc_info=True)
                 raise ValueError("以下技能执行失败：\n" + "\n".join(errors) or "多技能包安装不完整，已回滚")
@@ -285,21 +285,28 @@ class SkillService:
             return self._serialize(row)
 
     def delete(self, skill_id: int) -> None:
-        entry_dir = None
         with self.session_factory() as db:
             row = db.get(SkillModel, skill_id)
             if row is None:
                 raise KeyError("Skill not found")
-
-            entry_dir = self._storage_entry_dir(row.slug)
-            db.execute(delete(AgentProfileSkillModel).where(AgentProfileSkillModel.skill_id == row.id))
-            db.delete(row)
-
-            # 先 commit 再删目录：commit 失败时目录必须保留（原实现先 rmtree
-            # 再 commit，commit 失败 → DB 行还在但文件没了，技能变成空壳）。
+            # 软删：目录与绑定保留，恢复后仍是完整技能（不 rmtree、不删绑定）。
+            from app.services.soft_delete import soft_delete
+            soft_delete(row, db)
             db.commit()
-            if entry_dir.exists():
-                shutil.rmtree(entry_dir, ignore_errors=True)
+
+    def purge(self, skill_id: int) -> None:
+        """物理删除（仅用于安装失败回滚）：DB 行 + 目录一起清掉。"""
+        with self.session_factory() as db:
+            row = db.scalar(
+                select(SkillModel).where(SkillModel.id == skill_id).execution_options(include_deleted=True)
+            )
+            if row is None:
+                return
+            entry_dir = self._storage_entry_dir(row.slug)
+            db.execute(delete(AgentProfileSkillModel).where(AgentProfileSkillModel.skill_id == skill_id))
+            db.delete(row)
+            db.commit()
+            shutil.rmtree(entry_dir, ignore_errors=True)
 
     def get_runtime_skills(self, skill_ids: list[int]) -> tuple[RuntimeSkill, ...]:
         if not skill_ids:
@@ -388,10 +395,23 @@ class SkillService:
 
     @staticmethod
     def _validate_zip_members(archive: zipfile.ZipFile) -> None:
-        for member in archive.infolist():
+        import stat as _stat
+        max_members = 500
+        max_uncompressed_bytes = 100 * 1024 * 1024  # 100 MB
+        infos = archive.infolist()
+        if len(infos) > max_members:
+            raise ValueError(f"Archive contains too many entries (max {max_members})")
+        total_size = 0
+        for member in infos:
+            mode = (member.external_attr >> 16) & 0o170000
+            if _stat.S_ISLNK(mode):
+                raise ValueError(f"Symlink entry not allowed in skill archive: {member.filename}")
             path = Path(member.filename)
-            if path.is_absolute() or ".." in path.parts:
+            if path.is_absolute() or ".." in path.parts or member.filename.startswith(("/", "\\")):
                 raise ValueError(f"Unsafe file path in archive: {member.filename}")
+            total_size += max(0, int(member.file_size))
+            if total_size > max_uncompressed_bytes:
+                raise ValueError("Skill archive exceeds maximum uncompressed size (100 MB)")
 
     @staticmethod
     def _render_skill_markdown(*, name: str, description: str, instruction: str) -> str:

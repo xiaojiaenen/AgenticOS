@@ -66,6 +66,14 @@ def save_email_credentials(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Save email credentials. Validates connection before saving."""
+    from app.services.intranet_policy import IntranetAccessDenied, guard_url
+
+    for host_label, host_val in (("IMAP", body.imap_host), ("SMTP", body.smtp_host)):
+        try:
+            guard_url(f"https://{host_val}")
+        except (ValueError, IntranetAccessDenied) as exc:
+            return {"error": f"{host_label} 服务器地址不被允许: {exc}"}
+
     # Test IMAP connection
     try:
         if body.imap_ssl:
@@ -78,8 +86,8 @@ def save_email_credentials(
         return {"error": "IMAP 登录失败，请检查邮箱地址和密码"}
     except socket.timeout:
         return {"error": "IMAP 连接超时（15秒），请检查服务器地址和端口"}
-    except Exception as e:
-        return {"error": f"IMAP 连接失败: {e}"}
+    except Exception:
+        return {"error": "IMAP 连接失败，请检查服务器地址、端口和网络设置"}
 
     # Test SMTP connection
     try:
@@ -93,8 +101,8 @@ def save_email_credentials(
         return {"error": "SMTP 登录失败，请检查邮箱地址和密码"}
     except socket.timeout:
         return {"error": "SMTP 连接超时（15秒），请检查服务器地址和端口"}
-    except Exception as e:
-        return {"error": f"SMTP 连接失败: {e}"}
+    except Exception:
+        return {"error": "SMTP 连接失败，请检查服务器地址、端口和网络设置"}
 
     # Save to DB
     db = create_db_session()

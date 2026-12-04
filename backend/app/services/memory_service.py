@@ -22,7 +22,7 @@ import json
 import logging
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.models import MemoryModel
 from app.db.session import create_db_session
@@ -184,18 +184,89 @@ class UserMemoryService:
 
         def _run():
             with create_db_session() as db:
-                stmt = select(MemoryModel.id).where(MemoryModel.layer == "L1")
+                # 用 SQL COUNT 而不是把整表 id 物化进 Python：
+                # 记忆表随对话线性增长，后台这个端点会越来越慢。
+                stmt = select(func.count()).select_from(MemoryModel).where(MemoryModel.layer == "L1")
                 if q:
                     stmt = stmt.where(MemoryModel.content.contains(q))
-                return len(db.scalars(stmt).all())
+                return int(db.scalar(stmt) or 0)
 
         return await asyncio.to_thread(_run)
 
-    async def delete_memory(self, memory_id: int, user_id: int | None = None) -> bool:
-        """删除一条 L1 atom（同步删除向量 + FTS 索引）"""
-        from app.services.memory_vector_store import get_vector_store
-        from app.services.memory_bm25 import get_bm25_backend
+    async def update_memory(
+        self,
+        memory_id: int,
+        user_id: int | None = None,
+        *,
+        content: str | None = None,
+        memory_type: str | None = None,
+        importance: float | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """编辑一条 L1 atom（内容变化时同步重建 FTS / 向量索引）。
 
+        返回更新后的行（dict）；记录不存在或不属于该用户时返回 None。
+        """
+        from app.core.timezone import app_now
+
+        def _run() -> tuple[dict[str, Any] | None, str | None]:
+            with create_db_session() as db:
+                row = db.get(MemoryModel, memory_id)
+                if row is None:
+                    return None, None
+                if user_id is not None and row.user_id != user_id:
+                    return None, None
+
+                old_content = row.content
+                if content is not None:
+                    row.content = content
+                if memory_type:
+                    row.memory_type = memory_type
+                if importance is not None:
+                    row.importance = max(0.1, min(1.0, float(importance)))
+                if tags is not None:
+                    row.tags_json = json.dumps(tags, ensure_ascii=False)
+                row.updated_at = app_now()
+                db.add(row)
+                db.commit()
+                db.refresh(row)
+                return self._row_to_dict(row), old_content
+
+        updated, old_content = await asyncio.to_thread(_run)
+        if updated is None:
+            return None
+
+        # 内容变了才需要重建索引；只改类型/重要度/标签时向量与 FTS 仍然有效。
+        if content is not None and old_content != updated["content"]:
+            try:
+                from app.services.memory_bm25 import get_bm25_backend
+
+                bm25 = get_bm25_backend()
+                if old_content:
+                    await bm25.remove_document(memory_id, old_content)
+                await bm25.index_document(memory_id, updated["content"])
+            except Exception as e:  # noqa: BLE001 -- 索引失败不影响记忆本身可读
+                _logger.warning(f"更新记忆后重建 FTS 失败 id={memory_id}: {e}")
+
+            try:
+                from app.services.memory_vector_store import get_vector_store
+
+                await get_vector_store().delete("atom", memory_id)
+            except Exception as e:  # noqa: BLE001
+                _logger.debug(f"更新记忆后清理旧向量失败 id={memory_id}: {e}")
+
+            from app.services.memory_pipeline import get_pipeline
+
+            asyncio.create_task(
+                get_pipeline()._embed_and_upsert(
+                    memory_id, "atom", updated["user_id"], "L1", updated["content"],
+                )
+            )
+
+        return updated
+
+    async def delete_memory(self, memory_id: int, user_id: int | None = None) -> bool:
+        """删除一条 L1 atom（软删除；检索侧按 deleted_at 过滤）"""
         def _run() -> MemoryModel | None:
             with create_db_session() as db:
                 row = db.get(MemoryModel, memory_id)
@@ -203,10 +274,11 @@ class UserMemoryService:
                     return None
                 if user_id is not None and row.user_id != user_id:
                     return None
-                # 先取出 content 供 FTS 删除（external content 需要原文）
-                content = row.content
-                db.delete(row)
+                # 软删：向量/FTS 索引保留，恢复后仍可检索（不再物理删索引）。
+                from app.services.soft_delete import soft_delete
+                soft_delete(row, db, actor_id=user_id)
                 db.commit()
+                content = row.content
                 return MemoryModel(
                     id=memory_id,
                     user_id=row.user_id if hasattr(row, "user_id") else 0,
@@ -217,13 +289,7 @@ class UserMemoryService:
         if row is None:
             return False
 
-        # 异步清理向量 + FTS 索引（不阻塞返回）
-        try:
-            await get_bm25_backend().remove_document(memory_id, row.content)
-        except Exception as e:
-            _logger.debug(f"FTS 删除失败 id={memory_id}: {e}")
-
-        asyncio.create_task(get_vector_store().delete("atom", memory_id))
+        # 软删保留向量 + FTS 索引：恢复后仍可检索，不再清理。
         return True
 
     async def extract_and_save_memories(
