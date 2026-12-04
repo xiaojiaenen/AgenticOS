@@ -64,3 +64,16 @@ def test_invalid_inputs(tool):
 
     result = _strict_parse(asyncio.run(tool.invoke({"data": DATA, "analysis_type": "bogus"})))
     assert "error" in result
+
+
+def test_markdown_table_from_file_to_md_is_analyzable(tool):
+    """markitdown 对 xlsx 的输出（Markdown 表格）可直接喂给分析工具。
+
+    内网透明加密环境里，file_to_md 能拿到明文而 pandas 读原始文件不行；
+    模型把 file_to_md 的结果原样传给本工具即可，数字列要恢复为数值类型。
+    """
+    md = "## Sheet\n| 部门 | 金额 |\n| --- | --- |\n| 销售 | 100 |\n| 技术 | 200 |"
+    out = _strict_parse(asyncio.run(tool.invoke({"data": md, "analysis_type": "describe"})))
+    assert "error" not in out, out
+    top = _strict_parse(asyncio.run(tool.invoke({"data": md, "analysis_type": "top", "column": "金额"})))
+    assert top["结果"][0]["金额"] == 200

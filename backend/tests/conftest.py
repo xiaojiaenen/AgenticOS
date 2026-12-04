@@ -172,7 +172,15 @@ def safe_delete_users(*emails: str) -> None:
         return
 
     with create_db_session() as db:
-        ids = list(db.scalars(select(UserModel.id).where(UserModel.email.in_(emails))).all())
+        # 软删用户的 email 被 scramble 成 "email-deleted-<id>"，清理时一并匹配；
+        # 且必须 include_deleted 才能查到软删行（全局过滤默认隐藏）。
+        from sqlalchemy import or_
+
+        conditions = [UserModel.email.in_(emails)]
+        conditions.extend(UserModel.email.like(f"{e}-deleted-%") for e in emails)
+        ids = list(db.scalars(
+            select(UserModel.id).where(or_(*conditions)).execution_options(include_deleted=True)
+        ).all())
         if not ids:
             return
 
@@ -211,8 +219,16 @@ def _reset_global_singletons():
     # 走错通道（真实踩过：test_chart_push 在 test_chart_cross_context 之后全红）。
     try:
         from app.services.agent_service import _current_session_id
+        from app.core.data_path import (
+            _current_session_id as _dp_sid,
+            _current_user_id as _dp_uid,
+            _current_website_dir as _dp_wdir,
+        )
 
         _current_session_id.set(None)
+        _dp_sid.set("")
+        _dp_uid.set(0)
+        _dp_wdir.set("")
     except Exception:  # noqa: BLE001,S110 —— 清理属尽力而为，不应让用例失败
         pass
 
@@ -220,8 +236,16 @@ def _reset_global_singletons():
 
     try:
         from app.services.agent_service import _current_session_id
+        from app.core.data_path import (
+            _current_session_id as _dp_sid,
+            _current_user_id as _dp_uid,
+            _current_website_dir as _dp_wdir,
+        )
 
         _current_session_id.set(None)
+        _dp_sid.set("")
+        _dp_uid.set(0)
+        _dp_wdir.set("")
     except Exception:  # noqa: BLE001,S110 —— 清理属尽力而为，不应让用例失败
         pass
 

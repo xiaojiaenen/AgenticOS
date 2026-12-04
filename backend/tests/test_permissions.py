@@ -25,7 +25,7 @@ from uuid import uuid4
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.core.config import get_settings
 from app.core.security import create_access_token, hash_password
@@ -352,15 +352,18 @@ def test_role_crud_and_builtin_protection() -> None:
     admin_id, admin_email = _create_user(f"perm-role-admin-{uuid4().hex}@example.com", role="admin")
     headers = _auth(admin_id, admin_email, "admin")
 
+    # 用一个不会和内置角色冲突的 slug：auditor 现在是 5 个内置角色之一
+    # （seed_builtin_roles 改从 ROLE_META 派生），不能再拿来当自定义角色创建。
     created = client.post(
-        "/api/v1/roles", headers=headers, json={"name": "审计员", "slug": "auditor"}
+        "/api/v1/roles", headers=headers, json={"name": "临时审阅", "slug": "temp_reviewer"}
     )
     assert created.status_code == 201, created.text
     role_id = created.json()["id"]
 
     listing = client.get("/api/v1/roles", headers=headers)
     slugs = {row["slug"] for row in listing.json()}
-    assert {"admin", "user", "auditor"} <= slugs
+    # 5 个内置角色（含 auditor/operator/superadmin）现在都在 DB 里
+    assert {"admin", "user", "auditor", "operator", "superadmin", "temp_reviewer"} <= slugs
 
     assert client.delete(f"/api/v1/roles/{role_id}", headers=headers).status_code == 200
 
@@ -613,3 +616,202 @@ def test_require_feature_denies_until_granted() -> None:
             r for r in app.router.routes
             if getattr(r, "path", "") != "/api/v1/_test/feature-build-website"
         ]
+
+
+def test_can_enter_admin_excludes_own_knowledge_basic_right() -> None:
+    """普通用户拥有 kb:create_own/kb:upload_own 不该被判定为可进后台。"""
+    from app.services.permission_checker import can_enter_admin_by_permissions
+
+    from app.core.permission_catalog import points_for_capability
+    from app.core.roles import CAP_AGENT_USE, CAP_CONVERSATION_OWN, CAP_KNOWLEDGE_OWN
+
+    # 纯函数级验证基础权利集合的语义：这些点全属于"用户自己的基础功能"，
+    # 不应把用户判定为可进管理后台。
+    basic = (
+        points_for_capability(CAP_AGENT_USE)
+        | points_for_capability(CAP_CONVERSATION_OWN)
+        | points_for_capability(CAP_KNOWLEDGE_OWN)
+    )
+    assert "kb:create_own" in basic and "kb:upload_own" in basic
+
+    with create_db_session() as db:
+        # 构造一个仅持有基础权限点的角色行来验证判定（不污染全局）
+        from app.db.models import RoleModel
+        import uuid
+        slug = "tmp-basic-" + uuid.uuid4().hex[:8]
+        role = RoleModel(name="临时基础角色", slug=slug, permissions_json=__import__("json").dumps(sorted(basic)), is_builtin=False, is_active=True)
+        db.add(role); db.commit()
+        try:
+            user = UserModel(email=f"{slug}@example.test", name="tmp", password_hash="x", role=slug, is_active=True)
+            db.add(user); db.commit()
+            assert can_enter_admin_by_permissions(db, user) is False
+        finally:
+            db.delete(user); db.delete(role); db.commit()
+
+
+def test_read_endpoints_require_permission_not_just_login():
+    """回归：查询类端点必须有权限点门槛，不能只凭登录态。
+
+    用户反馈「查询用户的都没有管控」——实测确认后端有 require_perm
+    （普通用户 403），这个测试把关键读端点锁住，防止未来回退成
+    get_current_user 导致越权读取用户邮箱/审计日志。
+    """
+    uid, email = _create_user(f"perm-read-{uuid4().hex}@example.com")
+    headers = {"Authorization": f"Bearer {_token_for(uid, email)}"}
+    try:
+        assert client.get("/api/v1/users", headers=headers).status_code == 403
+        assert client.get("/api/v1/users/1", headers=headers).status_code == 403
+        assert client.get("/api/v1/audit-logs", headers=headers).status_code == 403
+        assert client.get("/api/v1/admin/apps", headers=headers).status_code == 403
+    finally:
+        with create_db_session() as db:
+            db.execute(delete(UserModel).where(UserModel.id == uid))
+            db.commit()
+
+
+def test_restore_defaults_requires_agent_edit_permission():
+    """还原智能体出厂设置需 agent:edit/create，不能只凭登录态。"""
+    uid, email = _create_user(f"perm-restore-{uuid4().hex}@example.com")
+    headers = {"Authorization": f"Bearer {_token_for(uid, email)}"}
+    try:
+        # 普通用户没有 agent:edit/create → 403（service 层 owner 校验之前就被挡）
+        resp = client.post("/api/v1/agent-profiles/1/restore-defaults", headers=headers)
+        assert resp.status_code == 403
+    finally:
+        with create_db_session() as db:
+            db.execute(delete(UserModel).where(UserModel.id == uid))
+            db.commit()
+
+
+def test_user_view_is_implied_by_write_permissions():
+    """user:view 只读点：写权限隐含它，但反过来不成立（最小权限）。"""
+    from app.core.permission_catalog import (
+        expand_implied_permissions, normalize_permissions,
+    )
+
+    # 写权限隐含只读
+    assert "user:view" in expand_implied_permissions({"user:edit"})
+    assert "user:view" in expand_implied_permissions({"user:create"})
+    assert "user:view" in expand_implied_permissions({"user:delete"})
+    assert "user:view" in expand_implied_permissions({"user:role"})
+    # 只读不隐含任何写权限
+    implied = expand_implied_permissions({"user:view"})
+    assert implied == {"user:view"}
+    # 权限点已注册（fail-closed 判定认得它）
+    assert "user:view" in normalize_permissions(["user:view"])
+
+
+def test_custom_matrix_without_user_view_still_reads_users():
+    """存量矩阵兼容：只勾了 user:edit 的自定义角色自动获得 user:view。
+
+    没有这个展开，升级后所有存量管理员会突然看不到用户列表
+    （后端查询端点已改用 user:view）。
+    """
+    from app.services.permission_checker import has_permission
+
+    uid, email = _create_user(f"perm-legacy-{uuid4().hex}@example.com", role="auditor")
+    try:
+        with create_db_session() as db:
+            user = db.get(UserModel, uid)
+            # 模拟存量自定义矩阵：auditor 被手工授予 user:edit（没有 user:view）
+            role = db.scalar(select(RoleModel).where(RoleModel.slug == "auditor"))
+            old_json = role.permissions_json
+            role.permissions_json = __import__("json").dumps(["user:edit"])
+            db.commit()
+            from app.services.permission_checker import clear_role_permission_cache
+            clear_role_permission_cache()
+
+            assert has_permission(db, user, "user:edit")
+            assert has_permission(db, user, "user:view"), "存量 user:edit 必须隐含 user:view"
+
+            # 还原
+            role.permissions_json = old_json
+            db.commit()
+            clear_role_permission_cache()
+    finally:
+        with create_db_session() as db:
+            db.execute(delete(UserModel).where(UserModel.id == uid))
+            db.commit()
+
+
+def test_cross_user_memory_ops_require_permission_points():
+    """跨用户记忆操作不能只靠 is_admin_like 角色，必须叠加权限点。
+
+    - 读他人记忆需 conversation:read_any（superadmin 默认有，admin 没有）
+    - 跨用户删除/去重需 system:dangerous
+    """
+    from app.api.v1.endpoints.memory import _admin_cross_user_allowed
+
+    admin_id, admin_email = _create_user(f"perm-mem-admin-{uuid4().hex}@example.com", role="admin")
+    su_id, su_email = _create_user(f"perm-mem-su-{uuid4().hex}@example.com", role="superadmin")
+    try:
+        with create_db_session() as db:
+            admin = db.get(UserModel, admin_id)
+            su = db.get(UserModel, su_id)
+            # admin 默认没有这两个高危点 → 不能跨用户
+            assert not _admin_cross_user_allowed(admin, "conversation:read_any")
+            assert not _admin_cross_user_allowed(admin, "system:dangerous")
+            # superadmin 默认有 → 可以
+            assert _admin_cross_user_allowed(su, "conversation:read_any")
+            assert _admin_cross_user_allowed(su, "system:dangerous")
+    finally:
+        with create_db_session() as db:
+            db.execute(delete(UserModel).where(UserModel.id.in_([admin_id, su_id])))
+            db.commit()
+
+
+def test_developer_role_capabilities():
+    """开发者角色：普通用户 + API Key 管理 + 只读审计；不碰用户/提供商/高危。"""
+    from app.core.permission_catalog import default_permissions_for_role
+    from app.core.roles import capabilities_for, normalize_role
+
+    assert normalize_role("developer") == "developer"
+    caps = capabilities_for("developer")
+    perms = default_permissions_for_role("developer")
+    # 自建智能体是 agent:create 权限点（由 agent:use capability 组展开）
+    assert "agent:create" in perms, "普通用户就能自建智能体，开发者也要有"
+    assert "apikey:manage" in caps and "apikey:manage" in perms, "开发者能新建/管理 API Key"
+    assert "audit:view" in caps, "开发者能看用量审计日志"
+    assert "user:manage" not in caps, "开发者不能管用户"
+    assert "provider:manage" not in caps, "开发者不能碰提供商密钥"
+    assert "system:dangerous" not in caps, "开发者不能做高危操作"
+
+
+def test_website_profile_admin_only():
+    """网站工程师只给管理员：audience_mode=none + 非管理员不可用。"""
+    from app.core.roles import is_admin_like
+
+    admin_id, admin_email = _create_user(f"perm-web-admin-{uuid4().hex}@example.com", role="admin")
+    dev_id, dev_email = _create_user(f"perm-web-dev-{uuid4().hex}@example.com", role="developer")
+    try:
+        with create_db_session() as db:
+            from app.db.models import AgentProfileModel
+            from app.services.agent_profile_service import AgentProfileService
+
+            svc = AgentProfileService()
+            svc.ensure_defaults(db)
+            website = db.scalar(select(AgentProfileModel).where(AgentProfileModel.slug == "website"))
+            assert website is not None
+            assert (website.audience_mode or "") == "none", "网站工程师应仅管理员可用"
+
+            admin = db.get(UserModel, admin_id)
+            dev = db.get(UserModel, dev_id)
+            assert is_admin_like(admin.role)
+            assert svc._is_profile_available_to_user(db, website, admin) is True
+            assert svc._is_profile_available_to_user(db, website, dev) is False
+    finally:
+        with create_db_session() as db:
+            db.execute(delete(UserModel).where(UserModel.id.in_([admin_id, dev_id])))
+            db.commit()
+
+
+def test_developer_only_sees_own_data():
+    """开发者最小权限：无用户行为分析/回归评测/全量追踪/审计日志。"""
+    from app.core.permission_catalog import default_permissions_for_role
+
+    perms = default_permissions_for_role("developer")
+    assert "apikey:manage" in perms
+    assert "audit:stats" not in perms, "开发者不能看用户行为分析"
+    assert "audit:metrics" not in perms, "开发者不能看回归测评"
+    assert "audit:logs" not in perms, "开发者不能看全站审计日志"
+    assert "conversation:view_own" in perms, "开发者能看自己的运行追踪"

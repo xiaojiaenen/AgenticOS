@@ -134,11 +134,15 @@ async def test_success_logs_info(caplog):
 
 
 def test_factory_uses_deepagents_summarization():
-    """context_compression_enabled 时绑定 DeepAgents backend（内置 summarization 落盘）。
+    """factory 绑定 DeepAgents backend（内置 summarization 落盘）。
 
     彻底替换后：自研 ContextCompressor 保留为算法单元（上面的单测覆盖），
     factory 装配的是 DeepAgents FilesystemBackend —— 内置 SummarizationMiddleware
     把裁剪历史写进 backend 的 conversation_history/。
+
+    **2026-12-04 修正**：`context_compression_enabled` 开关已删除 ——
+    它只进 agent 缓存键、不改变行为（压缩由 SummarizationMiddleware 承担，
+    不受该开关控制），设为 False 不会停用压缩，纯属误导。
     """
     import inspect
 
@@ -146,7 +150,15 @@ def test_factory_uses_deepagents_summarization():
 
     src = inspect.getsource(AgentFactory._get_agent)
     assert "FilesystemBackend" in src, "factory 未绑定 DeepAgents backend"
-    assert "context_compression_enabled" in src, "开关丢失"
+    # 开关已删除，不该再作为**代码**出现（注释里说明"已删除"是允许的）
+    code_lines = [
+        line
+        for line in src.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    assert "context_compression_enabled" not in "\n".join(code_lines), (
+        "假开关被加回来了 —— 它不改变行为，只会让缓存键无谓地多一个维度"
+    )
 
 
 def test_factory_denies_deepagents_builtin_writes():

@@ -59,7 +59,7 @@ def test_default_permissions_expand():
 
     user = default_permissions_for_role("user")
     admin = default_permissions_for_role("admin")
-    assert "agent:chat" in user
+    assert "agent:create" in user
     assert "user:create" not in user
     assert "user:create" in admin
     assert len(admin) > len(user)
@@ -77,10 +77,10 @@ def test_role_permissions_custom_override():
             pytest.skip("测试库无角色行")
         original = role.permissions_json
         try:
-            role.permissions_json = '["agent:chat"]'
+            role.permissions_json = '["agent:create"]'
             db.commit()
             clear_role_permission_cache()
-            assert role_permissions(db, role.slug) == frozenset({"agent:chat"})
+            assert role_permissions(db, role.slug) == frozenset({"agent:create"})
         finally:
             role.permissions_json = original
             db.commit()
@@ -186,7 +186,7 @@ def test_cannot_grant_out_of_tier_permissions(client):
     try:
         resp = client.put(
             "/api/v1/permission-matrix/roles/operator",
-            headers=headers, json={"permissions": ["agent:chat", "system:dangerous"]},
+            headers=headers, json={"permissions": ["agent:create", "system:dangerous"]},
         )
         assert resp.status_code == 403, resp.text
         assert "超出" in resp.json()["detail"]
@@ -224,9 +224,11 @@ def test_cannot_grant_out_of_tier_role(client):
 
 
 def test_dashboard_analytics_endpoint_uses_permission_point(client):
-    """dashboard /analytics 走权限点而非静态 capability。"""
-    from starlette.routing import Match
+    """dashboard /analytics 走权限点而非静态 capability。
 
+    用 OpenAPI 契约检查端点存在（starlette 1.10+ 把 include_router 路由包装成
+    _IncludedRouter，app.routes 不再扁平展开，直接遍历会误判端点缺失）。
+    """
     targets = {"/api/v1/dashboard/stats", "/api/v1/dashboard/analytics", "/api/v1/dashboard/usage-routes"}
-    matched = [r.path for r in app.routes if getattr(r, "path", None) in targets]
-    assert set(matched) == targets, f"端点缺失: {targets - set(matched)}"
+    paths = set(app.openapi().get("paths", {}).keys())
+    assert targets <= paths, f"端点缺失: {targets - paths}"

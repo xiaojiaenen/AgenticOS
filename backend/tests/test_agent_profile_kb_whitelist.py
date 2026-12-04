@@ -4,16 +4,13 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.core.config import Settings
 from app.db.models import (
     AgentProfileModel,
-    AgentProfileVersionModel,
     Base,
     KnowledgeBaseModel,
     UserModel,

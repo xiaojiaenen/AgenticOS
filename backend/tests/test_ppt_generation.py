@@ -47,12 +47,14 @@ class TestSubmitSlidePlan:
             {"slide_num": 1, "layout": "cover", "title": "封面"},
             {"slide_num": 2, "layout": "toc", "title": "目录"},
         ])
-        # 模拟工具内部逻辑
+        # 模拟工具内部逻辑（2026-12-04：计划按 session 分键存字典，
+        # 全局单值会让多会话并发时串台）
         import app.tools.ppt_tools as ppt_tools
         parsed = json.loads(plan)
-        ppt_tools._pending_slide_plan = parsed
+        sid = ppt_tools._current_ppt_sid()
+        ppt_tools._pending_slide_plans[sid] = parsed
 
-        result = pop_pending_slide_plan()
+        result = pop_pending_slide_plan(sid)
         assert result is not None
         assert len(result) == 2
         assert result[0]["slide_num"] == 1
@@ -60,9 +62,18 @@ class TestSubmitSlidePlan:
 
     def test_pop_clears_cache(self):
         import app.tools.ppt_tools as ppt_tools
-        ppt_tools._pending_slide_plan = [{"slide_num": 1, "layout": "cover"}]
-        pop_pending_slide_plan()
-        assert pop_pending_slide_plan() is None
+        sid = ppt_tools._current_ppt_sid()
+        ppt_tools._pending_slide_plans[sid] = [{"slide_num": 1, "layout": "cover"}]
+        pop_pending_slide_plan(sid)
+        assert pop_pending_slide_plan(sid) is None
+
+    def test_plans_are_isolated_per_session(self):
+        """多会话并发时计划不能串台（全局单值时代的真实缺陷）。"""
+        import app.tools.ppt_tools as ppt_tools
+        ppt_tools._pending_slide_plans["sess-A"] = [{"slide_num": 1, "layout": "cover"}]
+        ppt_tools._pending_slide_plans["sess-B"] = [{"slide_num": 9, "layout": "toc"}]
+        assert pop_pending_slide_plan("sess-A")[0]["layout"] == "cover"
+        assert pop_pending_slide_plan("sess-B")[0]["layout"] == "toc"
 
 
 # ===========================================================================
@@ -178,3 +189,56 @@ class TestCreatePptArtifactErrors:
         if result is not None:
             assert result["slide_count"] == 3
             assert "html" in result
+
+
+# ===========================================================================
+# PPT 模式收尾：最终总结必须补发（此前所有 text_delta 都被拦截）
+# ===========================================================================
+
+class TestPptFinalText:
+    def _session_with_messages(self, messages):
+        session = _make_session()
+        session.context = MagicMock()
+        session.context.get_messages.return_value = messages
+        return session
+
+    def test_returns_last_assistant_text(self):
+        from app.services.agent_service import AgentService
+
+        session = self._session_with_messages([
+            MagicMock(role="user", content="做一份 PPT"),
+            MagicMock(role="assistant", content="让我先检查文件"),
+            MagicMock(role="tool", content='{"ok": true}'),
+            MagicMock(role="assistant", content="10 页季度复盘已完成。"),
+        ])
+        assert AgentService._last_assistant_text(session) == "10 页季度复盘已完成。"
+
+    def test_does_not_fall_back_to_process_narration(self):
+        """最后一条 assistant 是空正文（纯工具调用）时返回空，不显示过程叙述。"""
+        from app.services.agent_service import AgentService
+
+        session = self._session_with_messages([
+            MagicMock(role="user", content="做一份 PPT"),
+            MagicMock(role="assistant", content="让我先检查文件"),
+            MagicMock(role="tool", content='{"ok": true}'),
+            MagicMock(role="assistant", content=""),
+        ])
+        assert AgentService._last_assistant_text(session) == ""
+
+
+class TestPptNoSlidesDetection:
+    def test_missing_dir_is_no_slides(self):
+        from app.services.agent_service import AgentService
+
+        assert AgentService._ppt_quality_is_no_slides(["幻灯片目录不存在: /tmp/x"])
+
+    def test_zero_pages_is_no_slides(self):
+        """纯文字回答：质量门报「幻灯片不足 1 页（当前 0 页）」，不是生成失败。"""
+        from app.services.agent_service import AgentService
+
+        assert AgentService._ppt_quality_is_no_slides(["幻灯片不足 1 页（当前 0 页）"])
+
+    def test_real_quality_error_is_not_no_slides(self):
+        from app.services.agent_service import AgentService
+
+        assert not AgentService._ppt_quality_is_no_slides(["颜色数量超预算"])

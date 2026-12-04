@@ -231,4 +231,8 @@ def test_health_components_endpoint():
     body = resp.json()
     assert body["status"] in {"ok", "degraded"}
     assert body["components"]["database"]["ok"] is True
-    assert "agent_engine" in body["components"]["config"]
+    # `agent_engine` 已删除（2026-12-04）：langgraph 是唯一引擎，
+    # 上报恒定值没有诊断价值。改断言真正有诊断价值的字段。
+    assert "sandbox_backend" in body["components"]["config"]
+    assert "environment" in body["components"]["config"]
+    assert "agent_engine" not in body["components"]["config"]

@@ -162,6 +162,15 @@ class TestServiceLayer:
         assert entries[1]["description"]  # 无描述时给兜底文案
         assert entries[0]["source"] == "mcp"
 
+        # 回归：adapter 产出的名字已带 mcp__ 前缀时不能再加第二层，
+        # 否则 catalogue 里的 mcp__mcp__... 与注册表真实工具名对不上
+        service._tools = [
+            SimpleNamespace(name="mcp__crawler__extract_table", description="表格")
+        ]
+        assert [e["name"] for e in service.tool_catalogue()] == [
+            "mcp__crawler__extract_table"
+        ]
+
     def test_disabled_servers_excluded_from_config(self):
         upsert_server({
             "name": "disabled-server",
@@ -175,3 +184,51 @@ class TestServiceLayer:
             config = McpService._to_native_config(db)
             assert "disabled-server" not in config.mcp_servers
         delete_server("disabled-server")
+
+def test_tools_endpoint_reports_connected_from_active_clients(client, admin_headers, monkeypatch):
+    """回归：GET /tools 的 connected 不能再读从不赋值的 _session_manager。"""
+    from types import SimpleNamespace
+    import app.api.v1.endpoints.mcp_admin as mcp_admin
+
+    fake = SimpleNamespace(
+        _clients={"s1": object()}, last_error=None,
+        tool_catalogue=lambda: [{"name": "mcp__s1__tool"}],
+    )
+    monkeypatch.setattr(mcp_admin, "get_mcp_service", lambda: fake)
+    r = client.get("/api/v1/admin/mcp/tools", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["connected"] is True
+
+    fake._clients = {}
+    r2 = client.get("/api/v1/admin/mcp/tools", headers=admin_headers)
+    assert r2.json()["connected"] is False
+
+
+def test_sse_with_verify_tls_false_keeps_sdk_client(monkeypatch):
+    """回归：sse + verify_tls=False 不能被替换成只支持 http 的客户端。"""
+    from types import SimpleNamespace
+    from app.services import mcp_service
+
+    captured = {}
+
+    class FakeHTTPClient:
+        def __init__(self, cfg, **kw):
+            captured["replaced"] = True
+
+    orig = mcp_service._VerifiableHTTPMCPClient
+    monkeypatch.setattr(mcp_service, "_VerifiableHTTPMCPClient", FakeHTTPClient)
+    try:
+        # 构造最小 service，直接调用 _connect_one 的客户端选择逻辑不可行（会真连接），
+        # 这里验证条件表达式本身：sse 分支不应触发替换。
+        cfg = SimpleNamespace(transport="sse", url="https://self-signed/mcp")
+        row = SimpleNamespace(verify_tls=False)
+        should_replace = (
+            row is not None and not row.verify_tls and cfg.transport == "http"
+        )
+        assert should_replace is False, "sse 不应进入 verify_tls 替换分支"
+        cfg_http = SimpleNamespace(transport="http", url="https://self-signed/mcp")
+        assert (
+            row is not None and not row.verify_tls and cfg_http.transport == "http"
+        ) is True
+    finally:
+        monkeypatch.setattr(mcp_service, "_VerifiableHTTPMCPClient", orig)

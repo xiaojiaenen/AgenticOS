@@ -308,7 +308,13 @@ async def test_thinking_history_filters_synthetic_step_limit_reply() -> None:
         SimpleNamespace(role="system", content="system"),
         SimpleNamespace(role="user", content="generate PPT"),
         SimpleNamespace(role="assistant", content="", reasoning_content="needs a quick outline"),
-        SimpleNamespace(role="assistant", content=MAX_STEPS_LIMIT_MESSAGE),
+        # 必须用 **format 后**的文本构造：引擎写入上下文的是 format 过的，
+        # 过滤逻辑按 format 后的前缀匹配。此前这条测试用的是未 format 的
+        # 原文，只是因为旧文案（无 `{max_steps}` 占位）恰好与 format 结果
+        # 相同才通过 —— 单一来源收敛后暴露出来。
+        SimpleNamespace(
+            role="assistant", content=MAX_STEPS_LIMIT_MESSAGE.format(max_steps=10)
+        ),
         SimpleNamespace(role="user", content="continue"),
     ]
     step_limit_msg = MAX_STEPS_LIMIT_MESSAGE.format(max_steps=10)
@@ -327,3 +333,59 @@ async def test_thinking_history_filters_synthetic_step_limit_reply() -> None:
         "system", "generate PPT", "", "continue",
     ]
     assert MAX_STEPS_LIMIT_MESSAGE not in [m.content for m in filtered]
+
+
+# ── 会话智能体锁定：一经确定不可改 ────────────────────────────────────
+
+
+def test_session_profile_locked_when_request_passes_different_agent():
+    """网站会话即使前端带了通用助手 id，也必须沿用会话绑定的网站工程师。"""
+    from app.schemas.agent import AgentStreamRequest
+    from app.services.agent_service import AgentService
+
+    request = AgentStreamRequest(
+        message="继续", session_id="s-website",
+        agent_profile_id=1,  # 前端误带的通用助手
+        response_mode="general",
+    )
+    stored = {
+        "metadata": {
+            "agent_profile_id": 3,  # 会话实际绑定：网站工程师
+            "response_mode": "website",
+        }
+    }
+
+    AgentService.restore_session_identity(request, stored)
+
+    assert request.agent_profile_id == 3
+    assert request.response_mode == "website"
+
+
+def test_session_profile_locked_even_when_request_has_none():
+    """请求没带 profile 时同样恢复会话绑定（刷新后场景）。"""
+    from app.schemas.agent import AgentStreamRequest
+    from app.services.agent_service import AgentService
+
+    request = AgentStreamRequest(message="继续", session_id="s-ppt")
+    stored = {"metadata": {"agent_profile_id": 2, "response_mode": "ppt"}}
+
+    AgentService.restore_session_identity(request, stored)
+
+    assert request.agent_profile_id == 2
+    assert request.response_mode == "ppt"
+
+
+def test_new_session_keeps_request_profile():
+    """新会话（无 stored）必须尊重请求里选的智能体，不受锁定影响。"""
+    from app.schemas.agent import AgentStreamRequest
+    from app.services.agent_service import AgentService
+
+    request = AgentStreamRequest(
+        message="你好", session_id="s-new",
+        agent_profile_id=3, response_mode="website",
+    )
+
+    AgentService.restore_session_identity(request, None)
+
+    assert request.agent_profile_id == 3
+    assert request.response_mode == "website"

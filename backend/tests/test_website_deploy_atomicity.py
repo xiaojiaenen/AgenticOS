@@ -6,15 +6,14 @@ deploy_url 已提交）。
 """
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import Base, WebsiteDeployModel
-from app.services.website_deploy_service import WebsiteDeployService, _public_url
+from app.services.website_deploy_service import WebsiteDeployService
 
 
 def _setup(tmp_path):

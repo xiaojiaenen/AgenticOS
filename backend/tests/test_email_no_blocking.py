@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import types
 
 from app.tools import email_tools
 from app.services.agent.native.tool_registry import ToolRegistry

@@ -1,7 +1,8 @@
 """输入建议 / 在线状态 / 短链 冒烟测试（三合一）。
 
 三个此前零专项断言的轻端点：
-- suggest：用户前缀匹配 + 全局补位 + 合并去重（评分排序契约）
+- suggest：用户前缀匹配 + 合并去重（评分排序契约）；**不再有全局补位**
+  （那个全局池是从所有用户私聊原文抽的，属跨用户隐私泄漏，已下线）
 - presence：心跳进入 5 分钟窗口 / 过期成员被清理 / admin-only 查询
 - shortlinks：未知短码 404（真实库，不造部署数据——部署链路已有专项测试）"""
 
@@ -110,6 +111,38 @@ def test_suggest_min_length_guard(client, suggest_user):
     headers, _ = _auth_headers(email)
     resp = client.get("/api/v1/agent/suggest", params={"q": "帮"}, headers=headers)
     assert resp.status_code == 422
+
+
+def test_suggest_never_leaks_other_users_input(client, suggest_user):
+    """回归：全局补位池已下线。
+
+    旧实现把「全库最近 2000 条用户消息」写进全员共享的
+    ``agenticos:suggest:global``，本人命中不足时用它补齐 —— 结果是 A 用户
+    的提问原文会出现在 B 用户的输入框补全里。这里模拟该场景：把 A 的原文
+    塞进全局池，再用 B 的账号查询，断言 B 拿不到。
+    """
+    email, uid = suggest_user
+    headers, _ = _auth_headers(email)
+
+    secret_text = "机密项目代号蓝鲸"
+    from app.core.redis import get_redis
+
+    async def _seed_global():
+        await get_redis().zadd("agenticos:suggest:global", {secret_text: time.time()})
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_seed_global())
+    finally:
+        loop.close()
+
+    resp = client.get(
+        "/api/v1/agent/suggest",
+        params={"q": "机密项目", "limit": 5},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    assert secret_text not in resp.json()["suggestions"], "不得从全局池泄漏他人原文"
 
 
 # ── presence ─────────────────────────────────────────────────────────────

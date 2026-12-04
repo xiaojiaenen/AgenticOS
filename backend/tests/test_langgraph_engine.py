@@ -87,13 +87,19 @@ def _make_registry() -> ToolRegistry:
     return registry
 
 
-def _make_agent(script, *, auto_approve=None, approval_mode="auto", approval_manager=None) -> LangGraphAgent:
+def _make_agent(
+    script, *, auto_approve=None, approval_mode="auto", approval_manager=None,
+    interrupt_on=None,
+) -> LangGraphAgent:
     registry = _make_registry()
     policy = EngineApprovalPolicy(
         approval_manager=approval_manager,
         auto_approve_tools=auto_approve if auto_approve is not None else {"calculate", "send_email"},
         approval_mode=approval_mode,
         approval_timeout=2.0,
+        # 决策 6：interrupt_on 是审批的唯一真源（未声明即放行）。
+        # 需要审批的测试必须显式传入，不再依赖"未声明即拦截"的旧兜底。
+        interrupt_on=interrupt_on,
     )
     return LangGraphAgent(
         llm=FakeGateway(script),
@@ -299,8 +305,16 @@ def test_rejected_tool_becomes_rejection_message():
         ],
         [_chunk("好的，不发了", finish_reason="stop")],
     ]
-    # send_email 不在放行名单 → 走审批；auto 档下它不是只读工具，必拦
-    agent = _make_agent(script, auto_approve={"calculate"}, approval_manager=manager)
+    # 决策 6（2026-12-04）：interrupt_on 是审批的唯一真源 —— 未声明即放行。
+    # 这里显式声明 send_email 需要审批（等价于管理员在后台勾选它）。
+    from app.services.agent.langgraph_engine.tools_adapter import InterruptOnConfig
+
+    agent = _make_agent(
+        script,
+        auto_approve={"calculate"},
+        approval_manager=manager,
+        interrupt_on={"send_email": InterruptOnConfig()},
+    )
     _, events = asyncio.run(_collect(agent, "发邮件"))
 
     assert len(manager.requests) == 1
@@ -330,12 +344,20 @@ def test_approved_with_modified_arguments():
         ],
         [_chunk("已发送", finish_reason="stop")],
     ]
+    # 决策 6：必须显式声明 send_email 需要审批（未声明即放行）
+    from app.services.agent.langgraph_engine.tools_adapter import InterruptOnConfig
+
     agent = LangGraphAgent(
         llm=FakeGateway(script),
         tools=registry,
         default_system_prompt="t",
         default_max_steps=5,
-        approval_policy=EngineApprovalPolicy(approval_manager=manager, auto_approve_tools=set(), approval_mode="ask"),
+        approval_policy=EngineApprovalPolicy(
+            approval_manager=manager,
+            auto_approve_tools=set(),
+            approval_mode="ask",
+            interrupt_on={"send_email": InterruptOnConfig()},
+        ),
     )
     _, events = asyncio.run(_collect(agent, "发邮件"))
     assert captured == {"to": "y@z.com", "body": "改过"}
@@ -569,7 +591,6 @@ def test_tool_outcome_survives_db_roundtrip(tmp_path):
 
     from app.db.models import AgentMessageModel, AgentSessionModel, Base
     from app.services.agent.langgraph_engine.engine import LangGraphAgent
-    from app.services.agent.native.types import Message
     from app.services.session_storage import DatabaseAgentStorage
 
     db_path = tmp_path / "roundtrip.db"
@@ -611,3 +632,57 @@ def test_tool_outcome_survives_db_roundtrip(tmp_path):
     assert loaded_tools[0].metadata["tool_outcome"]["status"] == "error", (
         "读回后失败工具被改成了 success"
     )
+
+
+# ── 会话复用：运行时 profile 变更必须刷新提示词/步数 ────────────────────
+
+
+def test_create_or_get_session_refreshes_stale_prompt_and_limits():
+    """切换智能体后复用同一会话：提示词不能停留在 DB 里的旧值。
+
+    线上故障：网站会话切到「通用助手」后，工具集已换成通用工具，但
+    system_prompt 仍是网站架构师（storage.load 从 DB 带回来），模型照着
+    旧提示词调 check_website_project/build_website，全部工具不存在，
+    连续失败后停在思考阶段、没有回复。
+    """
+    agent = _make_agent([])
+    session = agent.create_session(
+        session_id="stale-prompt-session",
+        system_prompt="你是网站架构师：先调用 check_website_project",
+        max_steps=20,
+    )
+
+    reused = agent.create_or_get_session(
+        "stale-prompt-session",
+        system_prompt="你是通用助手",
+        max_steps=50,
+        parallel_tool_calls=True,
+    )
+
+    assert reused is session
+    assert reused.system_prompt == "你是通用助手"
+    assert reused.max_steps == 50
+    assert reused.parallel_tool_calls is True
+
+
+# ── 空正文兜底：只思考不回复时必须有可见提示 ──────────────────────────
+
+
+def test_empty_final_content_emits_visible_fallback():
+    """上游 finish_reason=stop 但 content 为空：不能以 done 静默收尾。
+
+    线上故障：思考型模型把结论全写在 reasoning 里，正文为空；前端只剩
+    一大段思考块，用户看到「思考后没有回复就停了」。
+    """
+    from app.services.agent.langgraph_engine.engine import EMPTY_REPLY_FALLBACK
+
+    script = [[_chunk("", reasoning="我想完了，准备发送最终回复。", finish_reason="stop")]]
+    session, events = asyncio.run(_collect(_make_agent(script), "你好"))
+
+    text = "".join(e.data["content"] for e in _by_type(events, "text_delta"))
+    assert EMPTY_REPLY_FALLBACK in text
+    assert _by_type(events, "done"), "空正文兜底后仍应正常 done"
+    assert any(
+        getattr(m, "content", "") == EMPTY_REPLY_FALLBACK
+        for m in session.context._messages
+    ), "兜底文案必须写入会话上下文（刷新后仍可见）"

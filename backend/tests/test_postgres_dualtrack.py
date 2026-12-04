@@ -22,13 +22,15 @@ import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
-PG_URL = os.environ.get(
-    "AGENTICOS_PG_TEST_URL",
-    "postgresql+psycopg://xiaojia@localhost:5432/postgres",
-)
+# 不再写死个人开发机用户名（xiaojia）。CI 的 postgres job 显式注入
+# AGENTICOS_PG_TEST_URL；本地没配就 skip（明确reason），不再假装连一台
+# 根本不存在的机器然后静默跳过整文件。
+PG_URL = os.environ.get("AGENTICOS_PG_TEST_URL", "")
 
 
 def _pg_available() -> bool:
+    if not PG_URL:
+        return False
     try:
         engine = create_engine(PG_URL, pool_pre_ping=True)
         with engine.connect():
@@ -40,7 +42,8 @@ def _pg_available() -> bool:
 
 
 pytestmark = pytest.mark.skipif(
-    not _pg_available(), reason="PostgreSQL 不可达（本机未启动或无 psycopg 驱动）"
+    not PG_URL or not _pg_available(),
+    reason="未设置 AGENTICOS_PG_TEST_URL 或 PostgreSQL 不可达",
 )
 
 

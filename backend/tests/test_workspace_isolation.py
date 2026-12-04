@@ -106,6 +106,9 @@ def test_effective_workspace_prefers_website_project_dir(monkeypatch) -> None:
         _isolate(monkeypatch, tmp)
         data_path.set_current_user_id(7)
         data_path.set_current_session_id("sess-7")
+        # 项目目录只在 website 模式生效：通用模式必须忽略残留绑定，
+        # 否则同一会话切换智能体后文件工具的根目录会漂移。
+        data_path.set_current_response_mode("website")
         project = pathlib.Path(tmp, "proj")
         project.mkdir()
         monkeypatch.setattr(

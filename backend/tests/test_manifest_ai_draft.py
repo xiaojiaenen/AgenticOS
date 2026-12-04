@@ -18,7 +18,7 @@ _VALID_MANIFEST = {
     "name": "客户反馈看板",
     "description": "收集客户反馈",
     "icon": "📊",
-    "auth": {"mode": "builtin", "loginMethods": ["email"], "allowSignup": False,
+    "auth": {"mode": "platform", "loginMethods": ["email"],
              "roles": ["viewer", "editor", "admin"]},
     "models": [
         {

@@ -13,8 +13,6 @@ import types
 from fastapi.testclient import TestClient
 
 from app.api.deps import get_current_user
-from app.api.v1.endpoints.agent import stream_agent
-from app.core.config import get_settings
 from app.main import app
 from app.schemas.agent import AgentStreamRequest
 from app.services.agent.orchestrator import StreamOrchestrator
@@ -61,7 +59,7 @@ def test_stream_chat_runs_quota_and_agent_build_in_worker_thread(monkeypatch):
 
     orch._resolve_runtime_profile = fake_resolve
 
-    def fake_get_agent(profile):
+    def fake_get_agent(profile, user_id=None):
         agent_threads.append(threading.get_ident())
         raise _Sentinel()
 

@@ -349,31 +349,3 @@ def test_estimate_cost_accepts_both_usage_key_sets():
     assert snap["prompt_tokens"] == 1000
     assert snap["completion_tokens"] == 500
     assert estimate_cost(snap, "gpt-4o") > 0
-
-
-def test_plan_mode_only_registers_read_only_tools():
-    """计划模式必须从注册表移除所有写工具（发邮件/部署/生图/写文件等）。
-
-    之前只过滤了 builtin 插件循环，app/tools/*.py 注册的写工具仍可用，
-    导致「只做只读调研」的承诺失效。这里直接验证注册表结果。
-    """
-    from app.services.agent.factory import AgentFactory
-    from app.services.agent_profile_service import RuntimeAgentProfile
-    from app.services.tool_config_service import DEFAULT_MODE_TOOLS
-
-    tools = tuple(DEFAULT_MODE_TOOLS["general"].keys())
-    profile = RuntimeAgentProfile(
-        profile_id=1, name="plan-test", slug="plan-test", response_mode="general",
-        system_prompt="", builtin_tools=tools, approval_tools=frozenset(),
-        signature=tuple((name, True, False) for name in tools), skills=(),
-        plan_mode=True, allowed_tools=frozenset(tools),
-    )
-    registry, _ = AgentFactory._build_tool_registry(profile)
-    names = set(t.name for t in registry.list_tools())
-
-    # 只读工具保留
-    assert "list_files" in names
-    assert "read_text_file" in names
-    # 写工具必须全部移除
-    for write_tool in ("send_email", "deploy_website", "generate_image", "write_text_file", "python", "build_website"):
-        assert write_tool not in names, f"计划模式不应注册写工具: {write_tool}"

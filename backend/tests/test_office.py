@@ -28,7 +28,13 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def session_id():
-    sid = "sheet-test-session"
+    # 唯一 session_id（2026-12-04）：此前硬编码 "sheet-test-session"，
+    # fixture 只在 teardown 清理 —— 全量运行时若前一个测试异常中断
+    # （或并行运行），残留的工作簿会让 `create_workbook` 撞上已存在状态，
+    # 表现为「单跑通过、全量失败」的间歇性失败。
+    import uuid
+
+    sid = f"sheet-test-{uuid.uuid4().hex[:12]}"
     yield sid
     sheet.forget_session(sid)
 

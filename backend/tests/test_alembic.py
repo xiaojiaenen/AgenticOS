@@ -137,6 +137,22 @@ def test_upgrade_head_on_create_all_schema(tmp_path: Path):
 _EXPECTED_NEW_COLUMNS = [
     ("website_deploys", "short_code", "0024_gallery_insights"),
     ("website_deploys", "description", "0024_gallery_insights"),
+    # 0034：应用账号关联 AgenticOS 平台账号（平台登录用）
+    ("app_users", "platform_user_id", "0033_message_columns_longtext"),
+    # 0035：应用访问控制（全部平台用户 / 白名单）
+    ("apps", "access_mode", "0034_app_users_platform_id"),
+    # 0037：全表审计字段（软删除铺底）。登记有代表性的几张表 + 一个缺时间列的表。
+    ("users", "deleted_at", "0036_drop_app_users_password"),
+    ("users", "created_by", "0036_drop_app_users_password"),
+    ("agent_profiles", "updated_by", "0036_drop_app_users_password"),
+    ("agent_tool_configs", "created_at", "0036_drop_app_users_password"),
+    # 0039：补齐 0037 遗漏的表（agent_profile_skills.created_at 曾致生产启动失败）
+    ("agent_profile_skills", "created_at", "0037_audit_columns"),
+    # **注意**：`agent_profile_skills.deleted_at` 曾是 0037 加的，但
+    # 0045（2026-12-04）把它删了 —— 关联表不软删，4 个冗余列被清理。
+    # 所以这里不再登记它。契约变更见 0045 的 docstring。
+    # 0040：集成可见性（public / private）
+    ("external_systems", "visibility", "0039_ensure_audit_cols"),
 ]
 
 
@@ -180,7 +196,7 @@ def test_incremental_migrations_add_expected_columns(tmp_path: Path):
             for table, column, _from_rev in _EXPECTED_NEW_COLUMNS:
                 # 列上的索引先删（SQLite drop_column 不级联索引）
                 for idx in sa.inspect(conn).get_indexes(table):
-                    if idx["column_names"] == [column]:
+                    if column in idx["column_names"]:
                         op.drop_index(idx["name"], table_name=table)
                 with op.batch_alter_table(table) as batch:
                     batch.drop_column(column)

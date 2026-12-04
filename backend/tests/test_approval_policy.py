@@ -9,10 +9,8 @@ import pytest
 
 from app.services.approval_policy import (
     DEFAULT_APPROVAL_MODE,
-    PLAN_MODE_PROMPT_SUFFIX,
     is_read_only_tool,
     normalize_approval_mode,
-    plan_mode_blocked_tools,
 )
 
 
@@ -34,11 +32,24 @@ class TestNormalize:
 class TestIsReadOnly:
     @pytest.mark.parametrize(
         "tool",
-        ["time", "calc", "knowledge", "memory", "read_slide", "check_ppt_progress",
+        # `memory` 已从"只读"移到"按子操作判定"：它含 delete_memory /
+        # save_memory / update_memory 三个写子操作，整体判只读是越权
+        # （删记忆不需要审批）。见 test_memory_subtools_below。
+        ["time", "calc", "knowledge", "read_slide", "check_ppt_progress",
          "search_images", "list_icons", "analyze_data"],
     )
     def test_read_only_tools(self, tool):
         assert is_read_only_tool(tool) is True
+
+    def test_memory_subtools_below(self):
+        """memory 按子操作判定：读类只读、写类要审批（§8.5）。"""
+        assert is_read_only_tool("memory", {"action": "search_memory"}) is True
+        assert is_read_only_tool("memory", {"action": "list_memory_scenarios"}) is True
+        assert is_read_only_tool("memory", {"action": "delete_memory"}) is False
+        assert is_read_only_tool("memory", {"action": "save_memory"}) is False
+        assert is_read_only_tool("memory", {"action": "update_memory"}) is False
+        # 无参数时保守（不知道要执行哪个子操作）
+        assert is_read_only_tool("memory") is False
 
     @pytest.mark.parametrize(
         "tool",
@@ -127,30 +138,12 @@ class TestDefaultApprovalModeIsAuto:
 
         sig = inspect.signature(AgentProfileService.resolve_runtime_by_mode)
         assert sig.parameters["approval_mode"].default == "auto"
-        assert sig.parameters["plan_mode"].default is False
 
     def test_hitl_middleware_defaults_to_auto(self):
         from app.services.agent.langgraph_engine.tools_adapter import EngineApprovalPolicy
 
         sig = inspect.signature(EngineApprovalPolicy.__init__)
         assert sig.parameters["approval_mode"].default == "auto"
-
-
-class TestPlanMode:
-    def test_blocks_write_tools_keeps_read_only(self):
-        blocked = plan_mode_blocked_tools(["calc", "time", "file", "python", "knowledge"])
-        assert sorted(blocked) == ["file", "python"]
-
-    def test_read_only_only_profile_blocks_nothing(self):
-        assert plan_mode_blocked_tools(["time", "calc", "knowledge", "memory"]) == []
-
-    def test_empty_profile_is_safe(self):
-        assert plan_mode_blocked_tools([]) == []
-
-    def test_prompt_suffix_forbids_side_effects(self):
-        assert "只读" in PLAN_MODE_PROMPT_SUFFIX or "查询" in PLAN_MODE_PROMPT_SUFFIX
-        assert "禁止" in PLAN_MODE_PROMPT_SUFFIX
-        assert "批准" in PLAN_MODE_PROMPT_SUFFIX
 
 
 def test_agent_cache_key_includes_approval_mode():
@@ -172,4 +165,3 @@ def test_agent_cache_key_includes_approval_mode():
 
     assert "approval_mode" in src, "缓存键缺少 approval_mode"
     assert "is_admin_actor" in src, "缓存键缺少 is_admin_actor（决定 full 档是否真放行）"
-    assert "plan_mode" in src, "缓存键缺少 plan_mode（既有约束，别回退）"

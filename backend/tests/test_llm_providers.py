@@ -1447,7 +1447,10 @@ def test_stream_retries_when_nothing_emitted():
 
     import openai
 
-    boom = openai.APIConnectionError(request=None)  # type: ignore[arg-type]
+    # openai 3.0.98+ 的 _error_request 需要 request.headers，传一个最小 httpx.Request
+    import httpx
+    _req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+    boom = openai.APIConnectionError(request=_req)
     gateway, state = _mock_native_gateway(
         [[boom], [_token_chunk("ok"), _finish_chunk("stop")]],
         retry_attempts=2,
@@ -1469,7 +1472,10 @@ def test_stream_does_not_retry_after_emitting():
 
     import openai
 
-    boom = openai.APIConnectionError(request=None)  # type: ignore[arg-type]
+    # openai 3.0.98+ 的 _error_request 需要 request.headers，传一个最小 httpx.Request
+    import httpx
+    _req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+    boom = openai.APIConnectionError(request=_req)
     gateway, state = _mock_native_gateway([[_token_chunk("半句"), boom]], retry_attempts=3)
 
     async def consume():
@@ -1918,3 +1924,65 @@ def test_batch_health_check_endpoint_ok_and_pool_stats(monkeypatch):
             db.execute(delete(LlmProviderModel).where(LlmProviderModel.id.in_([ok_id, fail_id])))
             db.execute(delete(UserModel).where(UserModel.id == admin_id))
             db.commit()
+
+
+def test_model_discovery_replaces_stale_primary_model(monkeypatch):
+    """同步对齐上游后，被下架的主模型必须自动切换，否则对话一直 404。
+
+    旧实现只清 roles 绑定、不清 row.model：同步后界面仍显示旧名字，
+    用户完全不知道「为什么突然模型不存在」。现在后端会切到目录里的第一个
+    文本模型，并在返回值里带上旧名字供前端提示。
+    """
+    from app.services.llm_providers import discovery
+
+    created = client.post(
+        "/api/v1/settings/llm-providers",
+        json={
+            "name": "stale-primary",
+            "slug": "stale-primary",
+            "provider_type": "openai_compatible",
+            "base_url": "https://gw.example.com",
+            "model": "retired-model",
+            "api_key": "k",
+        },
+        headers=_auth_headers(),
+    )
+    assert created.status_code == 201, created.text
+    provider_id = created.json()["id"]
+
+    # 先播种「上游还认 retired-model 时」的目录 —— 只有目录里存在过这个名字，
+    # 下一次同步才会把它算进 disappearing（下架）集合。
+    from app.services.llm_providers import catalog
+
+    with create_db_session() as db:
+        catalog.upsert_models(
+            db, provider_id,
+            [{"model_key": "retired", "model_name": "retired-model",
+              "task_type": "text-generation"}],
+        )
+        db.commit()
+
+    async def fake_fetch(**kwargs):
+        return (
+            [
+                {"model_key": "new-text", "model_name": "New-Text-Model",
+                 "task_type": "text-generation", "max_tokens": 8192, "extra": {}},
+                {"model_key": "new-image", "model_name": "New-Image-Model",
+                 "task_type": "text-to-image", "max_tokens": None, "extra": {}},
+            ],
+            {"ok": True},
+        )
+
+    monkeypatch.setattr(discovery, "fetch_models", fake_fetch)
+    resp = client.post(
+        f"/api/v1/settings/llm-providers/{provider_id}/models/discover",
+        headers=_auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["primary_replaced"] == "retired-model", body
+
+    with create_db_session() as db:
+        row = db.get(LlmProviderModel, provider_id)
+        # 应跳过 text-to-image，选中第一个 text-generation
+        assert row.model == "New-Text-Model", row.model

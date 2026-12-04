@@ -60,6 +60,8 @@ def _cleanup(slug: str, *emails: str) -> None:
         for app_row in apps:
             db.query(AppRecordModel).filter(AppRecordModel.app_id == app_row.id).delete()
             db.query(AppMembershipModel).filter(AppMembershipModel.app_id == app_row.id).delete()
+            from app.db.models import AppAccessModel
+            db.query(AppAccessModel).filter(AppAccessModel.app_id == app_row.id).delete()
             db.query(AppUserModel).filter(AppUserModel.app_id == app_row.id).delete()
             db.delete(app_row)
         for email in emails:
@@ -74,9 +76,8 @@ def _base_manifest() -> dict[str, Any]:
         "name": "客户反馈看板",
         "description": "收集客户反馈并按状态汇总",
         "auth": {
-            "mode": "builtin",
+            "mode": "platform",
             "loginMethods": ["email"],
-            "allowSignup": True,
             "roles": ["viewer", "editor", "admin"],
         },
         "models": [
@@ -134,10 +135,12 @@ def _deploy(
 
 
 def _app_user_headers(client: TestClient, app_id: str, email: str) -> dict[str, str]:
-    """signup（已存在则 login）拿应用级令牌，返回 Authorization 头。"""
-    resp = client.post(f"/api/v1/apps/{app_id}/auth/signup", json={"email": email, "password": "password-123"})
-    if resp.status_code != 200:
-        resp = client.post(f"/api/v1/apps/{app_id}/auth/login", json={"email": email, "password": "password-123"})
+    """用 AgenticOS 平台账号换取应用令牌（应用自有账号已停用）。"""
+    platform = _platform_token(email, "user")
+    resp = client.post(
+        f"/api/v1/apps/{app_id}/auth/platform",
+        headers={"Authorization": f"Bearer {platform}"},
+    )
     assert resp.status_code == 200, resp.text
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
@@ -180,7 +183,7 @@ def test_full_chain_admin_app_to_data_crud(client):
         assert any(op["op"] == "+" and op["path"] == "models.feedback" for op in plan)
         # 能力默认拒绝：首次提交即开放注册，属于要人工细看的风险项（5.1 认证方式中风险）
         risk_paths = [op["path"] for op in plan if op["risk"]]
-        assert risk_paths == ["auth.allowSignup"], risk_paths
+        assert "auth.allowSignup" not in risk_paths, "停用的自有账号不再产生注册风险项"
 
         # 审批前数据端点不可用（未部署）
         early = client.get(f"/api/v1/apps/{app_id}/data/feedback")
@@ -202,23 +205,26 @@ def test_full_chain_admin_app_to_data_crud(client):
         no_plan = client.get(f"/api/v1/admin/apps/{app_id}/plan", headers={"Authorization": f"Bearer {admin_token}"})
         assert no_plan.status_code == 404
 
-        # ── 4. 应用用户 signup / login / me ──
+        # ── 4. AgenticOS 平台账号换应用令牌（自有账号已停用）──
         user_email = f"user-{suffix}@example.com"
-        signup = client.post(
+        platform = _platform_token(user_email, "user")
+        # 自有账号接口已彻底移除（无兼容层）→ 404
+        assert client.post(
             f"/api/v1/apps/{app_id}/auth/signup",
-            json={"email": user_email, "password": "password-123", "display_name": "小张"},
+            json={"email": user_email, "password": "password-123"},
+        ).status_code == 404
+        assert client.post(
+            f"/api/v1/apps/{app_id}/auth/login",
+            json={"email": user_email, "password": "password-123"},
+        ).status_code == 404
+
+        login = client.post(
+            f"/api/v1/apps/{app_id}/auth/platform",
+            headers={"Authorization": f"Bearer {platform}"},
         )
-        assert signup.status_code == 200, signup.text
-        token = signup.json()["access_token"]
-        assert signup.json()["user"]["roles"] == ["viewer"], "初始角色取 manifest 默认"
-
-        dup = client.post(f"/api/v1/apps/{app_id}/auth/signup", json={"email": user_email, "password": "password-456"})
-        assert dup.status_code == 409, "同应用邮箱唯一"
-
-        bad_login = client.post(f"/api/v1/apps/{app_id}/auth/login", json={"email": user_email, "password": "wrong-pass"})
-        assert bad_login.status_code == 401
-        good_login = client.post(f"/api/v1/apps/{app_id}/auth/login", json={"email": user_email, "password": "password-123"})
-        assert good_login.status_code == 200, good_login.text
+        assert login.status_code == 200, login.text
+        token = login.json()["access_token"]
+        assert login.json()["user"]["roles"] == ["viewer"], "初始角色取 manifest 默认"
 
         headers = {"Authorization": f"Bearer {token}"}
         me = client.get(f"/api/v1/apps/{app_id}/me", headers=headers)
@@ -523,25 +529,36 @@ def test_token_has_no_roles_and_membership_realtime(client):
         _cleanup(slug, admin_email)
 
 
-def test_signup_gating_and_public_readonly(client):
-    """allowSignup=false 拒绝注册；auth.mode=none 应用匿名只读（无 create 规则即拒写）。"""
+def test_builtin_accounts_disabled_and_public_readonly(client):
+    """应用自有账号已停用（410）；auth.mode=none 应用匿名只读、写被拒。
+
+    用户要求「只允许 AgenticOS 登录注册」：builtin 注册/登录统一返回 410，
+    平台账号换令牌（/auth/platform）照常工作。
+    """
     suffix = uuid4().hex
     slug_closed, slug_public = f"closed-{suffix}", f"public-{suffix}"
     admin_email = f"adm-{suffix}@example.com"
     admin_token = _platform_token(admin_email, "admin")
     try:
-        # ── 应用 1：builtin + allowSignup=false ──
+        # ── 应用 1：platform 模式；自有账号注册/登录停用 ──
         app_row, _ = _create_app(client, admin_token, slug_closed)
-        manifest = _base_manifest()
-        manifest["auth"]["allowSignup"] = False
-        _deploy(client, admin_token, app_row["id"], manifest)
+        _deploy(client, admin_token, app_row["id"], _base_manifest())
 
         denied = client.post(
-            f"/api/v1/apps/{app_row['id']}/auth/signup", json={"email": f"u-{suffix}@example.com", "password": "password-123"}
+            f"/api/v1/apps/{app_row['id']}/auth/signup",
+            json={"email": f"u-{suffix}@example.com", "password": "password-123"},
         )
-        assert denied.status_code == 403, denied.text
+        assert denied.status_code == 404, denied.text
+        assert client.post(
+            f"/api/v1/apps/{app_row['id']}/auth/login",
+            json={"email": f"u-{suffix}@example.com", "password": "password-123"},
+        ).status_code == 404
 
-        # ── 应用 2：auth.mode=none（公开只读，等价当前静态站点）──
+        # 平台账号换令牌仍然可用
+        headers = _app_user_headers(client, app_row["id"], f"u-{suffix}@example.com")
+        assert client.get(f"/api/v1/apps/{app_row['id']}/me", headers=headers).status_code == 200
+
+        # ── 应用 2：auth.mode=none（公开只读）──
         app_row2, _ = _create_app(client, admin_token, slug_public)
         public_manifest = {
             "version": 1,
@@ -557,16 +574,16 @@ def test_signup_gating_and_public_readonly(client):
         }
         _deploy(client, admin_token, app_row2["id"], public_manifest)
 
-        # 匿名可读（read: ["*"]），但注册被拒、写被拒（create 缺省 = 拒绝）
         anon_list = client.get(f"/api/v1/apps/{app_row2['id']}/data/notes")
         assert anon_list.status_code == 200 and anon_list.json()["items"] == []
         anon_create = client.post(f"/api/v1/apps/{app_row2['id']}/data/notes", json={"text": "x"})
         assert anon_create.status_code == 401, anon_create.text
         assert client.post(
-            f"/api/v1/apps/{app_row2['id']}/auth/signup", json={"email": f"p-{suffix}@example.com", "password": "password-123"}
-        ).status_code == 403, "auth.mode=none 不启用平台托管注册"
+            f"/api/v1/apps/{app_row2['id']}/auth/signup",
+            json={"email": f"p-{suffix}@example.com", "password": "password-123"},
+        ).status_code == 404
     finally:
-        _cleanup(slug_closed, slug_public, admin_email)
+        _cleanup(slug_closed, slug_public, admin_email, f"u-{suffix}@example.com")
 
 
 def test_env_isolation(client):

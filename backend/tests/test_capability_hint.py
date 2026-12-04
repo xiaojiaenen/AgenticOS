@@ -32,7 +32,10 @@ class TestCapabilityHint:
             response_mode="general",
         )
         assert "你当前**可以**完成" in hint
-        assert "生成/修改 PPT 幻灯片" in hint
+        # 2026-12-04：能力名改为从 TOOL_CATALOG 的 label 派生（§8.10），
+        # 不再是手写的「生成/修改 PPT 幻灯片」。断言改为校验
+        # 「幻灯片相关能力被识别出来」这个意图。
+        assert "幻灯片" in hint
         # 不能再提示「切换到 PPT 设计师」—— 它现在自己能做
         assert "切换到「PPT 设计师」" not in hint
 
@@ -52,7 +55,8 @@ class TestCapabilityHint:
             registry_tool_names={"create_workbook", "set_range", "build_sheet"},
             response_mode="office",
         )
-        assert "编辑电子表格" in hint
+        # 同上：校验「表格相关能力被识别」，不锁死具体文案
+        assert "表格" in hint or "工作簿" in hint or "单元格" in hint
         assert "切换到「办公助手」" not in hint
 
     def test_email_mode_with_email_tool(self):
@@ -60,7 +64,8 @@ class TestCapabilityHint:
             registry_tool_names={"email"},
             response_mode="email",
         )
-        assert "收发邮件" in hint
+        # 同上：校验「邮件能力被识别」
+        assert "邮件" in hint
         assert "切换到「邮箱助手」" not in hint
 
     def test_empty_registry_returns_empty(self):

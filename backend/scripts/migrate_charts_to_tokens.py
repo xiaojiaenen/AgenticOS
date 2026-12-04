@@ -11,7 +11,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shutil
 from pathlib import Path
@@ -240,7 +239,7 @@ def main():
             index_dest = args.dest / "charts_index.json"
             if not args.dry_run:
                 shutil.copy2(index_src, index_dest)
-            print(f"\n  Copied charts_index.json")
+            print("\n  Copied charts_index.json")
 
     print(f"\nDone: {len(svg_files)} files, {total_replacements} total replacements")
 

@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 from urllib import request
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 REPO = "nexu-io/open-design"
 BRANCH = "main"

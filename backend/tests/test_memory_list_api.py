@@ -87,8 +87,12 @@ def test_list_memories_pagination_total_and_search() -> None:
         _cleanup([email])
 
 
-def test_admin_sees_all_users_and_can_filter_by_user() -> None:
-    """管理员：total 覆盖所有用户；user_id 参数把范围缩到单个用户。"""
+def test_superadmin_sees_all_users_and_can_filter_by_user() -> None:
+    """超管（有 conversation:read_any）：total 覆盖所有用户；user_id 缩到单用户。
+
+    最小权限：普通 admin 不再默认能跨用户读他人记忆（见
+    test_admin_cannot_read_others_memories_without_permission）。
+    """
     user_a, email_a, headers_a = _register_and_login()
     user_b, email_b, headers_b = _register_and_login()
     try:
@@ -96,9 +100,9 @@ def test_admin_sees_all_users_and_can_filter_by_user() -> None:
         _create_memory(headers_a, "甲的 ORION 项目记忆")
         _create_memory(headers_b, "乙的记忆条目")
 
-        # user_a 升级为 admin（token 只含 user id，角色查库，无需重登）
+        # user_a 升级为 superadmin（默认有 conversation:read_any）
         with create_db_session() as db:
-            db.get(UserModel, user_a).role = "admin"
+            db.get(UserModel, user_a).role = "superadmin"
             db.commit()
 
         admin_all = client.get("/api/v1/memory?limit=50", headers=headers_a).json()
@@ -163,3 +167,26 @@ def test_batch_delete_rejects_other_users_memories() -> None:
         assert still_there["total"] == 1
     finally:
         _cleanup([owner_email, email_x])
+
+
+def test_admin_cannot_read_others_memories_without_permission() -> None:
+    """最小权限：普通 admin 没有 conversation:read_any，不能跨用户读记忆。"""
+    user_a, email_a, headers_a = _register_and_login()
+    user_b, email_b, headers_b = _register_and_login()
+    try:
+        _create_memory(headers_a, "甲的记忆")
+        _create_memory(headers_b, "乙的私密记忆")
+        with create_db_session() as db:
+            db.get(UserModel, user_a).role = "admin"
+            db.commit()
+
+        # 未带 user_id：只看自己的（1 条）
+        own = client.get("/api/v1/memory?limit=50", headers=headers_a).json()
+        assert own["total"] == 1
+        assert own["items"][0]["content"] == "甲的记忆"
+        # 带他人 user_id：不能越权看到乙的
+        other = client.get(f"/api/v1/memory?user_id={user_b}", headers=headers_a).json()
+        assert other["total"] == 1  # 退回自己的
+        assert all(i["content"] != "乙的私密记忆" for i in other["items"])
+    finally:
+        _cleanup([email_a, email_b])

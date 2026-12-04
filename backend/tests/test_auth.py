@@ -107,10 +107,21 @@ def test_login_rate_limit_blocks_after_repeated_failures() -> None:
     password = "password-123"
 
     try:
+        # 限流是双维度（email + IP，P1-5）：TestClient 的所有请求共用同一个
+        # 客户端 IP，前面测试留下的 IP 维度计数会让本轮提前触发 429。
+        # 先清空该 IP 与 email 的限流状态，让断言回到"本测试自己制造的失败次数"。
+        from app.services import rate_limiter
+        from app.core.config import get_settings as _gs
+
+        rate_limiter.clear_rate_limit(_gs(), "login", email=email, client_ip="testclient")
+        rate_limiter.clear_rate_limit(_gs(), "register", email=email, client_ip="testclient")
+
         client.post(
             "/api/v1/auth/register",
             json={"email": email, "name": "Test User", "password": password},
         )
+        # 注册成功会清掉 register 维度的计数，但 login 维度可能被前面测试污染
+        rate_limiter.clear_rate_limit(_gs(), "login", email=email, client_ip="testclient")
 
         attempts = get_settings().auth_rate_limit_max_attempts
         for _ in range(attempts):

@@ -76,8 +76,11 @@ def test_bwrap_argv_root_readonly_workspace_writable(tmp_path):
     argv, exec_env = build_isolation_argv("bubblewrap", tmp_path, env)
     assert argv[0] == "bwrap"
     assert "--unshare-all" in argv and "--share-net" in argv  # 隔离进程，保留 npm 网络
-    # 根整体只读 + 工作区可写
-    assert argv[argv.index("--ro-bind") + 1] == "/"
+    # 仅只读挂载 _SYSTEM_RO_DIRS（避免将宿主 /app/.env 与 data/ 暴露进沙箱）+ 工作区可写
+    from app.services.sandbox import _SYSTEM_RO_DIRS
+
+    ro_targets = {argv[i + 1] for i, a in enumerate(argv) if a == "--ro-bind-try"}
+    assert ro_targets == set(_SYSTEM_RO_DIRS)
     ws_bind = argv[argv.index("--bind") + 1]
     assert str(tmp_path.resolve()) == ws_bind
     # 环境变量逐项回灌（--clearenv 后）

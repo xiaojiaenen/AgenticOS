@@ -285,11 +285,9 @@ class TestGatewayRoutes:
             model="general",
             messages=[{"role": "user", "content": "hi"}],
             approval_mode="auto",
-            plan_mode=True,
             session_id="s1",
         )
         assert payload.approval_mode == "auto"
-        assert payload.plan_mode is True
         assert payload.stream is False
 
     def test_invalid_approval_mode_rejected(self):

@@ -245,3 +245,44 @@ class TestPrivateSiteAccess:
             assert row.visibility == "public"
             assert row.deploy_url == f"/sites/{slug}/"
             assert not row.access_token
+
+
+def test_private_site_without_token_renders_notice_page(client, proj):
+    """回归：私密站点入口无令牌 → 说明页（HTML），不再是裸 JSON 403。
+
+    用户直接点开/误点无令牌链接时看到 ``{"detail": ...}`` 只会困惑，
+    要求「设计一个没有 AI 味、好看的页面」。
+    """
+    from app.db.models import WebsiteDeployModel
+    from app.db.session import create_db_session
+    from app.services import website_deploy_service as svc_mod
+
+    u = uuid.uuid4().hex[:8]
+    owner, owner_token = _register(client, f"pn-{u}@test.local")
+    slug = _slug(owner["id"], u)
+    _make_project(proj, slug)
+    d = _make_deploy(client, owner_token, "private", slug, f"s-pn-{u}")
+
+    svc = svc_mod.WebsiteDeployService()
+    with create_db_session() as db:
+        row = db.get(WebsiteDeployModel, d["id"])
+        svc._execute_deploy(row)
+        db.commit()
+
+    # 无令牌
+    no_token = client.get(f"/api/v1/website/site/{slug}/")
+    assert no_token.status_code == 403
+    assert no_token.headers["content-type"].startswith("text/html")
+    assert "私密作品" in no_token.text
+    assert "仅作者可见" in no_token.text
+
+    # 错令牌
+    bad = client.get(f"/api/v1/website/site/{slug}/?t=fake")
+    assert bad.status_code == 403
+    assert bad.headers["content-type"].startswith("text/html")
+    assert "访问链接无效或已过期" in bad.text
+
+    # 子资源仍然 JSON 403（不能把 HTML 喂给 <script>/<link>）
+    sub = client.get(f"/api/v1/website/site/{slug}/assets/a.js")
+    assert sub.status_code == 403
+    assert "缺少访问令牌" in sub.text
