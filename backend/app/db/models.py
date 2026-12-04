@@ -33,11 +33,56 @@ class AppDateTime(TypeDecorator):
         return value.astimezone(APP_TIMEZONE)
 
 
-class Base(DeclarativeBase):
-    pass
+class TimestampMixin:
+    """时间戳列（全表都需要）。
+
+    `created_at` / `updated_at` 是通用需求：排序、统计、报表、审计到处在用，
+    所以挂在 `Base` 上让所有模型自动获得。
+    """
+
+    created_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
 
 
-class UserModel(Base):
+class AuditColumnsMixin(TimestampMixin):
+    """软删除 + 操作者审计列（**只给业务实体**，不再全表挂载）。
+
+    继承 `TimestampMixin` 所以时间戳列仍齐全；额外提供：
+    - ``created_by`` / ``updated_by``：谁创建/谁最后改
+    - ``deleted_at``（NULL = 未删除）/ ``deleted_by``：软删除
+
+    **使用方式**：`class XxxModel(AuditColumnsMixin, Base)`（mixin 在前）。
+
+    **谁需要它**：回收站覆盖的 8 个实体 + 软删业务实体（共 11 个），
+    清单见 `tests/test_audit_columns.py::REQUIRED_SOFT_DELETE_MODELS`。
+    其余 52 张表（消息、日志、trace、关联表、span…）不需要 —— 它们
+    从不软删，也从不记录操作者。
+
+    **查询层**：`db/session.py` 的全局过滤按**实体逐个**应用
+    `with_loader_criteria`（因为 `Base` 不再有 `deleted_at`），
+    只对有该列的模型生效。
+
+    **历史**：2026-12-04 做过两次尝试。第一次拆分后 50 个测试报
+    `no column named created_by`，原因是统计只搜了 `.created_by`
+    属性访问，漏掉了 19 个模型**类体里显式声明**的审计列。第二次
+    扫描覆盖「属性访问 + 关键字参数 + 类体声明」三种形态，确认
+    只有 11 个模型真正需要 mixin，拆分才成立。
+    """
+
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True, index=True)
+    deleted_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class Base(TimestampMixin, DeclarativeBase):
+    """全表基类：只带时间戳。
+
+    软删/操作者列由 `AuditColumnsMixin` 按需提供 —— 52 张表不需要它们。
+    """
+
+
+class UserModel(AuditColumnsMixin, Base):
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -54,7 +99,7 @@ class UserModel(Base):
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
-class UserRoleModel(Base):
+class UserRoleModel(AuditColumnsMixin, Base):
     """用户 ↔ 角色 多对多关联（支持一个用户拥有多个角色）。
 
     ``users.role`` 保留为「主角色」以兼容现有代码与旧数据；本表存**额外**
@@ -78,7 +123,9 @@ class UserEmailCredentialsModel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
     email_address: Mapped[str] = mapped_column(String(255))
-    password: Mapped[str] = mapped_column(String(512), comment="已弃用，使用 password_encrypted")
+    # 可空：0004 迁移会把明文残留置 NULL 清除；声明 NOT NULL 会让该迁移
+    # 在有存量的库上撞约束（见 0041_email_credential_nullable 迁移）。
+    password: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="已弃用，使用 password_encrypted")
     password_encrypted: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="Fernet 加密的密码")
     imap_host: Mapped[str] = mapped_column(String(255))
     imap_port: Mapped[int] = mapped_column(Integer)
@@ -189,7 +236,7 @@ class AgentToolConfigModel(Base):
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
-class AgentProfileModel(Base):
+class AgentProfileModel(AuditColumnsMixin, Base):
     __tablename__ = "agent_profiles"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -287,7 +334,7 @@ class AgentMessageFeedbackModel(Base):
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
-class EvalDatasetModel(Base):
+class EvalDatasetModel(AuditColumnsMixin, Base):
     """智能体评测数据集：一组固定输入 + 期望，用于提示词回归。"""
 
     __tablename__ = "agent_eval_datasets"
@@ -342,7 +389,7 @@ class AgentProfileToolModel(Base):
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
-class SkillModel(Base):
+class SkillModel(AuditColumnsMixin, Base):
     __tablename__ = "skills"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -456,7 +503,7 @@ class PptArtifactModel(Base):
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
-class MCPServerModel(Base):
+class MCPServerModel(AuditColumnsMixin, Base):
     """MCP 服务器配置（管理员维护，供 Agent 发现并调用外部工具）"""
 
     __tablename__ = "mcp_servers"
@@ -534,7 +581,7 @@ class VideoArtifactModel(Base):
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
-class AnnouncementModel(Base):
+class AnnouncementModel(AuditColumnsMixin, Base):
     __tablename__ = "announcements"
     __table_args__ = (
         Index("ix_announcements_publish_window", "is_published", "starts_at", "ends_at"),
@@ -560,7 +607,7 @@ class AnnouncementModel(Base):
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
-class ApiKeyModel(Base):
+class ApiKeyModel(AuditColumnsMixin, Base):
     """供外部软件调用 OpenAI 兼容网关（/v1/*）的 API Key（sk-agenticos-*）。"""
 
     __tablename__ = "api_keys"
@@ -671,7 +718,7 @@ class WebsiteViewModel(Base):
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, index=True)
 
 
-class MemoryModel(Base):
+class MemoryModel(AuditColumnsMixin, Base):
     """L1: Atom 事实层（向后兼容旧表）"""
     __tablename__ = "memories"
 
@@ -755,7 +802,7 @@ class MemoryPersonaModel(Base):
 # ---------------------------------------------------------------------------
 
 
-class ExternalSystemModel(Base):
+class ExternalSystemModel(AuditColumnsMixin, Base):
     __tablename__ = "external_systems"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -785,6 +832,9 @@ class ExternalSystemModel(Base):
     login_inject_header_name: Mapped[str | None] = mapped_column(String(128), nullable=True)  # e.g. dinky-token, Cookie, X-Auth-Token
     headers_json: Mapped[str] = mapped_column(Text, default="{}")  # extra fixed headers
     published: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    # 可见性：public = 所有用户可见；private = 仅有后台集成权限者可见。
+    # 两者都必须绑定到智能体才会在用户侧集成市场出现。
+    visibility: Mapped[str] = mapped_column(String(16), default="public", index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     default_credential_data_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, comment="管理员默认凭据(加密JSON)")
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
@@ -874,7 +924,7 @@ class SystemSettingModel(Base):
 # ---------------------------------------------------------------------------
 
 
-class KnowledgeBaseModel(Base):
+class KnowledgeBaseModel(AuditColumnsMixin, Base):
     """知识库定义"""
     __tablename__ = "knowledge_bases"
 
@@ -884,7 +934,9 @@ class KnowledgeBaseModel(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     purpose: Mapped[str] = mapped_column(Text, default="")  # 目标声明：定义知识库关注什么、不关注什么
     # 团队（team）作用域已整体下线：组织模型删除后 team 共享从未落地。
-    # scope 仅保留 org / personal；visibility 控制公开或私有。
+    # scope 是内部兼容字段（org=具备共享能力 / personal=个人专属），产品上
+    # 不再有「组织」概念。用户侧创建时显式传 visibility="private" 即为
+    # 「我的知识库」，要分享时改 public/restricted，无需理解 scope。
     scope: Mapped[str] = mapped_column(String(20), default="org", index=True)  # org / personal
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     visibility: Mapped[str] = mapped_column(String(20), default="public")  # public / restricted / private
@@ -1366,25 +1418,58 @@ class AppModel(Base):
     owner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     # 应用 secret key 只存 sha256（对齐 api_keys 的哈希纪律），明文仅在创建时返回一次
     api_key_hash: Mapped[str] = mapped_column(String(64), default="")
+    # 访问控制：all = 所有登录的平台用户都能进；allowlist = 仅 app_access 名单
+    access_mode: Mapped[str] = mapped_column(String(16), default="all", index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
 class AppUserModel(Base):
-    """应用终端用户（独立账号体系）：外部客户不注册 AgenticOS 平台账号。
+    """应用终端用户（应用内账号体系）。
+
+    两种身份来源（``platform_user_id`` 区分）：
+    - ``builtin``：应用自有账号（邮箱 + 密码，外部客户不注册平台账号）；
+    - ``platform``：**AgenticOS 平台账号**登录（同一平台用户在同一应用内
+      只有一条记录，platform_user_id 关联 users.id；应用内权限仍按
+      membership 角色与 owner 归属判定，与平台角色解耦）。
 
     email 在同一应用内唯一，跨应用可重复（每个应用是独立租户）。
     """
 
     __tablename__ = "app_users"
-    __table_args__ = (UniqueConstraint("app_id", "email", name="uq_app_users_app_email"),)
+    __table_args__ = (
+        UniqueConstraint("app_id", "email", name="uq_app_users_app_email"),
+        # 同一平台账号在一个应用内只映射一条应用账号（NULL 不参与唯一性）
+        Index("ux_app_users_app_platform", "app_id", "platform_user_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     app_id: Mapped[str] = mapped_column(ForeignKey("apps.id"), index=True)
     email: Mapped[str] = mapped_column(String(255), index=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
+    # 平台账号来源：users.id；NULL = 应用自有账号（builtin 注册）
+    platform_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True,
+    )
     display_name: Mapped[str] = mapped_column(String(120), default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
+
+
+class AppAccessModel(Base):
+    """应用访问白名单（apps.access_mode = allowlist 时生效）。
+
+    平台账号访问控制：只有名单里的平台用户才能换取应用令牌并读写数据；
+    移除立即生效（每次请求实时查，不依赖令牌过期）。
+    """
+
+    __tablename__ = "app_access"
+    __table_args__ = (
+        UniqueConstraint("app_id", "user_id", name="uq_app_access_app_user"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    app_id: Mapped[str] = mapped_column(ForeignKey("apps.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 

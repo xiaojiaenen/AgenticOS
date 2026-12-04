@@ -1,9 +1,9 @@
 import logging
 from pathlib import Path
 
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker, with_loader_criteria
 
 from app.core.config import get_settings
 from app.db.models import Base
@@ -63,6 +63,58 @@ engine = _create_engine()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+_SOFT_DELETE_MODELS: tuple[type, ...] | None = None
+
+
+def _soft_delete_models() -> tuple[type, ...]:
+    """所有声明了 ``deleted_at`` 的映射类（惰性构建并缓存）。
+
+    惰性原因：`session.py` 在 `models.py` 之前被导入（`init_db` 链路），
+    模块导入期访问 `Base.registry` 可能拿到不完整的注册表。
+    第一次真正查询时所有模型都已注册。
+    """
+    global _SOFT_DELETE_MODELS
+    if _SOFT_DELETE_MODELS is None:
+        from app.db.models import Base
+
+        _SOFT_DELETE_MODELS = tuple(
+            m.class_
+            for m in Base.registry.mappers
+            if "deleted_at" in {c.key for c in m.columns}
+        )
+    return _SOFT_DELETE_MODELS
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _filter_soft_deleted(execute_state):
+    """全局软删除过滤：所有 ORM 查询自动加 ``deleted_at IS NULL``。
+
+    阶段二/三的核心防线——杜绝「删了还显示」：任何 ``select(Model)`` /
+    ``db.get(Model, id)`` 都看不到软删行，无需逐端点改查询。
+
+    回收站/恢复需要看已删数据时，显式传：
+    ``stmt.execution_options(include_deleted=True)``（或 session 级同名选项）。
+    """
+    if not execute_state.is_select:
+        return
+    if execute_state.execution_options.get("include_deleted"):
+        return
+    # **按实体逐个应用**：`AuditColumnsMixin` 从 `Base` 摘出后，`Base` 本身
+    # 不再有 `deleted_at`，而 `with_loader_criteria(Base, ...)` 要求基准类上
+    # 存在该属性 —— 直接传 `Base` 会抛 AttributeError。
+    #
+    # 改为遍历所有**真正声明了 `deleted_at`** 的映射类（11 个业务实体），
+    # 各自应用一次。没有该列的模型自动跳过。
+    for model in _soft_delete_models():
+        execute_state.statement = execute_state.statement.options(
+            with_loader_criteria(
+                model,
+                lambda cls: cls.deleted_at.is_(None),
+                include_aliases=True,
+            )
+        )
+
+
 def init_db() -> None:
     get_settings().get_skill_storage_dir().mkdir(parents=True, exist_ok=True)
     # checkfirst=True（默认）在 Index 已存在时仍可能报错（MySQL 方言 bug），
@@ -79,6 +131,7 @@ def init_db() -> None:
     # 待应用的迁移跑掉，否则「代码加了字段、库没加列」→ 查询直接 500
     # （内网 website gallery 的 visibility/access_token 缺失就是这么来的）。
     _apply_pending_migrations()
+    _assert_schema_matches_models()
 
     from app.services.tool_config_service import seed_tool_configs
     from app.services.agent_profile_service import seed_agent_profiles
@@ -128,22 +181,15 @@ def _apply_pending_migrations() -> None:
             # 非表 DDL 不会建**（如 0027 的 pg_trgm）。仓库纪律要求迁移以
             # inspect/IF EXISTS 守卫、对既有 schema 幂等，所以从**空版本表**
             # 跑全链是安全的 —— 每个迁移都能真正执行（表类迁移会被守卫跳过）。
-            # 若某个迁移在重放中报错（守卫缺失的历史脚本），兜底退回
-            # 「stamp head」的基线对齐，并显眼告警。
-            try:
-                command.upgrade(cfg, "head")
-                logger.info("alembic: fresh database upgraded from scratch to head")
-            except Exception:
-                # 生产环境绝不静默 stamp head —— 那会把缺失扩展/索引的残缺
-                # schema 标记为「已迁移完成」，正是外层「生产阻断启动」要防的
-                # 场景。开发环境才回退到基线对齐。
-                if _is_production_env():
-                    raise
-                logger.warning(
-                    "全新库迁移重放失败（存在无守卫的历史脚本？），回退 stamp head 基线对齐",
-                    exc_info=True,
-                )
-                command.stamp(cfg, "head")
+            #
+            # 曾在此处对"重放失败"兜底 `command.stamp(head)`——它把 40 个
+            # 迁移标记为"已应用"但从未执行，schema 从此永久残缺且**再也不会
+            # 重试**（create_all 不会给已存在的表加列）。本地存量库实证：
+            # agent_messages 只有 3 列、缺 0031 全部结构化列，3147 行消息。
+            # 现在无论开发/生产都直接 raise，让问题暴露；存量库对齐改用
+            # 显式运维命令 `python -m alembic stamp head`，不在启动路径做。
+            command.upgrade(cfg, "head")
+            logger.info("alembic: fresh database upgraded from scratch to head")
     except Exception:
         if _is_production_env():
             raise
@@ -152,6 +198,39 @@ def _apply_pending_migrations() -> None:
             "请手动执行 `python -m alembic upgrade head`",
             exc_info=True,
         )
+
+
+def _assert_schema_matches_models() -> None:
+    """启动自检：对比 models.py 声明的列与库里实际列，缺失则告警/阻断。
+
+    为什么需要：create_all 只建表不给已存在的表加列，而 alembic 若被
+    `stamp head` 误标已完成（历史 bug），库会永久残缺。自检是最后一道闸，
+    让"代码加字段、库没加列"在启动时就暴露，而不是等到某个查询 500。
+    """
+    try:
+        inspector = inspect(engine)
+        existing_tables = set(inspector.get_table_names())
+        missing: list[str] = []
+        for table in Base.metadata.sorted_tables:
+            if table.name not in existing_tables:
+                # create_all 刚跑过，正常不会出现；若出现说明建表失败
+                missing.append(f"表 {table.name} 缺失")
+                continue
+            actual_cols = {c["name"] for c in inspector.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in actual_cols:
+                    missing.append(f"{table.name}.{col.name} 缺失")
+
+        if not missing:
+            return
+        message = "数据库 schema 与 models.py 不一致：" + "; ".join(missing[:20])
+        if _is_production_env():
+            raise RuntimeError(message + "（生产环境阻断启动；请检查 alembic 迁移链）")
+        logger.warning("%s（开发环境仅告警；请手动执行 alembic upgrade head）", message)
+    except RuntimeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 —— 自检本身失败不应阻断启动
+        logger.warning("schema 自检失败（跳过）: %s", exc)
 
 
 def _is_production_env() -> bool:
