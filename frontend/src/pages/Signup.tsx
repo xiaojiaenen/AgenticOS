@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
+import { normalizeRedirectTarget } from '../lib/redirect';
 import { Logo } from '../components/Logo';
 import { PasswordField } from '../components/auth/PasswordField';
 import { AuthShell } from '../components/auth/AuthShell';
@@ -38,6 +39,7 @@ type SignupFormValues = z.infer<typeof signupSchema>;
 
 export const Signup = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const [codeSent, setCodeSent] = useState(false);
   const [codeCountdown, setCodeCountdown] = useState(0);
   const [isSendingCode, setIsSendingCode] = useState(false);
@@ -126,7 +128,20 @@ export const Signup = () => {
     }
     try {
       await registerWithCode(values.name, values.email, values.password, values.code);
-      navigate(canEnterAdmin() ? '/admin' : '/chat', { replace: true });
+      // 与登录一致：生成站点的 SDK 可能带 ?redirect= 绝对 URL 跳注册，
+      // 注册成功后要回到原站点而不是工作台。
+      const params = new URLSearchParams(location.search);
+      const rawFrom =
+        (location.state as { from?: string } | null)?.from ??
+        params.get('from') ??
+        params.get('redirect');
+      const from = normalizeRedirectTarget(rawFrom, window.location.origin);
+      // 生成站点不是 SPA 路由：整页跳转（否则在 AgenticOS 内匹配失败 404）
+      if (from && /^\/(sites|s|api)\//.test(from)) {
+        window.location.assign(from);
+        return;
+      }
+      navigate(from || (canEnterAdmin() ? '/admin' : '/chat'), { replace: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : '注册失败';
       setError('root', { message });
@@ -299,7 +314,7 @@ export const Signup = () => {
               </form>
 
               <div className="mt-8 text-center text-sm text-[var(--muted-foreground)]">
-                已有账号？ <a href="#" onClick={(e) => { e.preventDefault(); navigate('/login'); }} className="text-primary hover:text-primary/80 font-medium underline underline-offset-4">立即登录</a>
+                已有账号？ <a href="#" onClick={(e) => { e.preventDefault(); navigate(`/login${location.search}`); }} className="text-primary hover:text-primary/80 font-medium underline underline-offset-4">立即登录</a>
               </div>
             </CardContent>
           </Card>

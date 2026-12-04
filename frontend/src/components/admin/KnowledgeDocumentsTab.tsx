@@ -42,10 +42,10 @@ export function KnowledgeDocumentsTab({
     <div className="space-y-3">
       <label
         className={cn(
-          'flex items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-300 bg-[var(--surface-1)] py-6 text-sm font-medium transition',
+          'flex items-center justify-center gap-2 rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--surface-1)] py-6 text-sm font-medium transition',
           isUploading
             ? 'cursor-not-allowed opacity-60'
-            : 'cursor-pointer hover:border-zinc-900 hover:text-zinc-700',
+            : 'cursor-pointer hover:border-[var(--border-strong)] hover:text-[var(--foreground)]',
         )}
       >
         {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}

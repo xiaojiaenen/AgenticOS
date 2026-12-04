@@ -65,25 +65,11 @@ const protocolColumns: ColumnDef<ProtocolRow, unknown>[] = [
   { id: 'clients', header: '典型客户端', cell: ({ row }) => <span className="font-medium text-[var(--muted-foreground)]">{row.original.clients}</span> },
 ];
 
-/** 复制到剪贴板，带降级（非 HTTPS 环境下 navigator.clipboard 不可用） */
-async function copyText(text: string, label: string): Promise<void> {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const area = document.createElement('textarea');
-      area.value = text;
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand('copy');
-      document.body.removeChild(area);
-    }
-    toast.success(`${label} 已复制`);
-  } catch {
-    toast.error('复制失败，请手动选择文本');
-  }
+/** 复制并提示（底层统一走 copyText：API 失败自动降级 execCommand） */
+async function copyWithToast(text: string, label: string): Promise<void> {
+  const { copyText } = await import('../../lib/copyText');
+  if (await copyText(text)) toast.success(`${label} 已复制`);
+  else toast.error('复制失败，请手动选择文本');
 }
 
 /** 可复制的代码块 */
@@ -97,7 +83,7 @@ function CodeBlock({ code, label }: { code: string; label: string }) {
         type="button"
         size="sm"
         variant="ghost"
-        onClick={() => copyText(code, label)}
+        onClick={() => copyWithToast(code, label)}
         className="absolute top-1.5 right-1.5 h-7 gap-1 px-2 text-[11px] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
       >
         <Copy size={12} />
@@ -505,7 +491,7 @@ function ModelRow({ model, kind }: { model: GatewayModel; kind: 'agent' | 'llm' 
       <Button
         size="sm"
         variant="ghost"
-        onClick={() => copyText(model.id, '模型名')}
+        onClick={() => copyWithToast(model.id, '模型名')}
         className="h-7 shrink-0 gap-1 px-2 text-[11px]"
       >
         <Copy size={11} />

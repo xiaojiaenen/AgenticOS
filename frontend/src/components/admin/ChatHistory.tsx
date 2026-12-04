@@ -76,10 +76,13 @@ function roleLabel(role?: string | null): string {
 }
 
 function roleTone(role?: string | null): string {
-  if (role === 'user') return 'border-zinc-200 bg-zinc-100 text-zinc-800';
-  if (role === 'model' || role === 'assistant') return 'border-emerald-100 bg-emerald-50 text-emerald-700';
-  if (role === 'tool') return 'border-violet-100 bg-violet-50 text-violet-700';
-  if (role === 'system') return 'border-amber-100 bg-amber-50 text-amber-700';
+  // 语义色必须成对写 dark:：这些胶囊的背景在深色下若仍是浅色块、
+  // 文字又是固定深色，会变成刺眼的亮底深字；反之漏 dark: 的深色文字
+  // 落在 token 深色底上则不可读（本文件曾因此整块内容看不见）。
+  if (role === 'user') return 'border-zinc-200 bg-zinc-100 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200';
+  if (role === 'model' || role === 'assistant') return 'border-emerald-100 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300';
+  if (role === 'tool') return 'border-teal-100 bg-teal-50 text-teal-700 dark:border-teal-500/30 dark:bg-teal-500/10 dark:text-teal-300';
+  if (role === 'system') return 'border-amber-100 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300';
   return 'border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--muted-foreground)]';
 }
 
@@ -125,12 +128,12 @@ function ToolCallBlock({ message }: { message: AdminConversationDetailMessage })
   return (
     <div className="mt-3 space-y-3">
       {message.reasoning_text && (
-        <details className="group rounded-lg border border-[var(--border-subtle)] bg-zinc-50/80 px-4 py-3 [&_summary::-webkit-details-marker]:hidden">
+        <details className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/80 px-4 py-3 [&_summary::-webkit-details-marker]:hidden">
           <summary className="flex cursor-pointer select-none items-center gap-2 text-xs font-semibold tracking-wide text-[var(--muted-foreground)]">
             <BrainCircuit size={14} />
             思考过程
           </summary>
-          <div className="mt-3 whitespace-pre-wrap break-words border-t border-zinc-200/70 pt-3 text-sm font-medium leading-6 text-[var(--muted-foreground)]">
+          <div className="mt-3 whitespace-pre-wrap break-words border-t border-[var(--border-subtle)]/70 pt-3 text-sm font-medium leading-6 text-[var(--muted-foreground)]">
             {message.reasoning_text}
           </div>
         </details>
@@ -140,16 +143,16 @@ function ToolCallBlock({ message }: { message: AdminConversationDetailMessage })
         <details
           key={`${message.id}-call-${tool.id || tool.name}`}
           open
-          className="group rounded-lg border border-zinc-200 bg-zinc-100/55 px-4 py-3 [&_summary::-webkit-details-marker]:hidden"
+          className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/55 px-4 py-3 [&_summary::-webkit-details-marker]:hidden"
         >
           <summary className="flex cursor-pointer select-none items-center justify-between gap-3">
             <span className="flex min-w-0 items-center gap-2">
-              <Wrench size={14} className="text-zinc-800" />
-              <span className="truncate font-mono text-xs font-semibold uppercase tracking-wide text-zinc-700">
+              <Wrench size={14} className="text-[var(--foreground)]" />
+              <span className="truncate font-mono text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
                 {tool.name}
               </span>
             </span>
-            <span className="rounded-full bg-[var(--surface-1)] px-2 py-1 text-[10px] font-semibold text-zinc-700">调用参数</span>
+            <span className="rounded-full bg-[var(--surface-1)] px-2 py-1 text-[10px] font-semibold text-[var(--muted-foreground)]">调用参数</span>
           </summary>
           <pre className="visible-scrollbar mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3 text-xs font-medium leading-5 text-[var(--muted-foreground)]">
             {formatJson(tool.arguments)}
@@ -165,21 +168,23 @@ function ToolCallBlock({ message }: { message: AdminConversationDetailMessage })
             open
             className={cn(
               'group rounded-lg border px-4 py-3 [&_summary::-webkit-details-marker]:hidden',
-              isError ? 'border-rose-100 bg-rose-50/70' : 'border-violet-100 bg-violet-50/60',
+              isError
+                ? 'border-rose-100 bg-rose-50/70 dark:border-rose-500/30 dark:bg-rose-500/10'
+                : 'border-teal-100 bg-teal-50/60 dark:border-teal-500/30 dark:bg-teal-500/10',
             )}
           >
             <summary className="flex cursor-pointer select-none items-center justify-between gap-3">
               <span className="flex min-w-0 items-center gap-2">
-                <Wrench size={14} className={isError ? 'text-rose-700' : 'text-violet-700'} />
-                <span className={cn('truncate text-xs font-semibold tracking-wide', isError ? 'text-rose-800' : 'text-violet-800')}>
+                <Wrench size={14} className={isError ? 'text-rose-700 dark:text-rose-300' : 'text-teal-700 dark:text-teal-300'} />
+                <span className={cn('truncate text-xs font-semibold tracking-wide', isError ? 'text-rose-800 dark:text-rose-200' : 'text-teal-800 dark:text-teal-200')}>
                   {result.name || result.tool_call_id || '工具返回结果'}
                 </span>
               </span>
-              <span className={cn('rounded-full bg-[var(--surface-1)] px-2 py-1 text-[10px] font-semibold', isError ? 'text-rose-600' : 'text-violet-600')}>
+              <span className={cn('rounded-full bg-[var(--surface-1)] px-2 py-1 text-[10px] font-semibold', isError ? 'text-rose-600 dark:text-rose-300' : 'text-teal-600 dark:text-teal-300')}>
                 {isError ? '失败' : '结果'}
               </span>
             </summary>
-            <pre className="visible-scrollbar mt-3 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3 text-xs font-medium leading-5 text-zinc-700">
+            <pre className="visible-scrollbar mt-3 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3 text-xs font-medium leading-5 text-[var(--foreground)]">
               {result.result || '工具没有返回可展示内容。'}
             </pre>
           </details>
@@ -244,7 +249,7 @@ function ConversationDetailDialog({
             ) : detail ? (
               <div className="space-y-3">
                 <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">摘要</p>
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">摘要</p>
                   <p className="mt-2 text-sm font-medium leading-6 text-[var(--muted-foreground)]">
                     {detail.summary || '暂无摘要'}
                   </p>
@@ -265,14 +270,14 @@ function ConversationDetailDialog({
                 </div>
 
                 <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">会话信息</p>
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">会话信息</p>
                   <div className="mt-2.5 space-y-2 text-sm font-medium text-[var(--muted-foreground)]">
                     <p>用户：{detail.user_name || '-'}</p>
                     <p>邮箱：{detail.user_email || '-'}</p>
                     {detail.agent_profile_name && (
                       <p>
                         智能体：
-                        <span className="inline-block rounded-full border border-zinc-200/70 bg-zinc-100/80 px-2.5 py-0.5 text-xs font-medium text-zinc-700">
+                        <span className="inline-block rounded-full border border-[var(--border-subtle)]/70 bg-[var(--surface-2)]/80 px-2.5 py-0.5 text-xs font-medium text-[var(--foreground)]">
                           {detail.agent_profile_name}
                         </span>
                       </p>
@@ -290,7 +295,7 @@ function ConversationDetailDialog({
           <div className="overflow-y-auto p-4">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">消息时间线</p>
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">消息时间线</p>
                 <h4 className="mt-1 text-base font-semibold text-[var(--foreground)]">完整会话内容</h4>
               </div>
               <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1 text-xs font-semibold text-[var(--muted-foreground)]">
@@ -439,7 +444,7 @@ export const ChatHistory = () => {
                 {item.user_email || item.session_id}
               </p>
               {item.agent_profile_name && (
-                <span className="mt-1 inline-block max-w-full truncate rounded-full border border-zinc-200/70 bg-zinc-100/80 px-2.5 py-0.5 text-[11px] font-medium text-zinc-700">
+                <span className="mt-1 inline-block max-w-full truncate rounded-full border border-[var(--border-subtle)]/70 bg-[var(--surface-2)]/80 px-2.5 py-0.5 text-[11px] font-medium text-[var(--foreground)]">
                   {item.agent_profile_name}
                 </span>
               )}
@@ -507,7 +512,7 @@ export const ChatHistory = () => {
         header: '更新时间',
         cell: ({ row }) => (
           <div>
-            <p className="text-sm font-medium text-zinc-700">{formatApiDateTime(row.original.updated_at)}</p>
+            <p className="text-sm font-medium text-[var(--foreground)]">{formatApiDateTime(row.original.updated_at)}</p>
             <p className="mt-0.5 text-xs font-medium text-[var(--muted-foreground)]">{formatLatency(row.original.avg_latency_ms)}</p>
           </div>
         ),
@@ -614,7 +619,7 @@ export const ChatHistory = () => {
       <section className="admin-surface-card">
         <div className="flex flex-col gap-2.5 border-b border-[var(--border-subtle)] px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-700">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--foreground)]">
               会话目录
             </p>
             <h3 className="mt-1 text-base font-semibold tracking-tight text-[var(--foreground)]">

@@ -5,6 +5,7 @@ import { useLocation, useNavigate, Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { toast } from 'sonner';
+import { normalizeRedirectTarget } from '../lib/redirect';
 import { apiFetch } from '../services/apiClient';
 import { Logo } from '../components/Logo';
 import { PasswordField } from '../components/auth/PasswordField';
@@ -236,10 +237,22 @@ export const Login = () => {
       // 优先 ProtectedRoute 的 state.from；apiClient 的 401 硬跳转（清 token
       // 后 location.assign）无法携带 state，改为读取 ?from= 查询参数兜底，
       // 否则用户登录后会被丢到默认页、丢掉原本要访问的页面。
-      const from =
+      // state.from（ProtectedRoute）/ ?from=（401 硬跳转）/ ?redirect=（生成站点的
+      // SDK 登录跳转，可能是绝对 URL）三处都要认；同源绝对 URL 归一化成相对路径。
+      const params = new URLSearchParams(location.search);
+      const rawFrom =
         (location.state as { from?: string } | null)?.from ??
-        new URLSearchParams(location.search).get('from');
+        params.get('from') ??
+        params.get('redirect');
+      const from = normalizeRedirectTarget(rawFrom, window.location.origin);
       toast.success('登录成功，正在进入工作台');
+      // 生成站点（/sites/...、/s/... 短链）不是 SPA 路由：必须整页跳转，
+      // 用 react-router navigate 会在 AgenticOS 内部匹配失败 → 404 页
+      //（用户实测：从生成网站登录后进入的还是 AgenticOS）。
+      if (from && /^\/(sites|s|api)\//.test(from)) {
+        window.location.assign(from);
+        return;
+      }
       navigate(from || (canEnterAdmin() ? '/admin' : '/chat'), { replace: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : '登录失败';
@@ -476,7 +489,7 @@ export const Login = () => {
 
               <div className="mt-8 text-center text-sm text-[var(--muted-foreground)]">
                 还没有账号？{' '}
-                {!isLdap && (<Link to="/signup" className="text-primary hover:text-primary/80 font-medium underline underline-offset-4">立即注册</Link>)}
+                {!isLdap && (<Link to={`/signup${location.search}`} className="text-primary hover:text-primary/80 font-medium underline underline-offset-4">立即注册</Link>)}
               </div>
             </CardContent>
           </Card>

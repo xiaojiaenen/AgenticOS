@@ -32,7 +32,7 @@ export function AgentIntegrationsPanel({
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">
             集成系统
           </p>
           <h4 className="mt-1 text-base font-semibold text-[var(--foreground)]">绑定外部系统</h4>
@@ -54,7 +54,7 @@ export function AgentIntegrationsPanel({
                   'w-full rounded-lg border p-3.5 text-left transition-all',
                   selected
                     ? 'border-emerald-300 bg-emerald-50/70 shadow-sm'
-                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-zinc-300',
+                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-[var(--border-subtle)]',
                 )}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -77,10 +77,10 @@ export function AgentIntegrationsPanel({
                   {sys.description || '暂无描述'}
                 </p>
                 <div className="mt-2 flex gap-2">
-                  <span className="rounded-full border border-zinc-100 bg-[var(--surface-2)] px-2.5 py-1 text-[10px] font-semibold text-[var(--muted-foreground)]">
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1 text-[10px] font-semibold text-[var(--muted-foreground)]">
                     {sys.auth_type}
                   </span>
-                  <span className="rounded-full border border-zinc-100 bg-[var(--surface-2)] px-2.5 py-1 text-[10px] font-semibold text-[var(--muted-foreground)]">
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1 text-[10px] font-semibold text-[var(--muted-foreground)]">
                     {sys.api_count} API
                   </span>
                 </div>

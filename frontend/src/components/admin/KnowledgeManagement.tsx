@@ -58,6 +58,7 @@ import { KnowledgeWikiTab } from './KnowledgeWikiTab';
 import { KnowledgeSearchTab } from './KnowledgeSearchTab';
 import { KnowledgeACLTab } from './KnowledgeACLTab';
 import { getStoredUser } from '@/services/authTokenStore';
+import { usePermission } from '../../hooks/usePermission';
 import { scopeLabel, type DetailTab } from './knowledgeHelpers';
 import { toastError } from '../../lib/errors';
 
@@ -84,11 +85,13 @@ export function KnowledgeManagement() {
   });
   const knowledgeBases = kbsQuery.data ?? [];
 
-  // 共享成员只有库创建者与系统管理员能改（与后端 knowledge.py 的判定一致）
+  // 与后端 ACL 判定对齐：kb:acl 全局点 / owner / 被显式授权者都能管。
+  // 不再硬编码 role === 'admin'（superadmin 与自定义管理角色会被漏掉），
+  // 且用 usePermission 响应式订阅，矩阵改完立刻跟随。
   const currentUser = getStoredUser();
+  const { can } = usePermission();
   const canManageSelectedKB = Boolean(
-    selectedKB &&
-      (currentUser?.role === 'admin' || currentUser?.id === selectedKB.owner_id),
+    selectedKB && (can('kb:acl') || currentUser?.id === selectedKB.owner_id),
   );
 
   const docsQuery = useQuery({
@@ -215,7 +218,7 @@ export function KnowledgeManagement() {
               onClick={() => openDetail(kb)}
               className="flex min-w-0 items-center gap-3 text-left"
             >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-700">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-2)] text-[var(--foreground)]">
                 <BookOpen className="h-4 w-4" />
               </div>
               <div className="min-w-0">
@@ -291,7 +294,7 @@ export function KnowledgeManagement() {
         ),
       },
     ],
-    [], // eslint-disable-line react-hooks/exhaustive-deps
+    [],
   );
 
   return (

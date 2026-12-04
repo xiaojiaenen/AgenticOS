@@ -47,7 +47,7 @@ export function methodBadgeColor(m: string): string {
     case 'DELETE':
       return 'bg-rose-100 text-rose-700';
     case 'PATCH':
-      return 'bg-violet-100 text-violet-700';
+      return 'bg-teal-100 text-teal-700';
     default:
       return 'bg-zinc-100 text-zinc-700';
   }
@@ -71,6 +71,7 @@ export const systemFormSchema = z.object({
   description: z.string(),
   auth_type: z.string().min(1),
   published: z.boolean(),
+  visibility: z.enum(["public", "private"]),
   oauth_client_id: z.string(),
   oauth_client_secret: z.string(),
   oauth_auth_url: z.string(),

@@ -108,7 +108,9 @@ export const EvalPanel = () => {
   const datasets = datasetsQuery.data?.items ?? [];
 
   const agentsQuery = useQuery({
-    queryKey: ['admin', 'agent-profiles'],
+    // 与 AgentManagement 共用 queryKey：后台改完智能体后统一失效。
+    // 历史上这里写成 'agent-profiles'，与 'agents' 不同，任何保存都不刷新它。
+    queryKey: ['admin', 'agents'],
     queryFn: getAgentProfiles,
   });
   const agents = agentsQuery.data?.items ?? [];

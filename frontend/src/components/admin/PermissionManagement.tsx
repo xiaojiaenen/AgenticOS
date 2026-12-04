@@ -24,6 +24,13 @@ const TAB_ITEMS: { id: PermissionTab; label: string; icon: typeof Users2 }[] = [
 
 export function PermissionManagement() {
   const [tab, setTab] = useState<PermissionTab>('matrix');
+  // 从「角色」tab 点「配置权限」时，把目标角色带进权限矩阵并自动选中。
+  // 角色实体的 name/slug/description 不在这里改（矩阵只管授权）。
+  const [focusRole, setFocusRole] = useState<string | null>(null);
+  const openRolePermissions = (slug: string) => {
+    setFocusRole(slug);
+    setTab('matrix');
+  };
 
   return (
     <div className="space-y-4">
@@ -44,10 +51,10 @@ export function PermissionManagement() {
         </TabsList>
 
         <TabsContent value="matrix" className="pt-4">
-          <PermissionMatrixTab />
+          <PermissionMatrixTab focusRole={focusRole} onFocusConsumed={() => setFocusRole(null)} />
         </TabsContent>
         <TabsContent value="roles" className="pt-4">
-          <RoleManagementTab />
+          <RoleManagementTab onConfigurePermissions={openRolePermissions} />
         </TabsContent>
         <TabsContent value="policies" className="pt-4">
           <PolicyManagementTab />

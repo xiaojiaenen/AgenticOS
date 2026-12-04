@@ -58,8 +58,8 @@ const KPI_ITEMS = [
     format: formatTokenNumber,
     getBadge: () => '配额健康',
     badgeGreen: false,
-    tone: 'aos-tone-violet',
-    stroke: '#7C3AED',
+    tone: 'aos-tone-teal',
+    stroke: '#0D9488',
     path: 'M2 18L16 14L30 15L46 10L62 6',
   },
 ];

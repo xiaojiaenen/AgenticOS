@@ -78,7 +78,7 @@ export function buildSystemColumns({
       accessorKey: 'api_count',
       header: () => <span className="block text-center">接口</span>,
       cell: ({ getValue }) => (
-        <span className="block text-center text-sm font-medium text-zinc-700">{Number(getValue())}</span>
+        <span className="block text-center text-sm font-medium text-[var(--foreground)]">{Number(getValue())}</span>
       ),
     },
     {
@@ -93,6 +93,9 @@ export function buildSystemColumns({
             <StatusPill tone={sys.enabled && sys.published ? 'active' : sys.enabled ? 'warning' : 'inactive'}>
               {label}
             </StatusPill>
+            {sys.visibility === 'private' && (
+              <span className="mt-1 block text-center text-[10px] text-[var(--muted-foreground)]">私有</span>
+            )}
           </span>
         );
       },
@@ -190,7 +193,7 @@ export function buildApiColumns({
       header: () => <span className="block text-center">参数</span>,
       enableSorting: false,
       cell: ({ row }) => (
-        <span className="block text-center text-sm font-medium text-zinc-700">
+        <span className="block text-center text-sm font-medium text-[var(--foreground)]">
           {row.original.params.length}
         </span>
       ),

@@ -75,12 +75,20 @@ export const ApprovalCenter: React.FC = () => {
       const key = `pub-${String(itemId)}`;
       setDecided((prev) => ({ ...prev, [key]: true }));
       try {
-        await apiFetch(`/api/v1/admin/published-items/${String(itemId)}/decision`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: decision }),
-        });
-        toast.success(decision === 'approved' ? '发布已批准' : '发布已拒绝');
+        const result = await apiFetch<{ status?: string; reason?: string | null }>(
+          `/api/v1/admin/published-items/${String(itemId)}/decision`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: decision }),
+          },
+        );
+        // 审批通过 ≠ 发布成功：导出文件失败时后端返回 status=failed
+        if (decision === 'approved' && result?.status === 'failed') {
+          toast.error(`导出失败：${result.reason || '请到发布管理查看失败原因'}`);
+        } else {
+          toast.success(decision === 'approved' ? '发布已批准' : '发布已拒绝');
+        }
         void load();
       } catch (err) {
         setDecided((prev) => ({ ...prev, [key]: false }));

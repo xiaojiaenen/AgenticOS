@@ -35,6 +35,7 @@ import { AdminPageHeader, ErrorBanner, KpiPill } from './shared';
 import { Button } from '@/components/shadcn/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/shadcn/tabs';
 import { StatusPill } from './shared';
+import { Pagination } from './Pagination';
 import {
   DeployRecord,
   cancelDeploy,
@@ -90,6 +91,7 @@ function statusTone(status: string): 'active' | 'inactive' | 'warning' | 'info' 
 function statusLabel(status: string): string {
   const config: Record<string, string> = {
     pending: '待审批',
+    pending_update: '更新待审批',
     approved: '已批准',
     rejected: '已拒绝',
     deployed: '已发布',
@@ -137,6 +139,11 @@ function PublishedItemRow({
         {item.description && (
           <p className="mt-1 truncate text-xs text-[var(--muted-foreground)]" title={item.description}>
             {item.description}
+          </p>
+        )}
+        {item.reason && (item.status === 'failed' || item.status === 'rejected') && (
+          <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-rose-600 dark:text-rose-400" title={item.reason}>
+            {item.reason}
           </p>
         )}
         <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
@@ -200,6 +207,9 @@ export function WebsiteDeployManagement() {
   // 待确认的审批操作（批准/拒绝均需二次确认，防误点）
   // 单内容区 Tab：待审批 / 全部记录。两段内容不再纵向堆叠。
   const [tab, setTab] = useState<'pending' | 'all' | 'published'>('pending');
+  // 文件作品列表客户端分页：一次渲染 8 条，避免作品变多后整页拉长
+  const [publishedPage, setPublishedPage] = useState(1);
+  const PUBLISHED_PAGE_SIZE = 8;
 
   const [pendingDecision, setPendingDecision] = useState<{
     deploy: DeployRecord;
@@ -247,8 +257,15 @@ export function WebsiteDeployManagement() {
   const decidePublishedMutation = useMutation({
     mutationFn: ({ id, decision }: { id: number; decision: 'approved' | 'rejected' }) =>
       decidePublishedItem(id, decision, decision === 'approved' ? '管理员已批准' : '管理员已拒绝'),
-    onSuccess: (_data, variables) => {
-      toast.success(variables.decision === 'approved' ? '已批准发布' : '已拒绝发布');
+    onSuccess: (data, variables) => {
+      // 审批通过 ≠ 发布成功：后端还要导出文件（PPT 走 pptx 转换），
+      // 导出失败时返回 status=failed。此前一律 toast.success 让管理员
+      // 以为成功，列表刷新后却显示「失败」（实测用户报障）。
+      if (variables.decision === 'approved' && data?.status === 'failed') {
+        toast.error(`导出失败：${data.reason || '请查看作品行内的失败原因'}`);
+      } else {
+        toast.success(variables.decision === 'approved' ? '已批准发布' : '已拒绝发布');
+      }
       void queryClient.invalidateQueries({ queryKey: ['admin', 'published-items'] });
     },
     onError: (err: Error) => toast.error(toastError(err, '操作失败')),
@@ -392,7 +409,7 @@ export function WebsiteDeployManagement() {
               href={url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-sm font-medium text-zinc-700 hover:underline"
+              className="inline-flex items-center gap-1 text-sm font-medium text-[var(--foreground)] hover:underline"
             >
               <ExternalLink className="h-3 w-3" />
               访问
@@ -477,7 +494,7 @@ export function WebsiteDeployManagement() {
             {[0, 1, 2].map((i) => (
               <div
                 key={i}
-                className="animate-pulse rounded-lg border border-zinc-200/60 bg-[var(--surface-2)] p-4"
+                className="animate-pulse rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4"
               >
                 <div className="flex items-center gap-3">
                   <div className="h-4 w-4 rounded bg-zinc-200" />
@@ -496,13 +513,13 @@ export function WebsiteDeployManagement() {
             {pendingDeploys.map((deploy) => (
               <div
                 key={deploy.id}
-                className="flex flex-col gap-3 rounded-lg border border-[var(--border-subtle)] bg-zinc-50/50 p-4 sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/50 p-4 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="flex-1">
                   <div className="flex items-center gap-2">
                     <Globe className="h-4 w-4 text-[var(--muted-foreground)]" />
                     <span className="font-semibold text-[var(--foreground)]">{deploy.project_slug}</span>
-                    <span className="rounded-full border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-800">
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--foreground)]">
                       {deploy.stack}
                     </span>
                   </div>
@@ -524,7 +541,7 @@ export function WebsiteDeployManagement() {
                       }
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-1 inline-flex items-center gap-1 text-sm font-medium text-zinc-700 hover:underline"
+                      className="mt-1 inline-flex items-center gap-1 text-sm font-medium text-[var(--foreground)] hover:underline"
                     >
                       <ExternalLink className="h-3 w-3" />
                       在线预览
@@ -616,16 +633,27 @@ export function WebsiteDeployManagement() {
                 暂无文件作品
               </p>
             ) : (
-              <div className="space-y-2">
-                {publishedItems.map((item) => (
-                  <PublishedItemRow
-                    key={item.id}
-                    item={item}
-                    busy={cancelPublishedMutation.isPending}
-                    onCancel={() => cancelPublishedMutation.mutate(item.id)}
-                  />
-                ))}
-              </div>
+              <>
+                <div className="space-y-2">
+                  {publishedItems
+                    .slice((publishedPage - 1) * PUBLISHED_PAGE_SIZE, publishedPage * PUBLISHED_PAGE_SIZE)
+                    .map((item) => (
+                      <PublishedItemRow
+                        key={item.id}
+                        item={item}
+                        busy={cancelPublishedMutation.isPending}
+                        onCancel={() => cancelPublishedMutation.mutate(item.id)}
+                      />
+                    ))}
+                </div>
+                <Pagination
+                  currentPage={publishedPage}
+                  totalPages={Math.max(1, Math.ceil(publishedItems.length / PUBLISHED_PAGE_SIZE))}
+                  onPageChange={setPublishedPage}
+                  totalLabel={`共 ${publishedItems.length} 件`}
+                  dense
+                />
+              </>
             )}
           </div>
         </TabsContent>

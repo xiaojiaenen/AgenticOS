@@ -142,46 +142,54 @@ export function DataTable<TData>({
                       align === 'right' && 'text-right',
                       canSort && 'select-none transition-colors hover:text-[var(--foreground)]',
                     )}
-                    onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
-                    // 键盘可达：Tab 聚焦表头后 Enter/Space 触发排序
-                    tabIndex={canSort ? 0 : undefined}
-                    role={canSort ? 'button' : undefined}
+                    // 可访问性（§5.5）：`<th>` **不能**加 role="button" ——
+                    // 那会覆盖隐式的 columnheader，读屏拿不到表头与单元格的
+                    // 关联；`aria-sort` 挂在 role=button 上也是 axe 的
+                    // aria-allowed-attr 违规。交互下沉到内部真实 <button>，
+                    // <th> 保持原生语义。
                     aria-sort={
                       sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : canSort ? 'none' : undefined
                     }
-                    onKeyDown={
-                      canSort
-                        ? (e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              header.column.getToggleSortingHandler()?.(e);
-                            }
-                          }
-                        : undefined
-                    }
                   >
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-1',
-                        align === 'right' && 'flex-row-reverse',
-                      )}
-                    >
-                      {header.isPlaceholder
-                        ? null
-                        : flexRender(header.column.columnDef.header, header.getContext())}
-                      {/* 排序指示用图标而不是 ↑↓ 字符：字符在表头里跟正文挤在一起，
-                          而且读屏会把它念成「上箭头」而不是「升序」。 */}
-                      {sorted === 'asc' ? (
-                        <ChevronUp size={13} className="text-[var(--foreground)]" aria-hidden />
-                      ) : sorted === 'desc' ? (
-                        <ChevronDown size={13} className="text-[var(--foreground)]" aria-hidden />
-                      ) : null}
-                      {sorted ? (
-                        <span className="sr-only">
-                          {sorted === 'asc' ? '（升序）' : '（降序）'}
-                        </span>
-                      ) : null}
-                    </span>
+                    {canSort ? (
+                      <button
+                        type="button"
+                        onClick={header.column.getToggleSortingHandler()}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-sm',
+                          'focus-visible:outline-none focus-visible:ring-2',
+                          'focus-visible:ring-[var(--ring)] focus-visible:ring-offset-1',
+                          align === 'right' && 'flex-row-reverse',
+                        )}
+                      >
+                        {header.isPlaceholder
+                          ? null
+                          : flexRender(header.column.columnDef.header, header.getContext())}
+                        {/* 排序指示用图标而不是 ↑↓ 字符：字符在表头里跟正文挤在一起，
+                            而且读屏会把它念成「上箭头」而不是「升序」。 */}
+                        {sorted === 'asc' ? (
+                          <ChevronUp size={13} className="text-[var(--foreground)]" aria-hidden />
+                        ) : sorted === 'desc' ? (
+                          <ChevronDown size={13} className="text-[var(--foreground)]" aria-hidden />
+                        ) : null}
+                        {sorted ? (
+                          <span className="sr-only">
+                            {sorted === 'asc' ? '（升序）' : '（降序）'}
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : (
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1',
+                          align === 'right' && 'flex-row-reverse',
+                        )}
+                      >
+                        {header.isPlaceholder
+                          ? null
+                          : flexRender(header.column.columnDef.header, header.getContext())}
+                      </span>
+                    )}
                   </TableHead>
                 );
               })}

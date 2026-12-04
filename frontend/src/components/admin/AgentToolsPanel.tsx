@@ -90,7 +90,7 @@ export function AgentToolsPanel({
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">
             工具与审批
           </p>
           <h4 className="mt-1 text-base font-semibold text-[var(--foreground)]">启用状态与审批开关</h4>
@@ -150,7 +150,7 @@ export function AgentToolsPanel({
 
               <div className="mt-4 flex items-center gap-3">
                 <div className="flex flex-1 items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2.5">
-                  <span className="text-sm font-semibold text-zinc-700">启用</span>
+                  <span className="text-sm font-semibold text-[var(--foreground)]">启用</span>
                   <Toggle
                     checked={tool.enabled}
                     onClick={() => updateTool(tool.tool_name, { enabled: !tool.enabled })}
@@ -161,7 +161,7 @@ export function AgentToolsPanel({
                     type="button"
                     variant="outline"
                     onClick={() => onToggleToolExpand(tool.tool_name)}
-                    className={cn('gap-2', isExpanded && 'border-zinc-900 text-zinc-800')}
+                    className={cn('gap-2', isExpanded && 'border-[var(--border-strong)] text-[var(--foreground)]')}
                   >
                     子工具审批
                     <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-semibold">
@@ -181,7 +181,7 @@ export function AgentToolsPanel({
                   </Button>
                 ) : (
                   <div className="flex flex-1 items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2.5">
-                    <span className="text-sm font-semibold text-zinc-700">需要审批</span>
+                    <span className="text-sm font-semibold text-[var(--foreground)]">需要审批</span>
                     <Toggle
                       checked={isSkillTool ? true : tool.requires_approval}
                       disabled={!tool.enabled || isSkillTool}
@@ -205,7 +205,7 @@ export function AgentToolsPanel({
                       type="button"
                       variant="ghost"
                       size="xs"
-                      className="text-zinc-700"
+                      className="text-[var(--foreground)]"
                       onClick={() => {
                         const allNeedApproval =
                           tool.requires_approval && approvedSubTools.length === 0;

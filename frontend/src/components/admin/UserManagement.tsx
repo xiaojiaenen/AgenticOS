@@ -15,6 +15,7 @@ import {
   Loader2,
   Plus,
   Search,
+  ShieldAlert,
   Trash2,
   User as UserIcon,
   UserCheck,
@@ -27,6 +28,7 @@ import { Pagination } from './Pagination';
 import { AdminPageHeader, ErrorBanner, KpiPill } from './shared';
 import { Button } from '@/components/shadcn/button';
 import { Permission } from '@/components/ui/Permission';
+import { usePermission } from '../../hooks/usePermission';
 import { UserRoleAssignPanel } from './UserRoleAssignPanel';
 import { Input } from '@/components/shadcn/input';
 import { Label } from '@/components/shadcn/label';
@@ -101,6 +103,7 @@ type UserFormValues = z.infer<typeof userFormSchema>;
  */
 const ROLE_LABELS: Record<string, string> = {
   user: '普通用户',
+  developer: '开发者',
   auditor: '审计员',
   operator: '运营',
   admin: '管理员',
@@ -138,7 +141,8 @@ function UserFormDialog({
   const roles: RoleOption[] = roleOptions?.length
     ? roleOptions
     : [
-        { value: 'user', label: '普通用户', hint: '使用智能体，管理自己的会话与产物', capabilities: [] },
+        { value: 'user', label: '普通用户', hint: '使用与自建智能体，管理自己的会话与产物', capabilities: [] },
+        { value: 'developer', label: '开发者', hint: '普通用户 + API Key 管理 + 只读用量审计', capabilities: [] },
         { value: 'auditor', label: '审计员', hint: '只读统计与审计日志', capabilities: [] },
         { value: 'operator', label: '运营', hint: '管理内容，不碰人/钱/钥匙', capabilities: [] },
         { value: 'admin', label: '管理员', hint: '平台配置全部可管（不含他人对话正文）', capabilities: [] },
@@ -279,7 +283,7 @@ function UserFormDialog({
               checked={form.watch('is_active')}
               onCheckedChange={(checked) => form.setValue('is_active', checked === true)}
             />
-            <span className="text-sm font-medium text-zinc-700">
+            <span className="text-sm font-medium text-[var(--foreground)]">
               账号启用（允许登录和使用系统）
             </span>
           </label>
@@ -329,6 +333,8 @@ export const UserManagement = () => {
   const [formOpen, setFormOpen] = React.useState(false);
   const [editingUser, setEditingUser] = React.useState<AdminUser | null>(null);
   const [deletingUser, setDeletingUser] = React.useState<AdminUser | null>(null);
+  // 行操作按细粒度权限点隐藏（体验层；后端 require_perm 仍是真正门禁）
+  const { can } = usePermission();
 
   // 180ms 防抖搜索
   React.useEffect(() => {
@@ -339,6 +345,9 @@ export const UserManagement = () => {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
+  // 查询用户只需 user:view（后端 users.py 的只读端点已改用该点）。
+  // 编辑/删除仍是 user:edit/user:delete — 查询门槛与写操作门槛分离，实现最小权限。
+  const canQueryUsers = can('user:view');
   const usersQuery = useQuery({
     queryKey: ['admin', 'users', currentPage, searchQuery],
     queryFn: () =>
@@ -348,6 +357,7 @@ export const UserManagement = () => {
         limit: ITEMS_PER_PAGE,
       }),
     placeholderData: (prev) => prev,
+    enabled: canQueryUsers,
   });
 
   const users = usersQuery.data?.items ?? [];
@@ -394,7 +404,7 @@ export const UserManagement = () => {
               <div className="flex items-center gap-2">
                 <p className="truncate text-sm font-semibold text-[var(--foreground)]">{user.name}</p>
                 {isSelf ? (
-                  <span className="rounded-full border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-800">
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--foreground)]">
                     当前账号
                   </span>
                 ) : null}
@@ -408,7 +418,7 @@ export const UserManagement = () => {
         accessorKey: 'role',
         header: '角色',
         cell: ({ getValue }) => (
-          <span className="text-sm font-medium text-zinc-700">{roleLabel(String(getValue()))}</span>
+          <span className="text-sm font-medium text-[var(--foreground)]">{roleLabel(String(getValue()))}</span>
         ),
       },
       {
@@ -452,29 +462,29 @@ export const UserManagement = () => {
           return (
             <RowActions
               actions={[
-                {
+                ...(can('user:edit') ? [{
                   icon: <Edit3 size={15} />,
                   label: `编辑用户 ${user.name}`,
                   onClick: () => {
                     setEditingUser(user);
                     setFormOpen(true);
                   },
-                },
-                {
+                }] : []),
+                ...(can('user:edit') ? [{
                   icon: user.is_active ? <UserX size={15} /> : <UserCheck size={15} />,
                   label:
                     isSelf && user.is_active ? '不能禁用当前登录账号' : user.is_active ? '禁用' : '启用',
                   onClick: () =>
                     toggleStatusMutation.mutate({ user, nextActive: !user.is_active }),
                   disabled: toggleStatusMutation.isPending || (isSelf && user.is_active),
-                },
-                {
+                }] : []),
+                ...(can('user:delete') ? [{
                   icon: <Trash2 size={15} />,
                   label: isSelf ? '不能删除当前登录账号' : `删除用户 ${user.name}`,
                   onClick: () => setDeletingUser(user),
                   disabled: isSelf,
-                  tone: 'danger',
-                },
+                  tone: 'danger' as const,
+                }] : []),
               ]}
             />
           );
@@ -535,7 +545,7 @@ export const UserManagement = () => {
       <section className="admin-surface-card">
         <div className="flex flex-col gap-2.5 border-b border-[var(--border-subtle)] px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-700">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--foreground)]">
               用户目录
             </p>
             <h3 className="mt-1 text-base font-semibold tracking-tight text-[var(--foreground)]">
@@ -556,6 +566,16 @@ export const UserManagement = () => {
           </div>
         </div>
 
+        {!canQueryUsers ? (
+          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-medium)] py-12 text-center">
+            <ShieldAlert size={24} className="mb-3 text-[var(--muted-foreground)]" />
+            <p className="text-sm font-semibold text-[var(--foreground)]">无权查看用户列表</p>
+            <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+              需要「user:view」权限点（只读查看），请联系管理员在权限矩阵中授予
+            </p>
+          </div>
+        ) : (
+        <>
         <DataTable
           columns={columns}
           data={users}
@@ -573,13 +593,14 @@ export const UserManagement = () => {
             </div>
           }
         />
-
         <Pagination
           currentPage={currentPage}
           totalPages={totalPages}
           onPageChange={setCurrentPage}
           totalLabel={`共 ${total} 条`}
         />
+        </>
+        )}
       </section>
 
       <UserFormDialog

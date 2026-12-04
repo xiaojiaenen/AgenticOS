@@ -12,14 +12,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Brain, Loader2, Plus, Search, Sparkles, Trash2, User, Users } from 'lucide-react';
+import { Brain, Check, Loader2, Pencil, Plus, Search, Sparkles, Trash2, User, Users, X } from 'lucide-react';
 import {
   getMemories,
   deleteMemory,
   batchDeleteMemories,
   dedupeMemories,
   createMemory,
+  updateMemory,
   type MemoryItem,
+  type MemoryPatch,
 } from '../../services/memoryService';
 import { listUsers, type AdminUser } from '../../services/userService';
 import { formatApiDate } from '../../lib/datetime';
@@ -39,7 +41,7 @@ import {
   SelectValue,
 } from '@/components/shadcn/select';
 import { toastError } from '../../lib/errors';
-import { canEnterAdmin } from '@/services/authTokenStore';
+import { useIsAdmin, usePermission } from '../../hooks/usePermission';
 
 const MEMORY_TYPE_OPTIONS = [
   { value: 'fact', label: '事实' },
@@ -76,22 +78,49 @@ function useDebounced(value: string, delayMs = 300): string {
 function MemoryCard({
   memory,
   deleting,
+  updating,
   onDelete,
+  onUpdate,
   ownerLabel,
   selected,
   onToggleSelect,
 }: {
   memory: MemoryItem;
   deleting: number | null;
+  updating: number | null;
   onDelete: (id: number) => void;
+  /** 保存编辑；返回 true 表示成功（失败时保持编辑态，方便重试） */
+  onUpdate: (id: number, patch: MemoryPatch) => Promise<boolean>;
   /** 管理员视图：这条记忆属于谁 */
   ownerLabel?: string;
   /** 批量删除：是否已勾选 */
   selected?: boolean;
   onToggleSelect?: (id: number, checked: boolean) => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draftContent, setDraftContent] = useState(memory.content);
+  const [draftType, setDraftType] = useState(memory.memory_type || 'fact');
+  const [draftImportance, setDraftImportance] = useState(memory.importance ?? 0.5);
+
+  const beginEdit = () => {
+    setDraftContent(memory.content);
+    setDraftType(memory.memory_type || 'fact');
+    setDraftImportance(memory.importance ?? 0.5);
+    setEditing(true);
+  };
+  const saveEdit = async () => {
+    const content = draftContent.trim();
+    if (!content) return;
+    const ok = await onUpdate(memory.id, {
+      content,
+      memory_type: draftType,
+      importance: draftImportance,
+    });
+    if (ok) setEditing(false);
+  };
+
   return (
-    <div className="group flex items-start gap-3 rounded-xl border border-zinc-100 bg-[var(--surface-1)] px-4 py-3 transition-colors hover:border-[var(--border-subtle)]">
+    <div className="group flex items-start gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 transition-colors hover:border-[var(--border-subtle)]">
       {onToggleSelect && (
         <input
           type="checkbox"
@@ -102,9 +131,58 @@ function MemoryCard({
         />
       )}
       <div className="min-w-0 flex-1">
-        <p className="text-sm leading-relaxed text-zinc-700">{memory.content}</p>
+        {editing ? (
+          <div className="space-y-2">
+            <textarea
+              value={draftContent}
+              onChange={(e) => setDraftContent(e.target.value)}
+              rows={2}
+              className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-sm text-[var(--foreground)] outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/25"
+              aria-label="编辑记忆内容"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={draftType} onValueChange={setDraftType}>
+                <SelectTrigger className="h-8 w-[7.5rem] text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {MEMORY_TYPE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Input
+                type="number"
+                value={draftImportance}
+                onChange={(e) => setDraftImportance(parseFloat(e.target.value))}
+                min={0.1}
+                max={1}
+                step={0.1}
+                className="h-8 w-20 text-xs"
+                aria-label="重要程度"
+              />
+              <Button
+                size="sm"
+                onClick={() => void saveEdit()}
+                disabled={!draftContent.trim() || updating === memory.id}
+                className="h-8 gap-1"
+              >
+                {updating === memory.id ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                保存
+              </Button>
+              <Button size="sm" variant="outline" className="h-8 gap-1" onClick={() => setEditing(false)}>
+                <X size={13} />
+                取消
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <p className="text-sm leading-relaxed text-[var(--foreground)]">{memory.content}</p>
+        )}
         <div className="mt-1.5 flex flex-wrap items-center gap-2">
-          <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-700">
+          <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--foreground)]">
             {TYPE_LABELS[memory.memory_type] || memory.memory_type}
           </span>
           {memory.source && (
@@ -128,6 +206,16 @@ function MemoryCard({
           )}
         </div>
       </div>
+      {!editing && (
+        <button
+          type="button"
+          onClick={beginEdit}
+          className="shrink-0 rounded-lg p-1.5 text-[var(--muted-foreground)] transition-all hover:bg-sky-50 hover:text-sky-600"
+          aria-label="编辑记忆"
+        >
+          <Pencil size={14} />
+        </button>
+      )}
       <button
         type="button"
         onClick={() => onDelete(memory.id)}
@@ -148,7 +236,12 @@ function MemoryCard({
 export const MemoryPanel: React.FC = () => {
   const queryClient = useQueryClient();
   const user = getStoredUser();
-  const isAdmin = canEnterAdmin();
+  const isAdmin = useIsAdmin();
+  const { can } = usePermission();
+  // 跨用户查看/管理记忆需要 conversation:read_any（后端 memory.py 已按权限点判定，
+  // 普通 admin 不再默认能看他人记忆）；没有该点就退回只看自己的。
+  const canReadOthers = isAdmin && can('conversation:read_any');
+  const canDangerous = isAdmin && can('system:dangerous');
 
   const [searchInput, setSearchInput] = useState('');
   const searchQuery = useDebounced(searchInput);
@@ -168,7 +261,7 @@ export const MemoryPanel: React.FC = () => {
   const usersQuery = useQuery({
     queryKey: ['admin', 'users-lite'],
     queryFn: () => listUsers({ limit: 500 }),
-    enabled: isAdmin,
+    enabled: canReadOthers,
     staleTime: 5 * 60_000,
   });
   const userMap = useMemo(() => {
@@ -182,7 +275,7 @@ export const MemoryPanel: React.FC = () => {
   const userFilterId = userFilter === 'all' ? undefined : Number(userFilter);
 
   const memoriesQuery = useQuery({
-    queryKey: ['memories', isAdmin ? 'all' : 'mine', userFilter, page, pageSize, searchQuery],
+    queryKey: ['memories', canReadOthers ? 'all' : 'mine', userFilter, page, pageSize, searchQuery],
     queryFn: () =>
       getMemories({
         userId: userFilterId,
@@ -230,6 +323,28 @@ export const MemoryPanel: React.FC = () => {
     },
     onError: (err: Error) => toast.error(toastError(err, '保存失败')),
   });
+
+  // ── 编辑单条记忆（纠正过时/矛盾内容）──
+  const [updating, setUpdating] = useState<number | null>(null);
+  const updateMutation = useMutation({
+    mutationFn: ({ id, patch }: { id: number; patch: MemoryPatch }) => updateMemory(id, patch),
+    onSuccess: () => {
+      toast.success('记忆已更新');
+      void queryClient.invalidateQueries({ queryKey: ['memories'] });
+    },
+    onError: (err: Error) => toast.error(toastError(err, '更新记忆失败')),
+  });
+  const handleUpdate = async (id: number, patch: MemoryPatch): Promise<boolean> => {
+    setUpdating(id);
+    try {
+      await updateMutation.mutateAsync({ id, patch });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setUpdating(null);
+    }
+  };
 
   const handleDelete = (memoryId: number) => {
     setDeleting(memoryId);
@@ -302,7 +417,7 @@ export const MemoryPanel: React.FC = () => {
   };
 
   const ownerLabelOf = (memory: MemoryItem): string | undefined => {
-    if (!isAdmin) return undefined;
+    if (!canReadOthers) return undefined;
     return userMap.get(memory.user_id || 0) ?? (memory.user_id ? `用户 #${memory.user_id}` : undefined);
   };
 
@@ -311,46 +426,52 @@ export const MemoryPanel: React.FC = () => {
       <section className="admin-page-header">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-700">记忆管理</p>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--foreground)]">记忆管理</p>
             <h2 className="mt-1.5 text-xl font-semibold tracking-tight text-[var(--foreground)]">
-              {isAdmin ? '所有用户记忆' : '用户记忆'}
+              {canReadOthers ? '所有用户记忆' : '用户记忆'}
             </h2>
             <p className="mt-1 text-sm text-[var(--muted-foreground)]">
-              {isAdmin
-                ? '管理员可查看和管理所有用户的记忆数据'
-                : 'AI 会记住你的偏好和历史对话中的关键信息，用于个性化服务'}
+              {canReadOthers
+                ? '管理员可查看和管理所有用户的记忆数据；单条记忆可直接编辑，过时或前后矛盾的内容改掉即可'
+                : 'AI 会记住你的偏好和历史对话中的关键信息；记录如有过时或前后矛盾，点右侧铅笔直接修改'}
             </p>
             {user && (
               <div className="mt-2 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                {isAdmin ? <Users size={14} /> : <User size={14} />}
+                {canReadOthers ? <Users size={14} /> : <User size={14} />}
                 <span>
                   当前用户：{user.name} ({user.email})
-                  {isAdmin ? ' · 管理员' : ''}
+                  {canReadOthers ? ' · 管理员' : ''}
                 </span>
               </div>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!isAdmin && (
+            {!canReadOthers && (
               <Button size="sm" className="gap-1.5" onClick={() => setShowCreateForm((prev) => !prev)}>
                 <Plus size={14} />
                 添加记忆
               </Button>
             )}
-            {isAdmin && (
-              <Button
-                size="sm"
-                variant="outline"
-                className="gap-1.5"
-                onClick={() => handleDedupe(userFilter === 'all' ? 0 : Number(userFilter))}
-                disabled={dedupeMutation.isPending || (userFilter !== 'all' && !userFilter)}
-                title={userFilter === 'all' ? '对所有用户的记忆去重' : '对所选用户的记忆去重'}
-              >
-                {dedupeMutation.isPending ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                清理重复记忆
-              </Button>
-            )}
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1.5"
+              onClick={() =>
+                handleDedupe(canReadOthers && userFilter !== 'all' ? Number(userFilter) : 0)
+              }
+              disabled={dedupeMutation.isPending || (canReadOthers && userFilter !== 'all' && !userFilter)}
+              title={
+                canReadOthers
+                  ? userFilter === 'all'
+                    ? '对所有用户的记忆去重'
+                    : '对所选用户的记忆去重'
+                  : '清理语义重复的记忆'
+              }
+            >
+              {dedupeMutation.isPending ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+              清理重复记忆
+            </Button>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1 text-xs font-medium text-[var(--muted-foreground)] shadow-sm">
               共 <span className="font-semibold text-[var(--foreground)]">{total}</span> 条
             </span>
@@ -368,7 +489,7 @@ export const MemoryPanel: React.FC = () => {
             className="pl-9"
           />
         </div>
-        {isAdmin && (
+        {canDangerous && (
           <Select value={userFilter} onValueChange={setUserFilter}>
             <SelectTrigger className="w-[13rem]">
               <SelectValue />
@@ -416,7 +537,7 @@ export const MemoryPanel: React.FC = () => {
       )}
 
       {/* Create Form */}
-      {showCreateForm && !isAdmin && (
+      {showCreateForm && !canReadOthers && (
         <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4">
           <textarea
             value={newContent}
@@ -501,7 +622,7 @@ export const MemoryPanel: React.FC = () => {
             action={
               searchQuery
                 ? { label: '清除搜索条件', onClick: () => setSearchInput('') }
-                : isAdmin
+                : canReadOthers
                   ? undefined
                   : { label: '新建记忆', onClick: () => setShowCreateForm(true) }
             }
@@ -515,7 +636,9 @@ export const MemoryPanel: React.FC = () => {
                 key={memory.id}
                 memory={memory}
                 deleting={deleting}
+                updating={updating}
                 onDelete={handleDelete}
+                onUpdate={handleUpdate}
                 ownerLabel={ownerLabelOf(memory)}
                 selected={selectedIds.has(memory.id)}
                 onToggleSelect={toggleSelect}

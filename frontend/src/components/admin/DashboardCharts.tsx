@@ -149,8 +149,8 @@ function UserUsageRow({
    animate={{ opacity: 1, y: 0 }}
    transition={{ duration: 0.22, delay: Math.min(index * 0.03, 0.16) }}
    whileHover={{ x: 2 }}
-   className={cn("grid grid-cols-1 gap-4 border-b border-zinc-200/60 px-5 py-4 text-center last:border-b-0 hover:bg-[var(--surface-2)] transition-colors lg:grid-cols-[minmax(210px,1.2fr)_110px_110px_110px_110px_120px] lg:items-center lg:gap-0",
-     "border-slate-200/60"
+   className={cn("grid grid-cols-1 gap-4 border-b border-[var(--border-subtle)] px-5 py-4 text-center last:border-b-0 hover:bg-[var(--surface-2)] transition-colors lg:grid-cols-[minmax(210px,1.2fr)_110px_110px_110px_110px_120px] lg:items-center lg:gap-0",
+     "border-[var(--border-subtle)]/60"
    )}
   >
    <div className="flex min-w-0 items-center justify-center gap-4">
@@ -179,7 +179,7 @@ function UserUsageRow({
        ? 'bg-gradient-to-r from-slate-900 to-slate-700'
        : index === 1
         ? 'bg-gradient-to-r from-cyan-500 to-sky-500'
-        : 'bg-gradient-to-r from-violet-500 to-fuchsia-500',
+        : 'bg-gradient-to-r from-teal-500 to-amber-500',
      )}
      style={{ width: `${percentage}%` }}
     />
@@ -251,7 +251,7 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
          Token（左轴）
         </span>
         <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted-foreground)]">
-         <span aria-hidden className="h-2 w-2 rounded-full bg-[#7c3aed]" />
+         <span aria-hidden className="h-2 w-2 rounded-full bg-[#0d9488]" />
          运行次数（右轴）
         </span>
         <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-xs font-semibold text-[var(--muted-foreground)]">
@@ -318,10 +318,10 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
           yAxisId="right"
           type="monotone"
           dataKey="runs"
-          stroke="#7c3aed"
+          stroke="#0d9488"
           strokeWidth={3}
           dot={false}
-          activeDot={{ r: 5, strokeWidth: 0, fill: '#7c3aed' }}
+          activeDot={{ r: 5, strokeWidth: 0, fill: '#0d9488' }}
          />
         </ComposedChart>
        </ResponsiveContainer>
@@ -362,7 +362,7 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
            contentStyle={TOOLTIP_STYLE}
           />
           <Bar dataKey="runs" radius={[10, 10, 0, 0]} fill="#0ea5e9" barSize={12} />
-          <Bar dataKey="tool_calls" radius={[10, 10, 0, 0]} fill="#8b5cf6" barSize={12} />
+          <Bar dataKey="tool_calls" radius={[10, 10, 0, 0]} fill="#14b8a6" barSize={12} />
          </BarChart>
         </ResponsiveContainer>
        ) : (
@@ -394,10 +394,10 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
           <Line
            type="monotone"
            dataKey="avgTokens"
-           stroke="#8b5cf6"
+           stroke="#14b8a6"
            strokeWidth={3}
            dot={false}
-           activeDot={{ r: 5, strokeWidth: 0, fill: '#8b5cf6' }}
+           activeDot={{ r: 5, strokeWidth: 0, fill: '#14b8a6' }}
           />
          </LineChart>
         </ResponsiveContainer>
@@ -483,7 +483,7 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
       {callMix.map((item, index) => (
        <div key={item.name} style={{ padding: '12px 16px' }}>
         <div className="flex items-center justify-between gap-3">
-         <span className={cn("text-sm font-medium", "text-slate-700")}>{item.name}</span>
+         <span className={cn("text-sm font-medium", "text-[var(--foreground)]")}>{item.name}</span>
          <span className={cn("text-base font-semibold", "text-[var(--foreground)]")}>{formatNumber(item.value)}</span>
         </div>
         <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
@@ -589,7 +589,7 @@ export const DashboardCharts = ({ data }: DashboardChartsProps) => {
     </PanelShell>
 
          <section className="admin-surface-card">
-      <div className="border-b border-slate-200/60 px-5 py-4">
+      <div className="border-b border-[var(--border-subtle)]/60 px-5 py-4">
        <PanelHeader icon={Trophy} kicker="用户排行" title="资源消耗前列用户" />
       </div>
 

@@ -18,19 +18,15 @@ import { cn } from '../lib/utils';
 import { toast } from 'sonner';
 import { toastError } from '../lib/errors';
 
-function getAgentBadgeVisual(avatar?: string | null, mode?: string, slug?: string): {
+function getAgentBadgeVisual(avatar?: string | null, mode?: string): {
   tone: string;
   Icon: React.ComponentType<{ size?: number; className?: string }>;
   roleTag: string;
 } {
-  // 全站统一按 avatar 取图标；avatar 为空时按 slug/mode 兜底成内置 avatar key
-  const key = (avatar || slug || mode || 'general').toLowerCase();
-  const mapped = key.includes('ppt') ? 'presentation'
-    : key.includes('web') ? 'globe'
-    : key.includes('office') || key.includes('sheet') ? 'table'
-    : key.includes('mail') ? 'mail'
-    : key.includes('data') ? 'database' : key;
-  const { Icon, tone } = getAgentIcon(mapped);
+  // 图标全站只认 avatar —— 不再用 slug/mode 子串猜：同一个智能体在商店显示
+  // 「数据库」、在选择器/侧栏显示「通用」就是因为这里的多套兜底规则。
+  // getAgentIcon 对空值已有 general 兜底。
+  const { Icon, tone } = getAgentIcon(avatar);
   return { tone, Icon, roleTag: mode || 'general' };
 }
 
@@ -147,6 +143,7 @@ export const AgentStore = () => {
               type="button"
               onClick={() => void loadStore()}
               disabled={isLoading}
+              aria-label="刷新智能体商店"
               title="刷新"
               className="aos-pill-btn !p-2"
             >
@@ -197,7 +194,7 @@ export const AgentStore = () => {
           /* 原型同款 3 列卡片网格 */
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
             {filteredAgents.map((agent) => {
-              const { tone, Icon, roleTag } = getAgentBadgeVisual(agent.avatar, agent.response_mode, agent.slug);
+              const { tone, Icon, roleTag } = getAgentBadgeVisual(agent.avatar, agent.response_mode);
               const canUse = agent.installed || agent.is_builtin;
               return (
                 <article
@@ -252,6 +249,23 @@ export const AgentStore = () => {
                           className="aos-cta-pill !py-1 !px-3 !text-[11.5px]"
                         >
                           对话
+                        </button>
+                      ) : agent.is_owner ? (
+                        // is_owner 时 installed 已为 true，理论走不到这里；兜底防呆
+                        <button type="button" className="aos-cta-pill !py-1 !px-3 !text-[11.5px]" disabled>
+                          我创建的
+                        </button>
+                      ) : !agent.listed ? (
+                        // 作者设为公开可见但未上架商店：看得见但不能安装。
+                        // 旧版这里仍显示「安装」，点下去后端按 listed 校验直接 404，
+                        // 用户完全不知道为什么 —— 前端先明确说明。
+                        <button
+                          type="button"
+                          className="aos-cta-pill !py-1 !px-3 !text-[11.5px] opacity-60"
+                          disabled
+                          title="该智能体作者公开了预览，但未上架商店，暂不能安装"
+                        >
+                          未上架
                         </button>
                       ) : (
                         <button

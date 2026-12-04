@@ -22,12 +22,17 @@ export function AnnouncementEditor({
   isSaving,
   onSubmit,
   onDeleteClick,
+  canEdit = true,
+  canDelete = true,
 }: {
   form: UseFormReturn<AnnouncementFormValues>;
   selectedId: number | null;
   isSaving: boolean;
   onSubmit: (values: AnnouncementFormValues) => void;
   onDeleteClick: () => void;
+  /** 按钮级权限：默认 true 兼容独立使用；由管理页按权限点传入 */
+  canEdit?: boolean;
+  canDelete?: boolean;
 }) {
   const formValues = form.watch();
   const FormatIcon = FORMAT_META[formValues.content_format].icon;
@@ -39,7 +44,7 @@ export function AnnouncementEditor({
     >
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-700">编辑器</p>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">编辑器</p>
           <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--foreground)]">
             {selectedId === null ? '创建新公告' : '编辑公告'}
           </h2>
@@ -49,7 +54,7 @@ export function AnnouncementEditor({
         </div>
 
         <div className="flex items-center gap-2">
-          {selectedId !== null && (
+          {selectedId !== null && canDelete && (
             <Button
               type="button"
               variant="destructive"
@@ -61,10 +66,12 @@ export function AnnouncementEditor({
               删除
             </Button>
           )}
-          <Button type="submit" size="sm" disabled={isSaving} className="gap-2">
-            <Sparkles size={14} />
-            保存公告
-          </Button>
+          {canEdit && (
+            <Button type="submit" size="sm" disabled={isSaving} className="gap-2">
+              <Sparkles size={14} />
+              保存公告
+            </Button>
+          )}
         </div>
       </div>
 
@@ -154,7 +161,7 @@ export function AnnouncementEditor({
                 onClick={() => form.setValue('theme', theme)}
                 className={cn(
                   'rounded-lg border p-3 text-left transition-all',
-                  active ? 'border-zinc-900 bg-zinc-100/80 shadow-md' : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:shadow-sm',
+                  active ? 'border-[var(--border-medium)] bg-[var(--surface-2)] shadow-md' : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:shadow-sm',
                 )}
               >
                 <div className="h-16 rounded-lg" style={{ background: meta.chipGradient }} />

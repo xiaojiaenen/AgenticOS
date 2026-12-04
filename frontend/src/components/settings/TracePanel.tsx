@@ -18,7 +18,7 @@ const STEP_META: Record<string, { color: string; icon: React.ReactNode; label: s
   tool_error: { color: 'bg-rose-400', icon: <AlertTriangle size={13} />, label: '出错' },
   error: { color: 'bg-rose-500', icon: <AlertTriangle size={13} />, label: '失败' },
   hitl: { color: 'bg-amber-400', icon: <ShieldQuestion size={13} />, label: '审批' },
-  artifact: { color: 'bg-violet-400', icon: <Bot size={13} />, label: '产物' },
+  artifact: { color: 'bg-teal-400', icon: <Bot size={13} />, label: '产物' },
 };
 
 function stepMeta(kind: string) {
@@ -142,7 +142,7 @@ export const TracePanel = () => {
 
   return (
     <div className="space-y-4">
-    <div className="rounded-lg border border-slate-200/80 bg-[var(--surface-1)] p-4 shadow-sm">
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
       <div className="mb-2 flex items-center justify-between">
         <h3 className="text-sm font-semibold">运行趋势</h3>
         <div className="flex gap-1">
@@ -163,7 +163,7 @@ export const TracePanel = () => {
       <TrendChart days={trendDays} />
     </div>
     <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
-      <div className="rounded-lg border border-slate-200/80 bg-[var(--surface-1)] shadow-sm">
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] shadow-sm">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
           <h3 className="text-sm font-semibold">运行记录</h3>
           <span className="text-xs text-[var(--muted-foreground)]">共 {listQuery.data?.total ?? 0} 次</span>
@@ -202,7 +202,7 @@ export const TracePanel = () => {
         </div>
       </div>
 
-      <div className="rounded-lg border border-slate-200/80 bg-[var(--surface-1)] shadow-sm">
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] shadow-sm">
         <div className="border-b border-[var(--border-subtle)] px-4 py-3">
           <h3 className="text-sm font-semibold">步骤瀑布</h3>
         </div>

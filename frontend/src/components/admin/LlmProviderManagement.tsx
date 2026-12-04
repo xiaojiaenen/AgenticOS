@@ -63,6 +63,7 @@ import {
   type ProviderTestResult,
 } from '@/services/llmProviderService';
 import { toastError } from '../../lib/errors';
+import { usePermission } from '../../hooks/usePermission';
 
 const PAGE_SIZE = 10;
 
@@ -108,6 +109,9 @@ function toastTestResult(result: ProviderTestResult, deep: boolean) {
   toast.error(`${label}失败：${result.message || '未知原因'}`, { description });
 }
 export function LlmProviderManagement() {
+  // 写操作按 provider:manage 隐藏（体验层；后端 require_perm 仍是真正门禁）
+  const { can } = usePermission();
+  const canManageProvider = can('provider:manage');
   const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<LlmProvider | null>(null);
@@ -230,10 +234,12 @@ export function LlmProviderManagement() {
             <RefreshCw className="h-3.5 w-3.5" />
             刷新
           </Button>
-          <Button size="sm" className="h-8 gap-1.5" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5" />
-            新建提供商
-          </Button>
+          {canManageProvider && (
+            <Button size="sm" className="h-8 gap-1.5" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
+              新建提供商
+            </Button>
+          )}
         </AdminToolbar>
       </div>
     );
@@ -322,24 +328,28 @@ export function LlmProviderManagement() {
           >
             {healthMutation.isPending ? '探测中…' : '批量体检'}
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1.5"
-            onClick={() => importMutation.mutate()}
-            disabled={importMutation.isPending}
-          >
-            {importMutation.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            从环境变量导入
-          </Button>
-          <Button size="sm" className="h-8 gap-1.5" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5" />
-            新建提供商
-          </Button>
+          {canManageProvider && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5"
+              onClick={() => importMutation.mutate()}
+              disabled={importMutation.isPending}
+            >
+              {importMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              从环境变量导入
+            </Button>
+          )}
+          {canManageProvider && (
+            <Button size="sm" className="h-8 gap-1.5" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
+              新建提供商
+            </Button>
+          )}
         </div>
       </AdminToolbar>
 
@@ -352,8 +362,12 @@ export function LlmProviderManagement() {
             icon={<Zap className="size-5" />}
             title="还没有配置提供商"
             description="系统当前使用环境变量里的 LLM 配置，功能可用。新建一个提供商后即可脱离 .env 独立维护，也可以先从环境变量一键导入。"
-            action={{ label: '新建提供商', onClick: openCreate }}
-            secondaryAction={{ label: '从环境变量导入', onClick: () => importMutation.mutate() }}
+            action={canManageProvider ? { label: '新建提供商', onClick: openCreate } : undefined}
+            secondaryAction={
+              canManageProvider
+                ? { label: '从环境变量导入', onClick: () => importMutation.mutate() }
+                : undefined
+            }
           />
         </div>
       ) : visible.length === 0 ? (
@@ -469,9 +483,9 @@ export function LlmProviderManagement() {
                       variant="outline"
                       className="h-8 px-2.5"
                       onClick={() => setDetail({ provider, tab: 'models' })}
-                      title="查看模型目录与用途绑定"
+                      title="配置模型目录、用途绑定与账号池"
                     >
-                      模型
+                      配置
                     </Button>
                     {provider.needs_cookie ? (
                       <Button
@@ -484,24 +498,28 @@ export function LlmProviderManagement() {
                         账号{provider.account_count ? ` ${provider.account_count}` : ''}
                       </Button>
                     ) : null}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8 px-2.5"
-                      onClick={() => openEdit(provider)}
-                    >
-                      编辑
-                    </Button>
-                    <Button
-                      size="icon-sm"
-                      variant="ghost"
-                      className="h-8 w-8 text-red-600 hover:text-red-700 dark:text-red-400"
-                      onClick={() => setPendingDelete(provider)}
-                      aria-label={`删除 ${provider.name}`}
-                      title="删除"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    {canManageProvider && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8 px-2.5"
+                        onClick={() => openEdit(provider)}
+                      >
+                        编辑
+                      </Button>
+                    )}
+                    {canManageProvider && (
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        className="h-8 w-8 text-red-600 hover:text-red-700 dark:text-red-400"
+                        onClick={() => setPendingDelete(provider)}
+                        aria-label={`删除 ${provider.name}`}
+                        title="删除"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </div>
                 </div>
               </li>

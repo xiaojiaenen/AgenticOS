@@ -135,7 +135,7 @@ export function McpManagementPanel() {
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--foreground)]">
-              <Plug className="h-4 w-4 text-violet-500" />
+              <Plug className="h-4 w-4 text-teal-500" />
               MCP 服务器
             </h3>
             <p className="mt-1 text-xs text-[var(--muted-foreground)]">

@@ -165,6 +165,10 @@ export const AgentEditor: React.FC = () => {
   const [selectedSkills, setSelectedSkills] = useState<number[]>([]);
   const [enabledTools, setEnabledTools] = useState<Record<string, boolean>>({});
   const [approvalTools, setApprovalTools] = useState<Record<string, boolean>>({});
+  // 管理员在后台配的子工具审批粒度。此编辑器不提供 UI，但保存时必须原样回传 ——
+  // 此前 buildToolsPayload 硬编码 `approval_sub_tools: []`，所有者只要改个名字
+  // 保存，就把管理员配好的子工具审批静默清空（回到"全部子工具都要审批"）。
+  const [approvalSubTools, setApprovalSubTools] = useState<Record<string, string[]>>({});
   const [catalog, setCatalog] = useState<ToolCatalogItem[]>([]);
   /** MCP 服务器列表 + 该智能体显式授权的服务器名集合 */
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([]);
@@ -173,6 +177,7 @@ export const AgentEditor: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const redirectTimerRef = useRef<number | null>(null);
@@ -187,6 +192,8 @@ export const AgentEditor: React.FC = () => {
       responseMode,
       avatar,
       visibility,
+      listed,
+      audienceMode,
       maxSteps,
       enabledTools,
       approvalTools,
@@ -247,12 +254,17 @@ export const AgentEditor: React.FC = () => {
         const profile = mine.items.find((item) => item.id === editingId);
         if (profile) applyProfile(profile);
         else {
-          // 找不到时绝不保持空表单：此前用户点保存会用空值 PATCH，
-          // 管理员可能直接清空他人智能体的配置。明确报错并禁用保存。
-          setError('无法加载该智能体：可能不存在、已停用或你没有编辑权限。');
+          // 找不到时绝不保持空表单并禁用保存，避免覆盖错误
+          const msg = '无法加载该智能体：可能不存在、已停用或你没有编辑权限。';
+          setLoadError(msg);
+          setError(msg);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : '加载失败');
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '加载失败';
+          setLoadError(msg);
+          setError(msg);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -312,12 +324,15 @@ export const AgentEditor: React.FC = () => {
     setMaxSteps(profile.max_steps ? String(profile.max_steps) : '');
     const tools: Record<string, boolean> = {};
     const approvals: Record<string, boolean> = {};
+    const subTools: Record<string, string[]> = {};
     for (const tool of profile.tools ?? []) {
       if (tool.enabled) tools[tool.tool_name] = true;
       if (tool.requires_approval) approvals[tool.tool_name] = true;
+      if (tool.approval_sub_tools?.length) subTools[tool.tool_name] = tool.approval_sub_tools;
     }
     setEnabledTools(tools);
     setApprovalTools(approvals);
+    setApprovalSubTools(subTools);
     setSelectedSkills((profile.skills ?? []).filter((s) => s.enabled).map((s) => s.id));
     setSelectedKbIds(profile.knowledge_base_ids ?? []);
   };
@@ -355,7 +370,8 @@ export const AgentEditor: React.FC = () => {
         tool_name,
         enabled: true,
         requires_approval: Boolean(approvalTools[tool_name]),
-        approval_sub_tools: [],
+        // 原样回传管理员配置，不再静默清空
+        approval_sub_tools: approvalSubTools[tool_name] ?? [],
       }));
 
   const handleSave = async () => {
@@ -370,6 +386,13 @@ export const AgentEditor: React.FC = () => {
     const parsedMaxSteps = maxSteps ? Number(maxSteps) : null;
     if (parsedMaxSteps !== null && (!Number.isFinite(parsedMaxSteps) || parsedMaxSteps < 1 || parsedMaxSteps > 2147483647)) {
       setError('最大步骤数需在 1 – 2147483647 之间');
+      return;
+    }
+    // 「指定用户」的名单只能由管理员在后台配置。这里若不拦住，会提交
+    // audience_user_ids: [] —— 后端 selected + 空名单 = 任何人（含创建者）都不可用，
+    // 用户会看到自己刚改的智能体凭空消失。
+    if (audienceTouchedRef.current && audienceMode === 'selected') {
+      setError('「指定用户」需由管理员在后台配置名单；请先选「暂不开放」或「全体用户」，或联系管理员。');
       return;
     }
     setSaving(true);
@@ -399,6 +422,10 @@ export const AgentEditor: React.FC = () => {
       const saved = isEditing
         ? await updateAgentProfile(editingId, payload)
         : await createAgentProfile(payload);
+      // 若新建主记录成功，即使后续 MCP 授权失败也把路由切为编辑态，避免重试重复创建
+      if (!isEditing && saved.id) {
+        navigate(`/agents/${saved.id}/edit`, { replace: true });
+      }
       // MCP 授权走独立端点：新建的智能体此刻才有 id
       if (saved.id) {
         await setProfileMcpServers(
@@ -462,7 +489,7 @@ export const AgentEditor: React.FC = () => {
                 删除
               </Button>
             )}
-            <Button onClick={handleSave} disabled={saving || Boolean(error)} className="gap-2">
+            <Button onClick={handleSave} disabled={saving || Boolean(loadError)} className="gap-2">
               {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
               {isEditing ? '保存' : '创建'}
             </Button>
@@ -500,7 +527,7 @@ export const AgentEditor: React.FC = () => {
         {/* 左侧分区导航 + 右侧单区内容（Linear/Notion 设置页范式） */}
         <div className="grid gap-6 lg:grid-cols-[220px_1fr]">
           <nav className="aos-glass-rail flex gap-1 overflow-x-auto rounded-2xl p-2 lg:sticky lg:top-24 lg:h-fit lg:flex-col lg:gap-1" aria-label="编辑分区">
-            {SECTION_META.map(({ key, label, hint, icon: Icon }) => {
+            {SECTION_META.map(({ key, label, icon: Icon }) => {
               const active = tab === key;
               return (
                 <button
@@ -616,7 +643,7 @@ export const AgentEditor: React.FC = () => {
                     >
                       <span
                         className={cn(
-                          'absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform',
+                          'absolute top-0.5 h-4 w-4 rounded-full bg-[var(--surface-1)] transition-transform',
                           listed ? 'translate-x-4' : 'translate-x-0.5',
                         )}
                       />
@@ -1033,7 +1060,7 @@ export const AgentEditor: React.FC = () => {
                         >
                           <span
                             className={cn(
-                              'block h-4 w-4 rounded-full bg-white shadow transition-transform',
+                              'block h-4 w-4 rounded-full bg-[var(--surface-1)] shadow transition-transform',
                               on && 'translate-x-4',
                             )}
                           />
@@ -1092,7 +1119,7 @@ export const AgentEditor: React.FC = () => {
               <Button variant="outline" onClick={goBack}>
                 取消
               </Button>
-              <Button onClick={handleSave} disabled={saving} className="gap-2">
+              <Button onClick={handleSave} disabled={saving || Boolean(loadError)} className="gap-2">
                 {saving ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                 {isEditing ? '保存修改' : '创建智能体'}
               </Button>
@@ -1139,7 +1166,7 @@ export const AgentEditor: React.FC = () => {
                 className="bg-rose-600 text-white hover:bg-rose-600/90"
                 onClick={() => {
                   setLeaveOpen(false);
-                  navigate('/agents');
+                  backtrack();
                 }}
               >
                 放弃更改

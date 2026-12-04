@@ -192,7 +192,7 @@ export function ApiModal({
                 ) : null}
               </div>
               <div className="flex items-end pb-1">
-                <label className="flex items-center gap-2.5 text-sm font-medium text-zinc-700">
+                <label className="flex items-center gap-2.5 text-sm font-medium text-[var(--foreground)]">
                   <Checkbox
                     checked={form.watch('requires_approval')}
                     onCheckedChange={(checked) => form.setValue('requires_approval', checked === true)}
@@ -210,12 +210,12 @@ export function ApiModal({
             {/* 参数定义 */}
             <div>
               <div className="mb-2 flex items-center justify-between">
-                <span className="text-sm font-semibold text-zinc-700">请求参数</span>
+                <span className="text-sm font-semibold text-[var(--foreground)]">请求参数</span>
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="gap-1 text-zinc-700"
+                  className="gap-1 text-[var(--foreground)]"
                   onClick={() =>
                     paramArray.append({
                       name: '',

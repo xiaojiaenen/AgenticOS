@@ -53,6 +53,7 @@ import {
 } from '@/services/apiKeyService';
 import { cn } from '@/lib/utils';
 import { toastError } from '../../lib/errors';
+import { copyText } from '../../lib/copyText';
 
 const QUERY_KEY = ['admin', 'api-keys'] as const;
 
@@ -130,7 +131,8 @@ export function ApiKeyManagement() {
 
   const handleCopy = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      // HTTP 局域网 IP 下 clipboard API 不可用，工具内自动降级 execCommand
+      if (!(await copyText(text))) throw new Error('copy failed');
       setCopied(true);
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
@@ -346,6 +348,7 @@ export function ApiKeyManagement() {
         <DataTable
           columns={columns}
           data={keys}
+          pageSize={20}
           isLoading={keysQuery.isLoading}
           emptyState={
             <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">

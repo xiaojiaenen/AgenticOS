@@ -8,7 +8,6 @@ import { IdeSidebar } from '../components/panel/IdeSidebar';
 import { ResizableSidebar } from '../components/panel/ResizableSidebar';
 import { SlideLivePreview } from '../components/ppt/SlideLivePreview';
 import { DragOverlay } from '../components/chat/DragOverlay';
-import { MascotCool } from '../components/ui/AnimatedIcons';
 import { useChatSearch } from '../hooks/useChatSearch';
 import { useChatSessions } from '../hooks/useChatSessions';
 import { useChatScroll } from '../hooks/useChatScroll';
@@ -23,13 +22,14 @@ import { ChatInputHandle } from '../components/chat/ChatInput';
 import { cn } from '../lib/utils';
 import { UserInputPanel } from '../components/chat/UserInputPanel';
 import { getSessionArtifacts, submitUserInput, type UserInputRequest } from '../services/agentService';
-import { useRunControlStore } from '@/features/island/runControlStore';
+import { useRunControlStore } from '@/stores/activityStores';
 import { emailArtifactFromApproval, isSameArtifact } from '@/lib/emailArtifact';
 import {
   findRestorableArtifact,
   hasPendingArtifactHtml,
   shouldClearStaleArtifact,
 } from '../lib/artifactSnapshots';
+import { collectMessageTabs } from '../components/panel/tabs';
 import type { VirtuosoHandle } from 'react-virtuoso';
 import { isAdmin as isPlatformAdmin } from '@/services/authTokenStore';
 export const Chat = () => {
@@ -45,7 +45,8 @@ export const Chat = () => {
   const setChatMode = useChatStore((s) => s.setChatMode);
   const approvalMode = useChatStore((s) => s.approvalMode);
   const setApprovalMode = useChatStore((s) => s.setApprovalMode);
-  const planMode = useChatStore((s) => s.planMode);
+  // PPT 计划确认期间 0 页，预览面板据此显示"需要确认"提示
+  const hasPendingDecision = useChatStore((s) => s.pendingDecisions.length > 0);
   const agentProfiles = useChatStore((s) => s.agentProfiles);
   const setAgentProfiles = useChatStore((s) => s.setAgentProfiles);
   const selectedAgentProfileId = useChatStore((s) => s.selectedAgentProfileId);
@@ -72,7 +73,6 @@ export const Chat = () => {
   }, [artifact]);
   const isSidebarHiddenByArtifact = useChatStore((s) => s.isSidebarHiddenByArtifact);
   const setIsSidebarHiddenByArtifact = useChatStore((s) => s.setIsSidebarHiddenByArtifact);
-  const storeCreateNewChat = useChatStore((s) => s.createNewChat);
   const sidebarOpen = useChatStore((s) => s.sidebarOpen);
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
   const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
@@ -83,8 +83,7 @@ export const Chat = () => {
   const {
     sessions, setSessions,
     currentSessionId, setCurrentSessionId,
-    currentSession, visibleSessions,
-    hasMoreSessions, loadMoreSessions,
+    currentSession,
     applySessionState,
     loadSessionMessages,
     deleteSession: deleteSessionBackend,
@@ -124,11 +123,11 @@ export const Chat = () => {
   const [userInputReq, setUserInputReq] = useState<UserInputRequest | null>(null);
 
   const {
-    isLoading, error, setError, runStatus, activeStreamIds,
+    isLoading, error, setError, runStatus,
     handleSend, handleStopGeneration,
     handleApprovalDecision, handleDecisionMade,
   } = useChatStream({    sessions, currentSessionId, currentSession: currentSession ?? null,
-    chatMode, visualStyle, approvalMode, planMode, selectedAgentProfileId,
+    chatMode, visualStyle, approvalMode, selectedAgentProfileId,
     selectedAgent: agentProfiles.find((a) => a.id === selectedAgentProfileId) || null,
     setSessions, setCurrentSessionId,
     applySessionState, setArtifact, setInputValue,
@@ -203,15 +202,6 @@ export const Chat = () => {
   const borderColor = useTransform(scrollYProgress, [0, 0.2, 1], ['rgba(255,255,255,0.7)', 'rgba(255,255,255,1)', 'rgba(56,189,248,0.4)']);
 
   // ── 回调 ──
-  const createNewChat = useCallback(() => {
-    storeCreateNewChat();
-    setCurrentSessionId(null);
-    // 同时清除挂起的用户输入面板：否则陈旧面板会留在新对话上，
-    // 且提交时因 currentSessionId 为 null 而静默无响应
-    setUserInputReq(null);
-    if (isMobile) setIsSidebarOpen(false);
-  }, [isMobile, storeCreateNewChat, setCurrentSessionId, setIsSidebarOpen]);
-
   const deleteSession = useCallback(async (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     const wasCurrent = currentSessionId === id;
@@ -220,20 +210,16 @@ export const Chat = () => {
       setChatMode('general');
       setSelectedAgentProfileId(null);
     }
-    // 调用后端 deleteSession；失败时 useChatSessions 内部回滚本地列表
     const ok = await deleteSessionBackend(id);
     if (!ok) {
-      // 失败必须给用户明确反馈：否则表现为"点删除→对话框关闭→会话又出现"，
-      // 用户毫无解释地重复点击
       toast.error('删除对话失败，请稍后重试');
       if (wasCurrent) {
-        // 回滚 UI 状态（本地会话已恢复）
-        const restored = sessions.find((s) => s.id === id);
+        const restored = useChatStore.getState().sessions.find((s) => s.id === id);
         if (restored?.mode) setChatMode(restored.mode);
         setSelectedAgentProfileId(restored?.agentProfileId ?? null);
       }
     }
-  }, [currentSessionId, sessions, deleteSessionBackend, setArtifact, setChatMode, setSelectedAgentProfileId]);
+  }, [currentSessionId, deleteSessionBackend, setArtifact, setChatMode, setSelectedAgentProfileId]);
 
   // 点消息里的产物卡 → 在 IDE 式侧栏开一个标签（用户要求：点某个产物
   // 就打开一个标签，而不是顶掉整个右侧产物区）。文档/表格仍可走主预览区
@@ -269,31 +255,28 @@ export const Chat = () => {
   }, [artifact, setArtifact]);
 
   const handleEmailConfirm = useCallback(async (approvalId: string) => {
-    await handleApprovalDecision(approvalId, 'approved');
-    setArtifact(null);
+    const ok = await handleApprovalDecision(approvalId, 'approved');
+    if (ok !== false) setArtifact(null);
   }, [handleApprovalDecision, setArtifact]);
 
   const handleEmailCancel = useCallback(async (approvalId: string) => {
-    await handleApprovalDecision(approvalId, 'rejected');
-    setArtifact(null);
+    const ok = await handleApprovalDecision(approvalId, 'rejected');
+    if (ok !== false) setArtifact(null);
   }, [handleApprovalDecision, setArtifact]);
 
   const handleUserInputSubmit = useCallback(async (values: Record<string, string>) => {
     if (!userInputReq) return;
-    // 用**请求来源会话**提交，而不是当前屏幕上的会话：
-    // 用户切走后在后台流触发的人工输入，必须回到它自己的会话，
-    // 否则会把答复提交到另一个会话（后端找不到对应的阻塞 Future，静默无响应）
     const targetSession = userInputReq.session_id || currentSessionId;
     if (!targetSession) return;
     try {
       await submitUserInput(targetSession, userInputReq.api_name, values);
       setUserInputReq(null);
-      // agent 被阻塞等待，Future 解析后自动继续执行，无需发新消息
     } catch (err) {
       console.error('Submit user input error:', err);
       setError(err instanceof Error ? err.message : '提交参数失败');
+      throw err;
     }
-  }, [userInputReq, currentSessionId, handleSend, setError]);
+  }, [userInputReq, currentSessionId, setError]);
 
   const handleAgentProfileChange = useCallback((profile: any) => {
     setSelectedAgentProfileId(profile?.id ?? null);
@@ -374,35 +357,25 @@ export const Chat = () => {
     const restorable = findRestorableArtifact(messages);
 
     // 优先恢复 PPT，其次网站（findRestorableArtifact 已按优先级 + 从后往前挑选）
+    //
+    // 恢复到**标签式侧栏**（IdeSidebar）而不是旧的产物抽屉
+    // （ChatArtifactArea）：旧抽屉没有标签条，用户刷新后看到「自动打开的
+    // 侧边栏没有标签」。标签直接复用 collectMessageTabs 的构造（与消息卡片
+    // 点开同一口径：id=ppt:<artifactId>），之后点同一产物不会开重复标签。
     if (restorable === 'ppt') {
-      const ppt = [...messages].reverse().find(
-        m => m.role === 'model' && m.pptArtifact?.status === 'ready' && m.pptArtifact.html,
-      )!.pptArtifact!;
-      setArtifact({
-        language: 'ppt',
-        artifactId: ppt.artifactId,
-        html: ppt.html || '',
-        title: ppt.title || '',
-        slideCount: ppt.slideCount || 0,
-        theme: ppt.theme,
-        // 发布按钮的渲染条件是 artifactId && sessionId，缺了它
-        // 「公开到作品库」不出现（用户报"没有发布按钮"的根因之一）
-        sessionId: currentSessionId ?? undefined,
-      });
+      const tab = [...collectMessageTabs(messages, currentSessionId ?? '')]
+        .reverse()
+        .find((t) => t.artifact?.language === 'ppt' && Boolean(t.artifact.html));
+      if (tab) openTab(tab);
     } else if (restorable === 'website') {
-      const website = [...messages].reverse().find(
-        m => m.role === 'model' && m.websiteArtifact?.status === 'ready' && m.websiteArtifact.html,
-      )!.websiteArtifact!;
-      setArtifact({
-        language: 'website',
-        artifactId: website.artifactId || '',
-        html: website.html || '',
-        title: website.title || '',
-        projectSlug: website.projectSlug || '',
-        stack: website.stack,
-        previewUrl: website.previewUrl,
-        sessionId: currentSessionId,
-      });
+      const tab = [...collectMessageTabs(messages, currentSessionId ?? '')]
+        .reverse()
+        .find(
+          (t) =>
+            t.kind === 'website' &&
+            ((t.artifact?.language === 'website' && Boolean(t.artifact.html)) || Boolean(t.projectSlug)),
+        );
+      if (tab) openTab(tab);
     } else {
       // 表格快照体量大，不随消息缓存下发（localStorage 存不下也没必要），
       // 所以这里统一回源探测一次：会话里确实有表格才恢复，否则清空面板。
@@ -463,8 +436,33 @@ export const Chat = () => {
     getMyAgents()
       .then((response) => {
         setAgentProfiles(response.items);
-        const initialState = location.state as { agentProfileId?: number; mode?: string } | null;
+        const initialState = location.state as {
+          agentProfileId?: number;
+          mode?: string;
+          approvalMode?: 'ask' | 'auto' | 'full';
+        } | null;
+        // 首页选的审批档位必须在自动发送首条消息前写入 store ——
+        // auto-send 等 agentProfilesLoaded 才触发，与这里同一批 set，
+        // 因此 handleSend 拿到的是更新后的 approvalMode。
+        if (
+          initialState?.approvalMode === 'ask' ||
+          initialState?.approvalMode === 'auto' ||
+          initialState?.approvalMode === 'full'
+        ) {
+          setApprovalMode(initialState.approvalMode);
+        }
+        const requestedMode = initialState?.mode as typeof chatMode | undefined;
         const initialProfileId = initialState?.agentProfileId;
+        if (requestedMode) {
+          setChatMode(requestedMode);
+          const matchedProfile =
+            (initialProfileId
+              ? response.items.find((item) => item.id === initialProfileId && item.response_mode === requestedMode)
+              : undefined) ||
+            response.items.find((item) => item.response_mode === requestedMode);
+          setSelectedAgentProfileId(matchedProfile?.id ?? null);
+          return;
+        }
         if (initialProfileId) {
           const initialProfile = response.items.find((item) => item.id === initialProfileId);
           if (initialProfile) {
@@ -472,9 +470,6 @@ export const Chat = () => {
             setSelectedAgentProfileId(initialProfile.id);
             return;
           }
-          console.warn(
-            `[chat] 首页指定的智能体 ${initialProfileId} 不在已安装列表中，回退到模式默认智能体`,
-          );
         }
         const defaultAgent = response.items.find((a) => a.response_mode === chatMode);
         if (defaultAgent) setSelectedAgentProfileId(defaultAgent.id);
@@ -530,13 +525,14 @@ export const Chat = () => {
     return () => window.removeEventListener('keydown', handleKey);
   }, [isMobile, isSidebarOpen]);
 
-  // 自动滚动 - 当用户主动向上滚动时，不自动跳到底部
+  // 自动滚动 - 当用户主动向上滚动时，不自动跳到底部（仅监听当前会话末尾变化）
+  const lastModelMsg = currentSessionMessages[currentSessionMessages.length - 1];
+  const scrollSignal = `${currentSessionMessages.length}:${lastModelMsg?.text?.length ?? 0}:${lastModelMsg?.reasoningText?.length ?? 0}:${lastModelMsg?.toolCalls?.length ?? 0}`;
   useEffect(() => {
-    // 如果用户向上滚动了，不自动滚动
     if (isUserScrolledUp) return;
     const frame = window.requestAnimationFrame(() => scrollToBottom(isStreamingResponse ? 'auto' : 'smooth'));
     return () => window.cancelAnimationFrame(frame);
-  }, [sessions, currentSessionId, isLoading, isUserScrolledUp, isStreamingResponse, scrollToBottom]);
+  }, [scrollSignal, currentSessionId, isLoading, isUserScrolledUp, isStreamingResponse, scrollToBottom]);
 
   // 自动收起错误提示
   useEffect(() => {
@@ -549,11 +545,19 @@ export const Chat = () => {
   // 处理首页带过来的首条消息
   // 必须等智能体列表加载完成后再发：否则 selectedAgentProfileId 还是 null，
   // 首页选中的智能体（如 PPT 设计师）会丢失，请求退回通用助手模式。
+  //
+  // **必须强制新会话**：useChatSessions 会从 localStorage 恢复上次打开的
+  // currentSessionId，直接 handleSend 会把首页这条消息追加进老对话；
+  // 后端以请求里的 agent_profile_id 更新会话后，老对话的智能体也跟着变了。
   const initialMessageSent = useRef(false);
   useEffect(() => {
     if (initialMessage && !initialMessageSent.current && agentProfilesLoaded) {
       initialMessageSent.current = true;
-      handleSend(initialMessage);
+      // 先清空当前会话：新一轮的 isLoading 判定依赖 currentSessionId 为空，
+      // 同时避免产物恢复逻辑还挂着上一个会话的面板。
+      setCurrentSessionId(null);
+      setArtifact(null);
+      void handleSend(initialMessage, undefined, 'composer', { newSession: true });
       window.history.replaceState({}, document.title);
     }
   }, [initialMessage, agentProfilesLoaded]);
@@ -638,7 +642,7 @@ export const Chat = () => {
         </div>
       )}
 
-      {/* 背景装饰统一由 AppShell 暖珊瑚+天蓝+淡紫弥散光晕承接，此处不再叠加靛蓝背景 */}
+      {/* 背景装饰统一由 AppShell 暖珊瑚+天蓝+青绿弥散光晕承接，此处不再叠加靛蓝背景 */}
 
       {/* 移动端侧边栏遮罩 */}
       <AnimatePresence>
@@ -652,23 +656,6 @@ export const Chat = () => {
       </AnimatePresence>
 
       {/* 对话列表已统一收敛进 AppShell 左侧栏滑动面板，此处不再重复渲染双侧栏 */}
-
-      {/* 侧边栏展开按钮 */}
-      <AnimatePresence>
-        {false && !isSidebarOpen && !isMobile && (
-          <motion.button
-            initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-            onClick={() => { setIsSidebarOpen(true); setIsSidebarHiddenByArtifact(false); }}
-            className={cn(
-              "fixed top-4 left-4 z-50 w-12 h-12 border rounded-2xl shadow-sm flex items-center justify-center transition-all group focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-2",
-              "bg-[var(--surface-1)]/90 border-[var(--border-subtle)] text-[var(--foreground)] hover:bg-[var(--surface-1)] hover:shadow-md"
-            )}
-            aria-label="展开侧边栏"
-          >
-            <MascotCool size={24} className="group-hover:scale-110 transition-transform" />
-          </motion.button>
-        )}
-      </AnimatePresence>
 
       {/* 主区域（1:1 对齐原型截图 2：左右双圆角毛玻璃卡片 + gap-3 呼吸间距） */}
       <ChatContextProvider value={ctxValue}>
@@ -721,6 +708,7 @@ export const Chat = () => {
                 sessionId={currentSessionId}
                 isStreaming={isStreamingResponse}
                 hasArtifact={hasArtifactContent}
+                hasPendingDecision={hasPendingDecision}
               />
             )}
           </AnimatePresence>

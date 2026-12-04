@@ -63,7 +63,7 @@ export function RecallTestPanel({ kbId }: { kbId: number }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--foreground)]">
-            <FlaskConical className="h-4 w-4 text-violet-500" />
+            <FlaskConical className="h-4 w-4 text-teal-500" />
             召回测试
           </h3>
           <p className="mt-1 text-xs text-[var(--muted-foreground)]">

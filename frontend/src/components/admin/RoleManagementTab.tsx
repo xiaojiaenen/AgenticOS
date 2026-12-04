@@ -35,7 +35,11 @@ import { toastError } from '../../lib/errors';
 
 const ROLES_KEY = ['admin', 'permissions', 'roles'] as const;
 
-export function RoleManagementTab() {
+export function RoleManagementTab({
+  onConfigurePermissions,
+}: {
+  onConfigurePermissions?: (slug: string) => void;
+} = {}) {
   const queryClient = useQueryClient();
   const [creating, setCreating] = React.useState(false);
   const [deleting, setDeleting] = React.useState<Role | null>(null);
@@ -106,6 +110,18 @@ export function RoleManagementTab() {
                     <p className="mt-0.5 truncate text-xs text-[var(--muted-foreground)]">{role.description}</p>
                   )}
                 </div>
+                {onConfigurePermissions && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 shrink-0 gap-1 px-2 text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                    title="在权限矩阵里编辑该角色的权限点（角色的 name/slug 不可改，授权在矩阵中完成）"
+                    onClick={() => onConfigurePermissions(role.slug)}
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    配置权限
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="ghost"

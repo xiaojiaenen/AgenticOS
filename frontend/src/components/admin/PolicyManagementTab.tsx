@@ -401,7 +401,7 @@ function SearchSelect({
 
 function PolicyEditorDialog({
   defaultType,
-  roles,
+  roles: _roles,
   catalog,
   onClose,
   onSaved,

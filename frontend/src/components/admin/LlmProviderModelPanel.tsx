@@ -168,6 +168,14 @@ export function LlmProviderModelPanel({ provider }: { provider: LlmProvider }) {
             { duration: 8000 },
           );
         }
+        // 主模型被上游下架时后端已自动切到目录里的第一个文本模型 ——
+        // 必须明确告知，否则对话突然换模型、用户完全不知道为什么。
+        if (result.primary_replaced) {
+          toast.warning(
+            `主模型「${result.primary_replaced}」已下架，已自动切换到当前目录中的第一个文本模型。请到「基本信息」确认是否符合预期。`,
+            { duration: 10000 },
+          );
+        }
         setDirty(false);
         invalidate();
       } else {
@@ -254,6 +262,7 @@ export function LlmProviderModelPanel({ provider }: { provider: LlmProvider }) {
         <DataTable
           columns={modelColumns}
           data={models}
+          pageSize={15}
           isLoading={modelsQuery.isLoading}
           className="rounded-lg border border-[var(--border-subtle)] [&_table]:text-xs"
         />

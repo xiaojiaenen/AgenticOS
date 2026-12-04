@@ -32,6 +32,7 @@ import {
 import { Switch } from '@/components/shadcn/switch';
 import {
   createLlmProvider,
+  discoverProviderModels,
   listProviderModels,
   testLlmProviderDraft,
   updateLlmProvider,
@@ -168,6 +169,7 @@ export function LlmProviderDialog({
       if (!Number.isFinite(timeout) || timeout < 1) {
         throw new Error('超时时间必须是大于 0 的整数');
       }
+      // 模型名有效性在 handleSaveClick 里先确认；此处只负责提交。
       if (isEdit) {
         const payload: Record<string, unknown> = {
           name: form.name.trim(),
@@ -197,13 +199,39 @@ export function LlmProviderDialog({
         enabled: form.enabled,
       });
     },
-    onSuccess: () => {
+    onSuccess: (created) => {
       toast.success(isEdit ? '提供商已更新' : '提供商已创建');
       void queryClient.invalidateQueries({ queryKey: ['admin', 'llm-providers'] });
+      // 新建后后台尽力同步一次模型目录：这样下次打开编辑弹窗，主模型
+      // 就能直接从下拉里选，不用管理员记住要去「模型」标签页手动同步。
+      // 同步失败不阻断创建（网关可能不开放 /models），静默即可。
+      if (!isEdit && created?.id) {
+        void discoverProviderModels(created.id).catch(() => undefined);
+      }
       onClose();
     },
     onError: (err: Error) => toast.error(toastError(err, '保存失败')),
   });
+
+  /**
+   * 保存前拦一道：测试确实拉到了上游清单、且当前主模型不在其中时，
+   * 明确告知「存了也会 404」并让用户确认。
+   *
+   * 不硬拦截 —— 有些网关不开放 /models，此时 configured_model_available 为
+   * null，正常放行；这里只在证据确凿（拿到了清单）时才提醒。
+   */
+  const handleSaveClick = () => {
+    if (testResult?.configured_model_available === false) {
+      const sample = (testResult.model_names ?? []).slice(0, 3).join(' / ');
+      const ok = window.confirm(
+        `主模型「${form.model.trim()}」不在上游清单里，保存后对话会报「模型不存在」。` +
+          (sample ? `\n建议改用：${sample}` : '') +
+          '\n\n仍要保存吗？',
+      );
+      if (!ok) return;
+    }
+    saveMutation.mutate();
+  };
 
   /**
    * 保存前试连：用当前表单值直接探测上游。
@@ -220,7 +248,10 @@ export function LlmProviderDialog({
         api_key: form.api_key.trim() || undefined,
         timeout_seconds: Number(form.timeout_seconds) || 300,
         provider_id: provider?.id ?? null,
-        deep: false,
+        // 深度检测：主模型名填错时，后端会改用目录里的有效模型验证连通性，
+        // 并单独回报 configured_model_available 警告 —— 避免「填了 aa 就 404，
+        // 看起来像 Key 坏了」的误导。会消耗极少量上游额度（一条短对话）。
+        deep: true,
       }),
     onSuccess: (result) => setTestResult(result),
     onError: (err: Error) =>
@@ -369,9 +400,9 @@ export function LlmProviderDialog({
             <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
               {isEdit
                 ? catalogOptions.length > 0
-                  ? '从已同步的目录里选，或直接输入目录外的名字。'
-                  : '还没同步模型目录。先去「模型」标签页点一次同步，这里就会变成可搜索下拉。'
-                : '新建时还没有目录可拉，先手填；保存后可同步目录再改成下拉选择。'}
+                  ? '优先从目录里选：手填目录外的名字（如 model ID）会被上游以「模型不存在」拒绝。若网关不提供 /models，才需要手填。'
+                  : '还没同步模型目录。先去「模型」标签页点一次同步，这里就会变成可搜索下拉；网关不提供 /models 时才需要手填。'
+                : '新建时还没有目录可拉，先手填上游清单里的 name（不是 model ID）；保存后可同步目录再改成下拉选择。'}
             </p>
           </div>
 
@@ -473,6 +504,34 @@ export function LlmProviderDialog({
                 {testResult.hint ? (
                   <p className="mt-0.5 break-words opacity-75">→ {testResult.hint}</p>
                 ) : null}
+                {/* 模型名不在上游目录：这是「填了能连上但对话 404」的头号原因。
+                    修复入口必须和测试结论同屏 —— 上一次实测用户看到「模型名不对」
+                    却不知道该点哪里改（诊断 JSON 藏在折叠的「查看上游原文」里）。 */}
+                {testResult.configured_model_available === false ? (
+                  <div className="mt-2 rounded-md border border-amber-300/70 bg-amber-50/70 px-2.5 py-2 dark:border-amber-500/40 dark:bg-amber-500/10">
+                    <p className="text-[11px] font-semibold">
+                      主模型「{form.model.trim()}」不在上游清单里，实际对话会报模型不存在。
+                    </p>
+                    {testResult.model_names && testResult.model_names.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {testResult.model_names.slice(0, 6).map((name) => (
+                          <button
+                            key={name}
+                            type="button"
+                            onClick={() => patch({ model: name })}
+                            title={`把主模型改为 ${name}`}
+                            className="rounded-full border border-amber-300 bg-[var(--surface-1)] px-2 py-0.5 font-mono text-[10px] text-amber-800 transition-colors hover:border-amber-500 hover:bg-amber-100 dark:border-amber-500/40 dark:text-amber-200 dark:hover:bg-amber-500/20"
+                          >
+                            {name}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    <p className="mt-1 text-[10px] opacity-70">
+                      点上面的名字直接填入；完整清单也可在「模型」标签页「从上游同步」后下拉选择。
+                    </p>
+                  </div>
+                ) : null}
                 {testResult.stages?.some((stage) => stage.detail) ? (
                   <details className="mt-1">
                     <summary className="cursor-pointer text-[11px] opacity-60 hover:opacity-90">
@@ -519,7 +578,7 @@ export function LlmProviderDialog({
             <Button variant="outline" onClick={onClose} disabled={saveMutation.isPending}>
               取消
             </Button>
-            <Button onClick={() => saveMutation.mutate()} disabled={disabled}>
+            <Button onClick={handleSaveClick} disabled={disabled}>
               {saveMutation.isPending ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : null}
               {isEdit ? '保存' : '创建'}
             </Button>

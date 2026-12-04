@@ -6,6 +6,7 @@
  * 可随时回滚（回滚会先给当前配置存快照，历史不被覆盖）。
  */
 import { useState } from 'react';
+import { copyText } from '../../lib/copyText';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Globe, History, Loader2, RotateCcw, Unplug } from 'lucide-react';
 import { toast } from 'sonner';
@@ -14,6 +15,7 @@ import { Input } from '../shadcn/input';
 import { Label } from '../shadcn/label';
 import { toastError } from '@/lib/errors';
 import {
+  getPublishedAgentStats,
   getPublishStatus,
   listProfileVersions,
   publishProfile,
@@ -33,9 +35,19 @@ export const AgentPublishVersionPanel = ({ profileId }: { profileId: number }) =
     queryKey: ['llmops', 'versions', profileId],
     queryFn: () => listProfileVersions(profileId),
   });
+  // 用量统计只在已发布时拉（未发布后端返回 404）
+  const statsQuery = useQuery({
+    queryKey: ['llmops', 'publish-stats', profileId],
+    queryFn: () => getPublishedAgentStats(profileId, 7),
+    enabled: Boolean(statusQuery.data?.published),
+  });
 
   const publishMutation = useMutation({
-    mutationFn: (payload: { title: string; welcome: string; access_code: string }) =>
+    mutationFn: (payload: {
+      title: string; welcome: string; access_code: string;
+      suggestions: string[]; theme: 'auto' | 'light' | 'dark';
+      allow_upload: boolean; show_branding: boolean; daily_quota: number;
+    }) =>
       publishProfile(profileId, payload),
     onSuccess: (data) => {
       toast.success(`已发布：${data.chat_url}`);
@@ -72,10 +84,7 @@ export const AgentPublishVersionPanel = ({ profileId }: { profileId: number }) =
   });
 
   const copy = (text: string, label: string) => {
-    void navigator.clipboard.writeText(text).then(
-      () => toast.success(`${label}已复制`),
-      () => toast.error('复制失败'),
-    );
+    void copyText(text).then((ok) => toast[ok ? 'success' : 'error'](ok ? `${label}已复制` : '复制失败'));
   };
 
   if (statusQuery.isLoading || versionsQuery.isLoading) {
@@ -92,7 +101,7 @@ export const AgentPublishVersionPanel = ({ profileId }: { profileId: number }) =
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       {/* 发布为应用 */}
-      <div className="space-y-3 rounded-lg border border-slate-200/80 bg-[var(--surface-1)] p-4 shadow-sm">
+      <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
         <div className="flex items-center justify-between">
           <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold">
             <Globe size={15} /> 发布为独立应用
@@ -141,10 +150,63 @@ export const AgentPublishVersionPanel = ({ profileId }: { profileId: number }) =
             </Button>
           </div>
         )}
+
+        {/* 用量看板：近 7 天运行次数 / 对话数 / token（后端按 profile 聚合） */}
+        {status?.published && (
+          <details className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2">
+            <summary className="cursor-pointer select-none text-xs font-medium text-[var(--muted-foreground)]">
+              近 7 天用量
+              {statsQuery.data ? ` · ${statsQuery.data.runs} 次运行 / ${statsQuery.data.conversations} 个对话` : ''}
+            </summary>
+            <div className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+              {statsQuery.isLoading ? (
+                <div className="py-3 text-center text-xs text-[var(--muted-foreground)]">加载中…</div>
+              ) : !statsQuery.data || statsQuery.data.runs === 0 ? (
+                <div className="py-3 text-center text-xs text-[var(--muted-foreground)]">近 7 天暂无访问</div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    {[
+                      { label: '运行次数', value: statsQuery.data.runs },
+                      { label: '对话数', value: statsQuery.data.conversations },
+                      { label: '消耗 token', value: statsQuery.data.tokens.toLocaleString('zh-CN') },
+                    ].map((kpi) => (
+                      <div key={kpi.label}>
+                        <div className="text-lg font-semibold tabular-nums text-[var(--foreground)]">{kpi.value}</div>
+                        <div className="text-[11px] text-[var(--muted-foreground)]">{kpi.label}</div>
+                      </div>
+                    ))}
+                  </div>
+                  {statsQuery.data.daily.length > 0 && (
+                    <div className="mt-3 space-y-1">
+                      {statsQuery.data.daily.map((d) => {
+                        const max = Math.max(...statsQuery.data!.daily.map((x) => x.tokens), 1);
+                        return (
+                          <div key={d.date} className="flex items-center gap-2 text-[11px]">
+                            <span className="w-20 shrink-0 tabular-nums text-[var(--muted-foreground)]">{d.date.slice(5)}</span>
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-3)]">
+                              <div
+                                className="h-full rounded-full bg-[var(--primary)]"
+                                style={{ width: `${Math.max(2, (d.tokens / max) * 100)}%` }}
+                              />
+                            </div>
+                            <span className="w-14 shrink-0 text-right tabular-nums text-[var(--muted-foreground)]">
+                              {d.tokens >= 1000 ? `${(d.tokens / 1000).toFixed(1)}k` : d.tokens}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </details>
+        )}
       </div>
 
       {/* 版本历史 */}
-      <div className="rounded-lg border border-slate-200/80 bg-[var(--surface-1)] p-4 shadow-sm">
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
         <div className="mb-3 flex items-center justify-between">
           <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold">
             <History size={15} /> Prompt 版本历史
@@ -202,13 +264,33 @@ const PublishForm = ({
   onSubmit,
   submitting,
 }: {
-  initial?: { published: boolean; config: { title: string; welcome: string; has_access_code: boolean } };
-  onSubmit: (values: { title: string; welcome: string; access_code: string }) => void;
+  initial?: {
+    published: boolean;
+    config: {
+      title: string; welcome: string; has_access_code: boolean;
+      suggestions?: string[]; theme?: string; allow_upload?: boolean;
+      show_branding?: boolean; daily_quota?: number;
+    };
+  };
+  onSubmit: (values: {
+    title: string; welcome: string; access_code: string;
+    suggestions: string[]; theme: 'auto' | 'light' | 'dark';
+    allow_upload: boolean; show_branding: boolean; daily_quota: number;
+  }) => void;
   submitting: boolean;
 }) => {
   const [title, setTitle] = useState(initial?.config.title ?? '');
   const [welcome, setWelcome] = useState(initial?.config.welcome ?? '');
   const [accessCode, setAccessCode] = useState('');
+  const [suggestionsText, setSuggestionsText] = useState(
+    (initial?.config.suggestions ?? []).join('\n'),
+  );
+  const [theme, setTheme] = useState<'auto' | 'light' | 'dark'>(
+    (initial?.config.theme as 'auto' | 'light' | 'dark') || 'auto',
+  );
+  const [allowUpload, setAllowUpload] = useState(Boolean(initial?.config.allow_upload));
+  const [showBranding, setShowBranding] = useState(initial?.config.show_branding !== false);
+  const [dailyQuota, setDailyQuota] = useState(String(initial?.config.daily_quota || ''));
 
   return (
     <div className="space-y-2.5">
@@ -235,7 +317,66 @@ const PublishForm = ({
           onChange={(e) => setAccessCode(e.target.value)}
         />
       </div>
-      <Button type="button" size="sm" className="w-full gap-1" disabled={submitting} onClick={() => onSubmit({ title, welcome, access_code: accessCode })}>
+      <div className="space-y-1.5">
+        <Label className="text-xs">建议追问（每行一条，最多 6 条）</Label>
+        <textarea
+          className="min-h-[64px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--foreground)] outline-none focus:border-[var(--ring)]"
+          placeholder={'这个应用能做什么？\n帮我总结一下'}
+          value={suggestionsText}
+          onChange={(e) => setSuggestionsText(e.target.value)}
+        />
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <div className="space-y-1.5">
+          <Label className="text-xs">页面主题</Label>
+          <select
+            className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 text-xs text-[var(--foreground)]"
+            value={theme}
+            onChange={(e) => setTheme(e.target.value as 'auto' | 'light' | 'dark')}
+          >
+            <option value="auto">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </div>
+        <div className="space-y-1.5">
+          <Label className="text-xs">每日额度（token，0 = 用平台默认）</Label>
+          <Input
+            className="h-8"
+            type="number"
+            min={0}
+            placeholder="0"
+            value={dailyQuota}
+            onChange={(e) => setDailyQuota(e.target.value)}
+          />
+        </div>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+          <input type="checkbox" checked={allowUpload} onChange={(e) => setAllowUpload(e.target.checked)} />
+          允许访客上传附件
+        </label>
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+          <input type="checkbox" checked={showBranding} onChange={(e) => setShowBranding(e.target.checked)} />
+          显示「由 AgenticOS 驱动」标识
+        </label>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        className="w-full gap-1"
+        disabled={submitting}
+        onClick={() => onSubmit({
+          title,
+          welcome,
+          access_code: accessCode,
+          suggestions: suggestionsText.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 6),
+          theme,
+          allow_upload: allowUpload,
+          show_branding: showBranding,
+          daily_quota: Math.max(0, Number(dailyQuota) || 0),
+        })}
+      >
         {submitting ? <Loader2 size={13} className="animate-spin" /> : <Globe size={13} />}
         {initial?.published ? '更新发布配置' : '立即发布'}
       </Button>

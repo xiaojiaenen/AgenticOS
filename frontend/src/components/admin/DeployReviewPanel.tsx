@@ -207,7 +207,7 @@ export const DeployReviewPanel: React.FC<{
                   <iframe
                     title="deploy-preview"
                     srcDoc={previewDoc}
-                    className="h-[60vh] w-full rounded-xl border border-[var(--border-subtle)] bg-white"
+                    className="h-[60vh] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]"
                     sandbox="allow-scripts"
                   />
                 ) : (

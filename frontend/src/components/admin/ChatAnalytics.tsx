@@ -75,14 +75,14 @@ export const ChatAnalytics: React.FC<ChatAnalyticsProps> = ({ timeRange }) => {
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 shadow-sm">
           <div className="mb-4 flex items-center gap-2">
             <BarChart3 size={16} className="text-[var(--muted-foreground)]" />
-            <h3 className="text-sm font-semibold text-zinc-700">会话趋势</h3>
+            <h3 className="text-sm font-semibold text-[var(--foreground)]">会话趋势</h3>
           </div>
           <ResponsiveContainer width="100%" height={200}>
             <AreaChart data={timelineData}>
               <defs>
                 <linearGradient id="sessionGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#4f46e5" stopOpacity={0.3} />
-                  <stop offset="100%" stopColor="#4f46e5" stopOpacity={0} />
+                  <stop offset="0%" stopColor="#0f766e" stopOpacity={0.3} />
+                  <stop offset="100%" stopColor="#0f766e" stopOpacity={0} />
                 </linearGradient>
               </defs>
               <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#94a3b8' }} axisLine={false} tickLine={false} />
@@ -91,7 +91,7 @@ export const ChatAnalytics: React.FC<ChatAnalyticsProps> = ({ timeRange }) => {
                 contentStyle={{ borderRadius: 12, border: '1px solid #e4e4e7', fontSize: 12, background: '#fff' }}
                 formatter={(value) => [`${value} 个会话`, '会话数']}
               />
-              <Area type="monotone" dataKey="count" stroke="#4f46e5" strokeWidth={2} fill="url(#sessionGrad)" />
+              <Area type="monotone" dataKey="count" stroke="#0f766e" strokeWidth={2} fill="url(#sessionGrad)" />
             </AreaChart>
           </ResponsiveContainer>
         </div>
@@ -100,7 +100,7 @@ export const ChatAnalytics: React.FC<ChatAnalyticsProps> = ({ timeRange }) => {
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 shadow-sm">
           <div className="mb-4 flex items-center gap-2">
             <Clock size={16} className="text-[var(--muted-foreground)]" />
-            <h3 className="text-sm font-semibold text-zinc-700">时段分布</h3>
+            <h3 className="text-sm font-semibold text-[var(--foreground)]">时段分布</h3>
           </div>
           <ResponsiveContainer width="100%" height={200}>
             <BarChart data={hourlyData}>
@@ -114,7 +114,7 @@ export const ChatAnalytics: React.FC<ChatAnalyticsProps> = ({ timeRange }) => {
                 {hourlyData.map((entry, index) => (
                   <rect
                     key={index}
-                    fill={maxHourly > 0 && entry.count > maxHourly * 0.7 ? '#4f46e5' : '#d4d4d8'}
+                    fill={maxHourly > 0 && entry.count > maxHourly * 0.7 ? '#0f766e' : '#d4d4d8'}
                   />
                 ))}
               </Bar>
@@ -126,7 +126,7 @@ export const ChatAnalytics: React.FC<ChatAnalyticsProps> = ({ timeRange }) => {
       {/* Mode Distribution */}
       {modeData.length > 0 && (
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 shadow-sm">
-          <h3 className="mb-4 text-sm font-semibold text-zinc-700">模式使用分布</h3>
+          <h3 className="mb-4 text-sm font-semibold text-[var(--foreground)]">模式使用分布</h3>
           <div className="flex flex-wrap gap-3">
             {modeData.map((item) => {
               const total = modeData.reduce((s, m) => s + m.count, 0);

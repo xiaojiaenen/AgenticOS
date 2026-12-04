@@ -34,7 +34,13 @@ interface MatrixRole {
   customized: boolean;
 }
 
-export function PermissionMatrixTab() {
+export function PermissionMatrixTab({
+  focusRole,
+  onFocusConsumed,
+}: {
+  focusRole?: string | null;
+  onFocusConsumed?: () => void;
+} = {}) {
   const [catalog, setCatalog] = useState<PermissionGroup[]>([]);
   const [roles, setRoles] = useState<MatrixRole[]>([]);
   const [loading, setLoading] = useState(true);
@@ -65,6 +71,14 @@ export function PermissionMatrixTab() {
   }, []); // 首次加载
 
   useEffect(() => { void load(); }, [load]);
+
+  // 从「角色」tab 跳转过来时自动选中指定角色（角色实体在这里编辑的是授权）
+  useEffect(() => {
+    if (focusRole) {
+      setSelectedRole(focusRole);
+      onFocusConsumed?.();
+    }
+  }, [focusRole, onFocusConsumed]);
 
   const role = useMemo(
     () => roles.find((r) => r.value === selectedRole),
@@ -248,7 +262,7 @@ export function PermissionMatrixTab() {
                     )}
                   >
                     {allOn && <Check size={11} />}
-                    {someOn && <span className="h-0.5 w-2 bg-white" />}
+                    {someOn && <span className="h-0.5 w-2 bg-[var(--surface-1)]" />}
                   </button>
                 </div>
                 {/* 权限点 */}

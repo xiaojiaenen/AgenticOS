@@ -60,6 +60,7 @@ import {
   uploadSkill,
 } from '@/services/skillService';
 import { toastError } from '../../lib/errors';
+import { usePermission } from '../../hooks/usePermission';
 
 const emptyInstruction =
   '请说明这个 Skill 适合在什么场景下使用、如何使用，以及什么情况下允许调用 scripts。';
@@ -200,7 +201,7 @@ function SkillFormDialog({
               checked={form.watch('enabled')}
               onCheckedChange={(checked) => form.setValue('enabled', checked === true)}
             />
-            <span className="text-sm font-medium text-zinc-700">启用该 Skill</span>
+            <span className="text-sm font-medium text-[var(--foreground)]">启用该 Skill</span>
           </label>
 
           <div className="space-y-1.5">
@@ -247,6 +248,8 @@ function SkillFormDialog({
 // ---------------------------------------------------------------------------
 
 export const SkillManagement = () => {
+  // 行操作与写按钮按细粒度权限点隐藏（体验层；后端 require_perm 仍是真正门禁）
+  const { can } = usePermission();
   const queryClient = useQueryClient();
   const [formOpen, setFormOpen] = React.useState(false);
   const [editingSkill, setEditingSkill] = React.useState<Skill | null>(null);
@@ -378,7 +381,7 @@ export const SkillManagement = () => {
                 </span>
               ) : null}
               {skill.has_references ? (
-                <span className="inline-flex items-center rounded-full border border-zinc-200 bg-zinc-100 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-800">
+                <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--foreground)]">
                   refs
                 </span>
               ) : null}
@@ -394,23 +397,31 @@ export const SkillManagement = () => {
         cell: ({ row }) => (
           <RowActions
             actions={[
-              {
-                label: '编辑技能',
-                icon: <Pencil size={15} />,
-                onClick: () => setEditingSkill(row.original),
-              },
-              {
-                label: '删除技能',
-                icon: <Trash2 size={15} />,
-                tone: 'danger',
-                onClick: () => setDeletingSkill(row.original),
-              },
+              ...(can('skill:edit')
+                ? [
+                    {
+                      label: '编辑技能',
+                      icon: <Pencil size={15} />,
+                      onClick: () => setEditingSkill(row.original),
+                    },
+                  ]
+                : []),
+              ...(can('skill:delete')
+                ? [
+                    {
+                      label: '删除技能',
+                      icon: <Trash2 size={15} />,
+                      tone: 'danger' as const,
+                      onClick: () => setDeletingSkill(row.original),
+                    },
+                  ]
+                : []),
             ]}
           />
         ),
       },
     ],
-    [],
+    [can],
   );
 
   return (
@@ -438,17 +449,19 @@ export const SkillManagement = () => {
               )}
               刷新
             </Button>
-            <Button
-              size="sm"
-              className="gap-1.5"
-              onClick={() => {
-                setEditingSkill(null);
-                setFormOpen(true);
-              }}
-            >
-              <Plus size={14} />
-              新建
-            </Button>
+            {can('skill:create') && (
+              <Button
+                size="sm"
+                className="gap-1.5"
+                onClick={() => {
+                  setEditingSkill(null);
+                  setFormOpen(true);
+                }}
+              >
+                <Plus size={14} />
+                新建
+              </Button>
+            )}
           </>
         }
       />
@@ -501,10 +514,10 @@ export const SkillManagement = () => {
           <div className="flex flex-col gap-2.5 sm:flex-row">
             <label
               className={cn(
-                'flex w-full items-center rounded-md border border-dashed border-zinc-300 bg-[var(--surface-2)] px-3.5 py-2.5 text-sm font-medium transition sm:max-w-[260px]',
+                'flex w-full items-center rounded-md border border-dashed border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-2.5 text-sm font-medium transition sm:max-w-[260px]',
                 uploading
                   ? 'cursor-not-allowed opacity-60'
-                  : 'cursor-pointer hover:border-zinc-900',
+                  : 'cursor-pointer hover:border-[var(--border-strong)]',
                 uploadFile ? 'text-[var(--foreground)]' : 'text-[var(--muted-foreground)]',
               )}
             >

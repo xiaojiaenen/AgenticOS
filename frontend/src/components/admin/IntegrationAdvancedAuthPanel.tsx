@@ -21,7 +21,8 @@ export function AdvancedAuthPanel({
   aa: AdvancedAuth;
   onChange: (v: AdvancedAuth) => void;
 }) {
-  const [open, setOpen] = React.useState(false);
+  // 默认展开：第三步本来就只有这一块内容，折叠会让人误以为没进入高级设置。
+  const [open, setOpen] = React.useState(true);
   const sign = aa.sign ?? {};
   const enc = aa.request_encrypt ?? {};
   const dec = aa.response_decrypt ?? {};
@@ -39,7 +40,7 @@ export function AdvancedAuthPanel({
         onClick={() => setOpen(!open)}
         className="flex w-full items-center justify-between px-4 py-3 text-left transition hover:bg-[var(--surface-2)]"
       >
-        <span className="text-sm font-semibold text-zinc-700">签名 / 加密 / 解密</span>
+        <span className="text-sm font-semibold text-[var(--foreground)]">签名 / 加密 / 解密</span>
         <span className="text-xs font-medium text-[var(--muted-foreground)]">
           {open ? '收起' : '展开'}
           {hasSign || hasEnc || hasDec ? ' · 已配置' : ''}
@@ -111,8 +112,8 @@ export function AdvancedAuthPanel({
             )}
           </div>
 
-          <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-100/40 p-3.5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-zinc-700">请求加密</p>
+          <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/40 p-3.5">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[var(--foreground)]">请求加密</p>
             <div className="space-y-1.5">
               <Label>加密算法</Label>
               <Select value={enc.algorithm || 'none'} onValueChange={(v) => set('request_encrypt', 'algorithm', v)}>
@@ -207,7 +208,7 @@ export function AdvancedAuthPanel({
           </div>
 
           {(hasSign || hasEnc) && (
-            <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-zinc-50/40 p-3.5">
+            <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/40 p-3.5">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">公共参数</p>
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">

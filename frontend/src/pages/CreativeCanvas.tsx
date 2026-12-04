@@ -1,72 +1,43 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyText } from '../lib/copyText';
+import type { Edge } from '@xyflow/react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
-import {
-  ReactFlow,
-  ReactFlowProvider,
-  Background,
-  BackgroundVariant,
-  MiniMap,
-  Panel,
-  Handle,
-  Position,
-  NodeToolbar,
-  useReactFlow,
-  type Node,
-  type Edge,
-  type NodeProps,
-  type NodeTypes,
-} from '@xyflow/react';
-import '@xyflow/react/dist/style.css';
 import {
   ArrowLeft,
   Brush,
   Check,
   Copy,
+  Focus,
   Download,
   Eraser,
-  Focus,
-  GitBranch,
-  Grid,
-  Hand,
   Heart,
   Image as ImageIcon,
   Layers,
   Loader2,
   Maximize2,
   Minus,
-  MousePointer2,
   Plus,
-  Redo2,
   RefreshCw,
   RotateCcw,
   Sparkles,
-  StickyNote,
   Trash2,
-  Undo2,
   Upload,
   Wand2,
   X,
 } from 'lucide-react';
 import { InpaintMaskStage, type MaskTool } from '../components/canvas/InpaintMaskStage';
-import { layoutCanvasGraph } from '../lib/canvasAutoLayout';
 import { canvasGenerate, canvasImageBlobUrl, listCanvasArtifacts, type CanvasArtifact } from '../services/canvasService';
 import { useChatStore } from '../stores/chatStore';
 import {
-  buildStudioPosterSvg,
-  STUDIO_PALETTES,
   useCanvasStore,
   type ArtworkData,
-  type NoteData,
   type QualityTier,
   type ResolutionTier,
   type StudioNode,
 } from '../stores/canvasStore';
 import { cn } from '../lib/utils';
-
-type CanvasMode = 'focus' | 'infinite';
-type InfiniteTool = 'select' | 'hand';
 
 interface AspectOption {
   id: string;
@@ -107,182 +78,20 @@ const TIER_SCALE: Record<ResolutionTier, number> = {
   '4K': 2,
 };
 
-/* ============================================================================
-   Custom @xyflow/react Nodes (Stable Module-Level References)
-   ============================================================================ */
-
-const ArtworkNode: React.FC<NodeProps<Node<ArtworkData, 'artwork'>>> = ({ id, data, selected }) => {
-  return (
-    <>
-      <NodeToolbar isVisible={Boolean(selected)} position={Position.Top} offset={10}>
-        <div className="aos-glass-rail flex items-center gap-1 whitespace-nowrap rounded-xl px-1.5 py-1 shadow-xl">
-          <button
-            type="button"
-            onClick={() => data.onDerive?.(id)}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)]/12 px-2 py-1 text-[11px] font-semibold text-[var(--primary)] hover:bg-[var(--primary)]/20"
-          >
-            <GitBranch size={12} />
-            衍生
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onOpenEdit?.(id)}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--foreground)] hover:bg-[var(--surface-2)]"
-          >
-            <Wand2 size={12} />
-            改图
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onFocus?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-            title="专注检视"
-          >
-            <Focus size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onDownload?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-            title="下载原图"
-          >
-            <Download size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onDuplicate?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-            title="复制"
-          >
-            <Copy size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onDelete?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-rose-500/15 hover:text-rose-500"
-            title="删除"
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-      </NodeToolbar>
-
-      <div
-        onDoubleClick={() => data.onFocus?.(id)}
-        style={{ width: data.nodeW }}
-        className={cn(
-          'aos-glass-surface relative overflow-hidden rounded-2xl p-2 transition-shadow',
-          selected
-            ? 'ring-2 ring-[var(--primary)] shadow-[0_20px_45px_-12px_rgba(79,70,229,0.35)]'
-            : 'hover:shadow-xl',
-        )}
-      >
-        <Handle
-          type="target"
-          position={Position.Left}
-          className="!h-3 !w-3 !border-2 !border-[var(--surface-1)] !bg-[var(--primary)]"
-        />
-        <Handle
-          type="source"
-          position={Position.Right}
-          className="!h-3 !w-3 !border-2 !border-[var(--surface-1)] !bg-[var(--primary)]"
-        />
-        <div className="mb-1.5 flex items-center justify-between gap-2 px-1 text-[11px]">
-          <span className="truncate font-semibold text-[var(--foreground)]">{data.title}</span>
-          <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--muted-foreground)]">
-            {data.aspectId}
-          </span>
-        </div>
-        <div className="overflow-hidden rounded-xl bg-[var(--surface-2)]">
-          <img
-            src={data.dataUrl}
-            alt={data.title}
-            draggable={false}
-            style={{ height: data.nodeH - 48 }}
-            className="w-full object-cover"
-          />
-        </div>
-      </div>
-    </>
-  );
-};
-
-const StickyNoteNode: React.FC<NodeProps<Node<NoteData, 'note'>>> = ({ id, data, selected }) => {
-  return (
-    <>
-      <NodeToolbar isVisible={Boolean(selected)} position={Position.Top} offset={10}>
-        <div className="aos-glass-rail flex items-center gap-1 rounded-xl px-1.5 py-1 shadow-xl">
-          <button
-            type="button"
-            onClick={() => data.onDuplicate?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-            title="复制便签"
-          >
-            <Copy size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => data.onDelete?.(id)}
-            className="rounded-lg p-1 text-[var(--muted-foreground)] hover:bg-rose-500/15 hover:text-rose-500"
-            title="删除便签"
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-      </NodeToolbar>
-      <div
-        className={cn(
-          'w-[248px] rounded-2xl border p-3.5 shadow-lg backdrop-blur-xl',
-          data.noteColor === 'amber'
-            ? 'border-amber-300/60 bg-amber-50/90 text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/75 dark:text-amber-100'
-            : 'border-indigo-300/60 bg-indigo-50/90 text-indigo-950 dark:border-indigo-500/35 dark:bg-indigo-950/75 dark:text-indigo-100',
-          selected && 'ring-2 ring-[var(--primary)]',
-        )}
-      >
-        <div className="mb-2 flex items-center gap-1.5 text-xs font-bold">
-          <StickyNote size={13} />
-          <span>{data.title}</span>
-        </div>
-        <textarea
-          value={data.text}
-          onChange={(e) => data.onChangeText?.(id, e.target.value)}
-          rows={4}
-          className="nodrag nowheel w-full resize-none bg-transparent text-xs leading-relaxed outline-none select-text"
-        />
-      </div>
-    </>
-  );
-};
-
-const NODE_TYPES: NodeTypes = {
-  artwork: ArtworkNode,
-  note: StickyNoteNode,
-};
-
 const CreativeCanvasInner: React.FC = () => {
   const navigate = useNavigate();
-  const { fitView, zoomIn, zoomOut, getZoom, screenToFlowPosition } = useReactFlow();
 
   // Zustand + zundo temporal store
   const nodes = useCanvasStore((s) => s.nodes);
-  const edges = useCanvasStore((s) => s.edges);
-  const onNodesChange = useCanvasStore((s) => s.onNodesChange);
-  const onEdgesChange = useCanvasStore((s) => s.onEdgesChange);
-  const onConnect = useCanvasStore((s) => s.onConnect);
   const setNodes = useCanvasStore((s) => s.setNodes);
   const addNodesAndEdges = useCanvasStore((s) => s.addNodesAndEdges);
-  const deleteNode = useCanvasStore((s) => s.deleteNode);
-  const duplicateNode = useCanvasStore((s) => s.duplicateNode);
-  const updateNoteText = useCanvasStore((s) => s.updateNoteText);
   const toggleLike = useCanvasStore((s) => s.toggleLike);
+  const deleteNode = useCanvasStore((s) => s.deleteNode);
 
-  const [canvasMode, setCanvasMode] = useState<CanvasMode>('infinite');
-  const [tool, setTool] = useState<InfiniteTool>('select');
   const [activeId, setActiveId] = useState<string>('');
-  const [zoomPct, setZoomPct] = useState<number>(100);
   const [focusZoom, setFocusZoom] = useState<number>(100);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [historyTick, setHistoryTick] = useState(0);
+  const [, setHistoryTick] = useState(0);
 
   // Right inspector state
   const [prompt, setPrompt] = useState(() => {
@@ -300,6 +109,21 @@ const CreativeCanvasInner: React.FC = () => {
     currentSessionId || `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
   );
   const [refImages, setRefImages] = useState<{ name: string; url: string; file?: File }[]>([]);
+  const createdBlobUrlsRef = useRef<Set<string>>(new Set());
+  const trackBlobUrl = useCallback((url: string) => {
+    if (url.startsWith('blob:')) createdBlobUrlsRef.current.add(url);
+    return url;
+  }, []);
+  const revokeBlobUrl = useCallback((url?: string) => {
+    if (url && url.startsWith('blob:') && createdBlobUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      createdBlobUrlsRef.current.delete(url);
+    }
+  }, []);
+  useEffect(() => () => {
+    createdBlobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+    createdBlobUrlsRef.current.clear();
+  }, []);
   const [showCameraMenu, setShowCameraMenu] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [loadingArtifacts, setLoadingArtifacts] = useState(true);
@@ -375,16 +199,6 @@ const CreativeCanvasInner: React.FC = () => {
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const canUndo = useMemo(() => {
-    void historyTick;
-    return useCanvasStore.temporal.getState().pastStates.length > 0;
-  }, [nodes, edges, historyTick]);
-
-  const canRedo = useMemo(() => {
-    void historyTick;
-    return useCanvasStore.temporal.getState().futureStates.length > 0;
-  }, [nodes, edges, historyTick]);
-
   const handleUndo = useCallback(() => {
     const temporal = useCanvasStore.temporal.getState();
     if (temporal.pastStates.length === 0) return;
@@ -444,8 +258,6 @@ const CreativeCanvasInner: React.FC = () => {
       }
       if (inEditable) return;
 
-      if (e.key.toLowerCase() === 'v') setTool('select');
-      else if (e.key.toLowerCase() === 'h') setTool('hand');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -453,7 +265,6 @@ const CreativeCanvasInner: React.FC = () => {
 
   // Measure rendered Focus image dimensions for Konva Stage alignment
   useEffect(() => {
-    if (canvasMode !== 'focus') return;
     const img = focusImgRef.current;
     if (!img) return;
     const syncSize = () => {
@@ -465,19 +276,7 @@ const CreativeCanvasInner: React.FC = () => {
     const ro = new ResizeObserver(syncSize);
     ro.observe(img);
     return () => ro.disconnect();
-  }, [canvasMode, activeId, focusZoom]);
-
-  const syncInspectorFromNode = useCallback((node: StudioNode) => {
-    setActiveId(node.id);
-    if (node.data.kind === 'artwork') {
-      const d = node.data as ArtworkData;
-      setPrompt(d.prompt);
-      setAspectId(d.aspectId);
-      setResolution(d.resolution);
-      setQuality(d.quality);
-      setModel(d.model);
-    }
-  }, []);
+  }, [activeId, focusZoom]);
 
   const handleDownloadById = useCallback(
     (id: string) => {
@@ -510,25 +309,6 @@ const CreativeCanvasInner: React.FC = () => {
     toast.success('已导出 Konva 局部精修 PNG 蒙版');
   };
 
-  const handleDeleteById = useCallback(
-    (id: string) => {
-      deleteNode(id);
-      toast.success('已删除画布元素');
-    },
-    [deleteNode],
-  );
-
-  const handleDuplicateById = useCallback(
-    (id: string) => {
-      const newId = duplicateNode(id);
-      if (newId) {
-        setActiveId(newId);
-        toast.success('已复制节点');
-      }
-    },
-    [duplicateNode],
-  );
-
   const handleGenerate = useCallback(
     async (opts?: { overridePrompt?: string; parentId?: string; edgeLabel?: string }) => {
       const finalPrompt = (opts?.overridePrompt ?? prompt).trim();
@@ -560,30 +340,20 @@ const CreativeCanvasInner: React.FC = () => {
           const blobUrl = await canvasImageBlobUrl(result.url);
           generated.push({ dataUrl: blobUrl, real: true, duration: Number(((performance.now() - startTs) / 1000).toFixed(1)) });
         } catch (err) {
-          generated.push({
-            dataUrl: buildStudioPosterSvg({
-              title: finalPrompt.slice(0, 14) || '新建视觉作品',
-              subtitle: finalPrompt.slice(0, 28),
-              palette: STUDIO_PALETTES[(nodes.length + idx) % STUDIO_PALETTES.length],
-              aspectW: selectedAspect.w,
-              aspectH: selectedAspect.h,
-              badge: 'PREVIEW',
-            }),
-            real: false,
-            duration: 0,
-          });
-          if (idx === 0) {
-            const msg = err instanceof Error ? err.message : String(err);
-            toast.warning(`生图服务不可用，已显示预览占位：${msg}`, { duration: 5000 });
-          }
+          const msg = err instanceof Error ? err.message : String(err);
+          toast.error(`生图失败：${msg}`, { duration: 6000 });
         }
+      }
+
+      if (generated.length === 0) {
+        setIsGenerating(false);
+        return;
       }
 
       const createdNodes: StudioNode[] = [];
       const createdEdges: Edge[] = [];
 
-      for (let idx = 0; idx < batchCount; idx++) {
-        const palette = STUDIO_PALETTES[(nodes.length + idx) % STUDIO_PALETTES.length];
+      for (let idx = 0; idx < generated.length; idx++) {
         const shortTitle = finalPrompt.replace(/[，。,.!?！？].*$/, '').slice(0, 14) || '新建视觉作品';
         const newId = `art-${Date.now()}-${idx}`;
         const parentW =
@@ -613,14 +383,7 @@ const CreativeCanvasInner: React.FC = () => {
             durationSec: generated[idx]?.duration || Number((((performance.now() - startTs) / 1000) + 1.0 + idx * 0.3).toFixed(1)),
             createdAt: '刚刚',
             liked: false,
-            dataUrl: generated[idx]?.dataUrl || buildStudioPosterSvg({
-              title: shortTitle,
-              subtitle: finalPrompt.slice(0, 28),
-              palette,
-              aspectW: selectedAspect.w,
-              aspectH: selectedAspect.h,
-              badge: MODEL_OPTIONS.find((m) => m.id === model)?.label.toUpperCase() || 'STUDIO',
-            }),
+            dataUrl: generated[idx].dataUrl,
             nodeW,
             nodeH,
           },
@@ -635,7 +398,7 @@ const CreativeCanvasInner: React.FC = () => {
             animated: true,
             style: { stroke: '#6366f1', strokeWidth: 2 },
             labelStyle: { fill: '#ffffff', fontSize: 10, fontWeight: 600 },
-            labelBgStyle: { fill: '#4f46e5', fillOpacity: 0.92 },
+            labelBgStyle: { fill: '#0f766e', fillOpacity: 0.92 },
             labelBgPadding: [6, 3],
             labelBgBorderRadius: 10,
           });
@@ -663,6 +426,16 @@ const CreativeCanvasInner: React.FC = () => {
         toast.error('请先选中一张图片');
         return;
       }
+      // 生图服务不可用时画布显示的是 SVG 预览占位（badge=PREVIEW），它不是
+      // 真正的位图，后端 Pillow 无法解析。此时图片处理按钮应先拦住并说明原因，
+      // 而不是发出请求再报「cannot identify image file」。
+      if (
+        activeArtworkData.dataUrl.startsWith('data:image/svg')
+        || String(activeArtworkData.title).includes('PREVIEW')
+      ) {
+        toast.warning('当前是预览占位图，不能进行图片处理；请配置文生图模型后重新生成真实图片。', { duration: 5000 });
+        return;
+      }
       // dataUrl 可能是 blob: / data: —— 都 fetch 成 blob 再构造上传 File
       let file: File;
       try {
@@ -686,7 +459,7 @@ const CreativeCanvasInner: React.FC = () => {
           degrees: opts?.degrees,
           watermark: operation === 'watermark' ? 'AgenticOS' : undefined,
         });
-        const dataUrl = await canvasImageBlobUrl(result.url);
+        const dataUrl = trackBlobUrl(await canvasImageBlobUrl(result.url));
         const newId = `processed-${Date.now()}`;
         addNodesAndEdges(
           [{
@@ -722,97 +495,19 @@ const CreativeCanvasInner: React.FC = () => {
         setIsGenerating(false);
       }
     },
-    [activeArtworkData, activeNode, addNodesAndEdges],
+    [activeArtworkData, activeNode, addNodesAndEdges, trackBlobUrl],
   );
-
-  // Inject interactive callbacks into nodes
-  const decoratedNodes = useMemo<StudioNode[]>(
-    () =>
-      nodes.map((node) => {
-        if (node.type === 'artwork') {
-          return {
-            ...node,
-            data: {
-              ...(node.data as ArtworkData),
-              onDerive: (id: string) => {
-                const src = nodes.find((n) => n.id === id);
-                if (src && src.data.kind === 'artwork') {
-                  handleGenerate({
-                    overridePrompt: (src.data as ArtworkData).prompt,
-                    parentId: id,
-                    edgeLabel: '衍生变体',
-                  });
-                }
-              },
-              onOpenEdit: (id: string) => {
-                const src = nodes.find((n) => n.id === id);
-                if (src) syncInspectorFromNode(src);
-                setEditBarOpen(true);
-              },
-              onFocus: (id: string) => {
-                const src = nodes.find((n) => n.id === id);
-                if (src) syncInspectorFromNode(src);
-                setCanvasMode('focus');
-                setFocusZoom(100);
-              },
-              onDownload: handleDownloadById,
-              onDuplicate: handleDuplicateById,
-              onDelete: handleDeleteById,
-            },
-          };
-        }
-        return {
-          ...node,
-          data: {
-            ...(node.data as NoteData),
-            onChangeText: updateNoteText,
-            onDuplicate: handleDuplicateById,
-            onDelete: handleDeleteById,
-          },
-        };
-      }),
-    [nodes, handleGenerate, syncInspectorFromNode, handleDownloadById, handleDuplicateById, handleDeleteById, updateNoteText],
-  );
-
-  const handleAddNote = () => {
-    const newId = `note-${Date.now()}`;
-    const noteNode: StudioNode = {
-      id: newId,
-      type: 'note',
-      selected: true,
-      position: { x: 160 + (nodes.length % 4) * 48, y: 160 + (nodes.length % 4) * 32 },
-      data: {
-        kind: 'note',
-        title: '创意便签',
-        text: '记录配色方案、主体构图或修改备注...',
-        noteColor: 'indigo',
-      },
-    };
-    addNodesAndEdges([noteNode]);
-    setActiveId(newId);
-    setCanvasMode('infinite');
-    toast.success('已在画布添加便签卡片');
-  };
-
-  // Auto-layout using @dagrejs/dagre
-  const handleDagreAutoLayout = (direction: 'LR' | 'TB' = 'LR') => {
-    const laidOut = layoutCanvasGraph(nodes, edges, direction);
-    setNodes(laidOut);
-    setTimeout(() => fitView({ padding: 0.16, duration: 360 }), 40);
-    toast.success(direction === 'LR' ? '已按 Dagre 横向衍生树自动排版' : '已按 Dagre 纵向树自动排版');
-  };
 
   const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingFile(false);
     const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
     if (files.length === 0) return;
-    const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
     const added: StudioNode[] = files.slice(0, 6).map((file, idx) => ({
       id: `upload-${Date.now()}-${idx}`,
       type: 'artwork',
       selected: idx === 0,
-      position: { x: pos.x + idx * 40, y: pos.y + idx * 40 },
+      position: { x: 120 + idx * 40, y: 120 + idx * 40 },
       data: {
         kind: 'artwork',
         title: file.name.replace(/\.[^.]+$/, ''),
@@ -826,15 +521,14 @@ const CreativeCanvasInner: React.FC = () => {
         durationSec: 0,
         createdAt: '刚刚导入',
         liked: false,
-        dataUrl: URL.createObjectURL(file),
+        dataUrl: trackBlobUrl(URL.createObjectURL(file)),
         nodeW: 256,
         nodeH: 320,
       },
     }));
     addNodesAndEdges(added);
     setActiveId(added[0].id);
-    setCanvasMode('infinite');
-    toast.success(`已将 ${added.length} 张本地图片置入无限画布`);
+    toast.success(`已导入 ${added.length} 张本地图片`);
   };
 
   const handleRefFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -842,7 +536,7 @@ const CreativeCanvasInner: React.FC = () => {
     if (!files || files.length === 0) return;
     const added = Array.from(files)
       .slice(0, 4)
-      .map((f) => ({ name: f.name, url: URL.createObjectURL(f), file: f }));
+      .map((f) => ({ name: f.name, url: trackBlobUrl(URL.createObjectURL(f)), file: f }));
     setRefImages((prev) => [...prev, ...added].slice(0, 4));
     toast.success(`已添加 ${added.length} 张参考图`);
     e.target.value = '';
@@ -860,7 +554,7 @@ const CreativeCanvasInner: React.FC = () => {
 
   const handleCopyPrompt = async () => {
     try {
-      await navigator.clipboard.writeText(prompt);
+      if (!(await copyText(prompt))) throw new Error('copy failed');
       setCopiedPrompt(true);
       toast.success('提示词已复制');
       setTimeout(() => setCopiedPrompt(false), 1600);
@@ -873,154 +567,31 @@ const CreativeCanvasInner: React.FC = () => {
     <div className="relative flex h-full w-full overflow-hidden text-[var(--foreground)] font-sans select-none">
       {/* 2) Center Canvas Area */}
       <div className="relative z-10 flex min-w-0 flex-1 flex-col p-3">
-        {/* Top Canvas Toolbar */}
-        <header className="aos-glass-surface mb-3 flex h-[52px] shrink-0 items-center justify-between gap-3 rounded-2xl px-4">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => navigate(-1)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-            >
-              <ArrowLeft size={14} />
-              返回
+        {/* 轻量工具浮层：返回与缩放（不占用标题栏） */}
+        <div className="pointer-events-none absolute left-5 top-5 z-20 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => navigate(-1)}
+            className="pointer-events-auto flex h-8 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 px-2.5 text-xs font-medium text-[var(--muted-foreground)] backdrop-blur-md transition-colors hover:text-[var(--foreground)]"
+            title="返回"
+          >
+            <ArrowLeft size={14} />
+          </button>
+          <div className="pointer-events-auto flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 px-1 py-0.5 backdrop-blur-md">
+            <button type="button" onClick={() => setFocusZoom((z) => Math.max(40, z - 10))}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]" aria-label="缩小">
+              <Minus size={13} />
             </button>
-
-            <div className="h-4 w-px bg-[var(--border-subtle)]" />
-
-            <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-2)]/80 p-1">
-              <button
-                type="button"
-                onClick={() => setCanvasMode('infinite')}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all',
-                  canvasMode === 'infinite'
-                    ? 'bg-[var(--surface-1)] text-[var(--foreground)] shadow-sm'
-                    : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
-                )}
-              >
-                <Grid size={13} />
-                无限画布
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCanvasMode('focus');
-                  setFocusZoom(100);
-                }}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all',
-                  canvasMode === 'focus'
-                    ? 'bg-[var(--surface-1)] text-[var(--foreground)] shadow-sm'
-                    : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
-                )}
-              >
-                <Focus size={13} />
-                专注检视
-              </button>
-            </div>
-
-            {activeArtworkData && (
-              <div className="hidden min-w-0 items-center gap-2 xl:flex">
-                <span className="truncate text-xs font-semibold text-[var(--foreground)]">
-                  {activeArtworkData.title}
-                </span>
-                <span className="rounded-md bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--muted-foreground)]">
-                  {activeArtworkData.width} × {activeArtworkData.height}
-                </span>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {canvasMode === 'infinite' && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleUndo}
-                  disabled={!canUndo}
-                  className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)] disabled:opacity-35"
-                  title="撤销 (Ctrl+Z)"
-                >
-                  <Undo2 size={14} />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRedo}
-                  disabled={!canRedo}
-                  className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)] disabled:opacity-35"
-                  title="重做 (Ctrl+Shift+Z)"
-                >
-                  <Redo2 size={14} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDagreAutoLayout('LR')}
-                  className="hidden h-8 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 px-2.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)] sm:inline-flex"
-                  title="Dagre 有向树自动排版"
-                >
-                  <GitBranch size={13} />
-                  自动排版
-                </button>
-              </>
-            )}
-
-            <div className="flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 px-1 py-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  if (canvasMode === 'infinite') {
-                    zoomOut({ duration: 180 });
-                    setTimeout(() => setZoomPct(Math.round(getZoom() * 100)), 200);
-                  } else {
-                    setFocusZoom((z) => Math.max(40, z - 10));
-                  }
-                }}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-                aria-label="缩小"
-              >
-                <Minus size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (canvasMode === 'infinite') {
-                    fitView({ padding: 0.16, duration: 300 });
-                    setTimeout(() => setZoomPct(Math.round(getZoom() * 100)), 320);
-                  } else {
-                    setFocusZoom(100);
-                  }
-                }}
-                className="min-w-[46px] text-center text-xs font-semibold tabular-nums text-[var(--foreground)]"
-                title={canvasMode === 'infinite' ? '点击适配全部画板' : '重置 100%'}
-              >
-                {canvasMode === 'infinite' ? zoomPct : focusZoom}%
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (canvasMode === 'infinite') {
-                    zoomIn({ duration: 180 });
-                    setTimeout(() => setZoomPct(Math.round(getZoom() * 100)), 200);
-                  } else {
-                    setFocusZoom((z) => Math.min(200, z + 10));
-                  }
-                }}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-                aria-label="放大"
-              >
-                <Plus size={13} />
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => fitView({ padding: 0.16, duration: 300 })}
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/80 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
-              title="居中全部画板 (Fit View)"
-            >
-              <Maximize2 size={14} />
+            <button type="button" onClick={() => setFocusZoom(100)}
+              className="min-w-[42px] text-center text-xs font-semibold tabular-nums text-[var(--foreground)]" title="重置 100%">
+              {focusZoom}%
+            </button>
+            <button type="button" onClick={() => setFocusZoom((z) => Math.min(200, z + 10))}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]" aria-label="放大">
+              <Plus size={13} />
             </button>
           </div>
-        </header>
+        </div>
 
         {/* Main Interactive Stage */}
         <div
@@ -1045,7 +616,8 @@ const CreativeCanvasInner: React.FC = () => {
                 <h3 className="text-lg font-semibold text-[var(--foreground)]">画布还是空的</h3>
                 <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--muted-foreground)]">
                   在右侧输入画面描述，点击「生成画面」即可创作第一张作品；
-                  也可以把本地图片拖进画布，或用聊天里的生图工具生成后自动出现在这里。
+                  也可以导入本地图片，或用聊天里的生图工具生成后自动出现在这里。
+                  生成多张后，右侧「历史版本」可随时切换查看。
                 </p>
               </div>
               <div className="pointer-events-auto flex items-center gap-2">
@@ -1066,107 +638,60 @@ const CreativeCanvasInner: React.FC = () => {
               </div>
             </div>
           )}
-          {canvasMode === 'infinite' ? (
-            <ReactFlow
-              nodes={decoratedNodes}
-              edges={edges}
-              nodeTypes={NODE_TYPES}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              onConnect={onConnect}
-              onNodeClick={(_, node) => syncInspectorFromNode(node as StudioNode)}
-              onMoveEnd={(_, viewport) => setZoomPct(Math.round(viewport.zoom * 100))}
-              fitView
-              fitViewOptions={{ padding: 0.16 }}
-              snapToGrid
-              snapGrid={[16, 16]}
-              minZoom={0.2}
-              maxZoom={2.5}
-              panOnScroll
-              zoomOnPinch
-              selectionOnDrag={tool === 'select'}
-              panOnDrag={tool === 'hand' ? true : [1, 2]}
-              deleteKeyCode={['Delete', 'Backspace']}
-              proOptions={{ hideAttribution: true }}
-              className="aos-xyflow-canvas h-full w-full"
-            >
-              <Background
-                variant={BackgroundVariant.Dots}
-                gap={24}
-                size={1.4}
-                color="rgba(99, 102, 241, 0.28)"
-              />
-
-              <MiniMap
-                pannable
-                zoomable
-                nodeBorderRadius={6}
-                nodeColor={(n) => (n.type === 'note' ? '#f59e0b' : '#6366f1')}
-                maskColor="rgba(15, 23, 42, 0.14)"
-                className="!rounded-2xl !border !border-[var(--border-subtle)] !bg-[var(--surface-1)]/85 !shadow-lg !backdrop-blur-xl"
-              />
-
-              <Panel position="bottom-center" className="!mb-4">
-                <div className="aos-glass-rail flex items-center gap-1 rounded-2xl p-1.5 shadow-xl">
-                  <button
-                    type="button"
-                    onClick={() => setTool('select')}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-all',
-                      tool === 'select'
-                        ? 'bg-[var(--foreground)] text-[var(--background)] shadow-sm'
-                        : 'text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]',
-                    )}
-                    title="选择与框选 (V)"
-                  >
-                    <MousePointer2 size={14} />
-                    选择
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTool('hand')}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-all',
-                      tool === 'hand'
-                        ? 'bg-[var(--foreground)] text-[var(--background)] shadow-sm'
-                        : 'text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]',
-                    )}
-                    title="抓手平移 (H)"
-                  >
-                    <Hand size={14} />
-                    抓手
-                  </button>
-                  <div className="mx-0.5 h-5 w-px bg-[var(--border-subtle)]" />
-                  <button
-                    type="button"
-                    onClick={handleAddNote}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)]"
-                    title="添加创意便签"
-                  >
-                    <StickyNote size={14} />
-                    便签
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => refFileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)]"
-                    title="上传参考图"
-                  >
-                    <Upload size={14} />
-                    置图
-                  </button>
-                </div>
-              </Panel>
-
-              <Panel position="bottom-left" className="!mb-4 !ml-3 hidden xl:block">
-                <div className="rounded-xl bg-[var(--surface-1)]/75 px-3 py-1.5 text-[11px] text-[var(--muted-foreground)] backdrop-blur-md">
-                  @xyflow/react · Dagre 自动排版 · Zundo 撤销重做 · 拖入图片直达画布
-                </div>
-              </Panel>
-            </ReactFlow>
-          ) : (
-            /* Focus View with Konva Inpainting Mask Stage */
             <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden px-6 pb-24 pt-6">
+              {/* 历史版本缩略图：点击切换当前作品（无限画布删除后由这里承担版本回溯） */}
+              {nodes.filter((n) => n.data.kind === 'artwork').length > 1 && (
+                <div className="aos-glass-surface absolute right-3 top-3 z-20 flex max-h-[calc(100%-6rem)] w-[132px] flex-col rounded-2xl border border-[var(--border-subtle)] p-2 shadow-xl">
+                  <div className="mb-2 flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+                    <span>历史版本</span>
+                    <span className="tabular-nums">{nodes.filter((n) => n.data.kind === 'artwork').length}</span>
+                  </div>
+                  <div className="flex flex-col gap-1.5 overflow-y-auto pr-0.5">
+                    {nodes.filter((n) => n.data.kind === 'artwork').map((node, idx) => {
+                      const d = node.data as ArtworkData;
+                      const isActive = node.id === activeNode?.id;
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          onClick={() => setActiveId(node.id)}
+                          title={`${d.title} · ${d.prompt.slice(0, 40)}`}
+                          className={cn(
+                            'group relative flex items-center gap-2 rounded-xl border p-1 text-left transition-all',
+                            isActive
+                              ? 'border-[var(--primary)] bg-[var(--primary)]/10 ring-1 ring-[var(--primary)]/30'
+                              : 'border-transparent hover:bg-[var(--surface-2)]',
+                          )}
+                        >
+                          <img
+                            src={d.dataUrl}
+                            alt={d.title}
+                            className="h-11 w-11 shrink-0 rounded-lg object-cover ring-1 ring-[var(--border-subtle)]"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[10px] font-semibold text-[var(--foreground)]">
+                              #{idx + 1} {d.title}
+                            </span>
+                            <span className="block truncate text-[9px] tabular-nums text-[var(--muted-foreground)]">
+                              {d.width}×{d.height} · {d.model || '—'}
+                            </span>
+                          </span>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`删除版本 ${idx + 1}`}
+                            onClick={(e) => { e.stopPropagation(); deleteNode(node.id); }}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); deleteNode(node.id); } }}
+                            className="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] opacity-0 transition-opacity hover:text-rose-500 group-hover:opacity-100"
+                          >
+                            <X size={10} />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <AnimatePresence>
                 {inpaintMode && (
                   <motion.div
@@ -1357,7 +882,6 @@ const CreativeCanvasInner: React.FC = () => {
                 </div>
               )}
             </div>
-          )}
 
           {/* Inline Instruction Edit Bar */}
           <AnimatePresence>
@@ -1435,8 +959,12 @@ const CreativeCanvasInner: React.FC = () => {
                     <img src={img.url} alt={img.name} className="h-full w-full object-cover" />
                     <button
                       type="button"
-                      onClick={() => setRefImages((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                      aria-label={`移除参考图 ${img.name}`}
+                      onClick={() => {
+                        revokeBlobUrl(img.url);
+                        setRefImages((prev) => prev.filter((_, idx) => idx !== i));
+                      }}
+                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
                     >
                       <X size={10} />
                     </button>
@@ -1678,12 +1206,17 @@ const CreativeCanvasInner: React.FC = () => {
                   <button
                     key={toolItem.key}
                     type="button"
-                    disabled={isGenerating}
-                    title={toolItem.key === 'crop' ? '在专注模式用画笔涂抹蒙版后导出' : undefined}
+                    disabled={isGenerating || Boolean(activeArtworkData?.dataUrl.startsWith('data:image/svg'))}
+                    title={
+                      activeArtworkData?.dataUrl.startsWith('data:image/svg')
+                        ? '预览占位图不能处理，请先配置文生图模型并生成真实图片'
+                        : toolItem.key === 'crop'
+                          ? '在专注模式用画笔涂抹蒙版后导出'
+                          : undefined
+                    }
                     onClick={() => {
                       if (toolItem.key === 'crop') {
                         setInpaintMode(true);
-                        setCanvasMode('focus');
                         toast.info('已进入蒙版模式：涂抹要保留的区域后点「导出蒙版」');
                         return;
                       }
@@ -1770,8 +1303,4 @@ const CreativeCanvasInner: React.FC = () => {
   );
 };
 
-export const CreativeCanvas: React.FC = () => (
-  <ReactFlowProvider>
-    <CreativeCanvasInner />
-  </ReactFlowProvider>
-);
+export const CreativeCanvas: React.FC = () => <CreativeCanvasInner />;

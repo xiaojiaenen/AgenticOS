@@ -322,11 +322,11 @@ export function AgentFormDialog({
 
                 <div className="grid grid-cols-2 gap-3 lg:col-span-2">
                   <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2.5">
-                    <span className="text-sm font-semibold text-zinc-700">启用</span>
+                    <span className="text-sm font-semibold text-[var(--foreground)]">启用</span>
                     <Switch checked={enabled} onCheckedChange={(v) => form.setValue('enabled', v)} />
                   </div>
                   <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2.5">
-                    <span className="text-sm font-semibold text-zinc-700">上架</span>
+                    <span className="text-sm font-semibold text-[var(--foreground)]">上架</span>
                     <Switch checked={listed} onCheckedChange={(v) => form.setValue('listed', v)} />
                   </div>
                 </div>
@@ -352,8 +352,8 @@ export function AgentFormDialog({
                       className={cn(
                         'rounded-lg border px-3.5 py-2.5 text-left transition-all',
                         audienceMode === 'all'
-                          ? 'border-zinc-900 bg-zinc-100/80 shadow-sm'
-                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-zinc-300',
+                          ? 'border-[var(--border-strong)] bg-[var(--surface-2)]/80 shadow-sm'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-[var(--border-subtle)]',
                       )}
                     >
                       <div className="text-sm font-semibold text-[var(--foreground)]">全体用户</div>
@@ -367,8 +367,8 @@ export function AgentFormDialog({
                       className={cn(
                         'rounded-lg border px-3.5 py-2.5 text-left transition-all',
                         audienceMode === 'selected'
-                          ? 'border-zinc-900 bg-zinc-100/80 shadow-sm'
-                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-zinc-300',
+                          ? 'border-[var(--border-strong)] bg-[var(--surface-2)]/80 shadow-sm'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-[var(--border-subtle)]',
                       )}
                     >
                       <div className="text-sm font-semibold text-[var(--foreground)]">指定用户</div>
@@ -382,8 +382,8 @@ export function AgentFormDialog({
                       className={cn(
                         'rounded-lg border px-3.5 py-2.5 text-left transition-all',
                         audienceMode === 'none'
-                          ? 'border-zinc-900 bg-zinc-100/80 shadow-sm'
-                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-zinc-300',
+                          ? 'border-[var(--border-strong)] bg-[var(--surface-2)]/80 shadow-sm'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-[var(--border-subtle)]',
                       )}
                     >
                       <div className="text-sm font-semibold text-[var(--foreground)]">暂不开放</div>
@@ -407,8 +407,8 @@ export function AgentFormDialog({
                                 className={cn(
                                   'flex min-w-0 items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-all',
                                   selected
-                                    ? 'border-zinc-900 bg-zinc-100 text-[var(--foreground)]'
-                                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:border-zinc-300',
+                                    ? 'border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--foreground)]'
+                                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:border-[var(--border-subtle)]',
                                 )}
                               >
                                 <span className="min-w-0">
@@ -423,7 +423,7 @@ export function AgentFormDialog({
                                   className={cn(
                                     'flex h-5 w-5 shrink-0 items-center justify-center rounded-full border',
                                     selected
-                                      ? 'border-zinc-900 bg-zinc-900 text-white'
+                                      ? 'border-[var(--border-strong)] bg-zinc-900 text-white'
                                       : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-transparent',
                                   )}
                                 >

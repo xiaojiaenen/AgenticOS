@@ -17,7 +17,7 @@ describe('首页智能体选择稳定性', () => {
     vi.resetModules();
   });
 
-  it('getStoredUser 每次返回新对象（因此不能直接作为 hook 依赖）', async () => {
+  it('getStoredUser 引用稳定（模块级缓存，可作为 hook 依赖）', async () => {
     localStorage.setItem(
       'auth_user',
       JSON.stringify({ id: 1, email: 'a@b.c', name: 'A', role: 'admin' }),
@@ -26,8 +26,21 @@ describe('首页智能体选择稳定性', () => {
     const a = getStoredUser();
     const b = getStoredUser();
     expect(a).toEqual(b);
-    // 关键：值相等但不是同一个引用 —— 这正是依赖不稳定的根源
-    expect(a).not.toBe(b);
+    // 2026-12-04 起：模块级缓存（raw string 做键），同一份 localStorage
+    // 内容返回**同一引用** —— 这正是「引用不稳定导致每帧重渲染」的修复。
+    expect(a).toBe(b);
+  });
+
+  it('getStoredUser 在 localStorage 变化后失效缓存', async () => {
+    localStorage.setItem('auth_user', JSON.stringify({ id: 1, email: 'a@b.c', name: 'A' }));
+    const { getStoredUser } = await import('../../services/authTokenStore');
+    const before = getStoredUser();
+    expect(before?.id).toBe(1);
+
+    localStorage.setItem('auth_user', JSON.stringify({ id: 2, email: 'x@y.z', name: 'B' }));
+    const after = getStoredUser();
+    expect(after?.id).toBe(2);
+    expect(after).not.toBe(before);
   });
 
   it('惰性 state 捕获后引用稳定（首页修复采用的写法）', async () => {

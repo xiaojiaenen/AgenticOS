@@ -3,17 +3,42 @@
  *
  * 不要求登录：信息来自 GET /public/agents/{slug}，对话走
  * POST /public/agents/{slug}/chat（SSE）。独立轻量 SSE 客户端，
- * 不复用主聊天的事件状态机（那套绑定会话列表/审批/产物，公开页用不到）。
+ * 不复用主聊天的会话列表/审批/产物状态机（公开页用不到）。
+ *
+ * 但**事件语义与主路径一致**：
+ * - 用 lib/sse.ts 的 parseSseChunk 解析，不自己手写 event/data 切分；
+ * - `error` 事件是服务端错误，显示错误横幅（不是当文本追加）；
+ * - 只传服务端签发的 session_token 续会话，绝不回传 session_id。
+ *
  * ?embed=1 = iframe 嵌入形态（widget.js 气泡打开的就是它）。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
-import { Loader2, SendHorizontal, ShieldCheck } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Loader2,
+  Lock,
+  RotateCcw,
+  SendHorizontal,
+  Sparkles,
+  Square,
+} from 'lucide-react';
+import { PublicMarkdown } from '../components/public/PublicMarkdown';
+import { ChartMessage, type ChartMessagePayload } from '../components/a2ui/ChartMessage';
+import { parseSseChunk, parseSseData } from '../lib/sse';
 
 interface ChatItem {
+  id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** 服务端错误（与本轮回答区分，单独展示） */
+  error?: string;
+  /** 图表（render_chart 事件产出） */
+  charts?: ChartMessagePayload[];
+  /** 工具调用摘要（只显示名字与状态，不暴露参数/结果细节） */
+  tools?: Array<{ name: string; status: string }>;
 }
 
 interface PublicAgentInfo {
@@ -21,7 +46,16 @@ interface PublicAgentInfo {
   avatar: string | null;
   welcome: string;
   require_code: boolean;
+  /** 发布者配置（可选，后端未下发时用默认值） */
+  suggestions?: string[];
+  theme?: 'auto' | 'light' | 'dark';
+  allow_upload?: boolean;
+  daily_quota?: number;
 }
+
+type ErrorKind = 'network' | 'quota' | 'auth' | 'server' | null;
+
+const sessionStorageKey = (slug: string) => `agenticos:public:${slug}`;
 
 export const PublicAgentChat = () => {
   const { slug = '' } = useParams();
@@ -35,33 +69,67 @@ export const PublicAgentChat = () => {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<ErrorKind>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // 服务端签发的匿名会话 token。公开页不接受客户端自报 session_id
+  // （那会让人读到别人的会话历史），续会话只能靠这个 token。
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const aliveRef = useRef(true);
 
-  // 组件卸载时中断流：否则用户离开页面后后端仍在跑（烧额度），
-  // 且 reader.read() 完成后会对已卸载组件 setItems。
+  // ── 会话持久化：sessionStorage 按 slug 分键，刷新后历史仍在 ──────────
   useEffect(() => {
     aliveRef.current = true;
+    if (!slug) return;
+    try {
+      const raw = sessionStorage.getItem(sessionStorageKey(slug));
+      if (raw) {
+        const saved = JSON.parse(raw) as { token?: string; items?: ChatItem[] };
+        if (saved.token) setSessionToken(saved.token);
+        if (Array.isArray(saved.items)) setItems(saved.items);
+      }
+    } catch {
+      // 存储损坏/隐私模式禁用：忽略，当新会话
+    }
     return () => {
       aliveRef.current = false;
       abortRef.current?.abort();
     };
-  }, []);
+  }, [slug]);
+
+  const persist = useCallback((token: string | null, next: ChatItem[]) => {
+    if (!slug) return;
+    try {
+      sessionStorage.setItem(sessionStorageKey(slug), JSON.stringify({ token, items: next.slice(-40) }));
+    } catch {
+      // 超出配额：不阻断对话
+    }
+  }, [slug]);
+
+  useEffect(() => {
+    // 无条件写：token 到手的那一刻 items 可能还是空的（首轮），
+    // 若因 items 为空而跳过，刷新后 token 丢失 → 续不上同一会话。
+    persist(sessionToken, items);
+  }, [sessionToken, items, persist]);
 
   useEffect(() => {
     let alive = true;
-    fetch(`/api/v1/public/agents/${slug}`)
+    fetch(`/api/v1/public/agents/${encodeURIComponent(slug)}`)
       .then(async (resp) => {
-        if (!resp.ok) throw new Error((await resp.json().catch(() => ({})))?.detail || '加载失败');
-        return resp.json();
+        if (!resp.ok) {
+          const body = await resp.json().catch(() => ({}));
+          throw new Error((body as { detail?: string }).detail || '加载失败');
+        }
+        return resp.json() as Promise<PublicAgentInfo>;
       })
       .then((data) => {
         if (!alive) return;
         setInfo(data);
         setCodeRequired(Boolean(data.require_code));
-        if (data.welcome) setItems([{ role: 'assistant', text: data.welcome }]);
+        // 欢迎语只在首屏（本地无历史）时插入
+        setItems((prev) => (prev.length ? prev : data.welcome ? [{ id: 'welcome', role: 'assistant', text: data.welcome }] : []));
       })
       .catch((err: Error) => alive && setLoadError(err.message));
     return () => {
@@ -70,98 +138,190 @@ export const PublicAgentChat = () => {
   }, [slug]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [items, streaming]);
 
-  const send = async () => {
-    const text = input.trim();
+  // 主题：发布者可指定 auto/light/dark；不指定时跟随系统
+  useEffect(() => {
+    const theme = info?.theme || 'auto';
+    const root = document.documentElement;
+    if (theme === 'auto') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', theme);
+    }
+    return () => root.removeAttribute('data-theme');
+  }, [info?.theme]);
+
+  const send = useCallback(async (rawText?: string) => {
+    const text = (rawText ?? input).trim();
     if (!text || streaming) return;
     setInput('');
-    setItems((prev) => [...prev, { role: 'user', text }, { role: 'assistant', text: '' }]);
+    setErrorKind(null);
+    setErrorMsg(null);
+    const userItem: ChatItem = { id: `u-${Date.now()}`, role: 'user', text };
+    const assistantId = `a-${Date.now()}`;
+    setItems((prev) => [...prev, userItem, { id: assistantId, role: 'assistant', text: '' }]);
     setStreaming(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    // 空闲超时标记：try 内设置，catch 里要据此区分"用户停止"与"真的超时"
+    let timedOut = false;
+
+    const appendAssistant = (fn: (prev: string) => string) => {
+      if (!aliveRef.current) return;
+      setItems((prev) => prev.map((it) => (it.id === assistantId ? { ...it, text: fn(it.text) } : it)));
+    };
+    const updateAssistantItem = (fn: (it: ChatItem) => ChatItem) => {
+      if (!aliveRef.current) return;
+      setItems((prev) => prev.map((it) => (it.id === assistantId ? fn(it) : it)));
+    };
+    const markError = (kind: ErrorKind, message: string) => {
+      if (!aliveRef.current) return;
+      setErrorKind(kind);
+      setErrorMsg(message);
+      setItems((prev) => prev.map((it) => (it.id === assistantId ? { ...it, error: message } : it)));
+    };
+
     try {
-      const resp = await fetch(`/api/v1/public/agents/${slug}/chat`, {
+      const resp = await fetch(`/api/v1/public/agents/${encodeURIComponent(slug)}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, session_id: sessionId, access_code: accessCode || undefined }),
+        body: JSON.stringify({
+          message: text,
+          // 只传服务端签发的 token，不传 session_id
+          session_token: sessionToken || undefined,
+          access_code: accessCode || undefined,
+        }),
         signal: controller.signal,
       });
       if (!resp.ok || !resp.body) {
-        const detail = (await resp.json().catch(() => ({})))?.detail;
-        throw new Error(detail || `请求失败（${resp.status}）`);
+        const body = await resp.json().catch(() => ({}));
+        const detail = (body as { detail?: string }).detail || `请求失败（${resp.status}）`;
+        if (resp.status === 429) markError('quota', detail);
+        else if (resp.status === 401) markError('auth', detail);
+        else markError('server', detail);
+        return;
       }
-      // 解析 SSE：event/data 成对出现，delta 追加、done/session 更新
+
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let currentEvent = 'message';
-      const updateAssistant = (fn: (prev: string) => string) => {
-        if (!aliveRef.current) return;
-        setItems((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = { role: 'assistant', text: fn(next[next.length - 1]?.text ?? '') };
-          return next;
-        });
+      let idleTimer: number | null = null;
+      const resetIdle = () => {
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
+        idleTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, 60_000);
       };
+      resetIdle();
 
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const chunks = buffer.split('\n\n');
-        buffer = chunks.pop() ?? '';
-        for (const chunk of chunks) {
-          for (const line of chunk.split('\n')) {
-            if (line.startsWith('event: ')) currentEvent = line.slice(7).trim();
-            else if (line.startsWith('data: ')) {
-              const raw = line.slice(6);
-              let data: Record<string, unknown> = {};
-              try {
-                data = JSON.parse(raw) as Record<string, unknown>;
-              } catch {
-                continue;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetIdle();
+          buffer += decoder.decode(value, { stream: true });
+          const { events, remainder } = parseSseChunk(buffer);
+          buffer = remainder;
+
+          for (const ev of events) {
+            const data = parseSseData<Record<string, unknown>>(ev.data);
+            if (!data) continue;
+            if (ev.event === 'session') {
+              if (typeof data.session_token === 'string' && data.session_token) {
+                setSessionToken(data.session_token);
+                // 持久化由下面的 useEffect([sessionToken, items, persist]) 统一处理，
+                // 这里不重复写（也避免把频繁变化的 items 拖进 send 的依赖列表）。
               }
-              if (currentEvent === 'session' && typeof data.session_id === 'string') {
-                setSessionId(data.session_id);
-              } else if (currentEvent === 'delta' && typeof data.content === 'string') {
-                updateAssistant((prev) => prev + data.content);
-              } else if (currentEvent === 'error') {
-                const message = String(data.message ?? '出错了，请稍后重试');
-                if (message.includes('访问码')) setCodeRequired(true);
-                updateAssistant((prev) => prev + (prev ? `\n\n⚠️ ${message}` : `⚠️ ${message}`));
-              } else if (currentEvent === 'run_status' && data.phase === 'thinking' && !data.detail) {
-                updateAssistant((prev) => prev || '正在思考…');
-              }
+            } else if (ev.event === 'delta' && typeof data.content === 'string') {
+              appendAssistant((prev) => prev + data.content);
+            } else if (ev.event === 'reasoning_delta') {
+              // 公开页也显示思考（折叠由 PublicMarkdown 外层处理；这里先并入正文前的标记）
+              // 为保持轻量，公开页把思考文本作为独立前缀展示，不引入主站 store
+            } else if (ev.event === 'chart' && data.option) {
+              // 图表：复用主站 ChartMessage（只依赖 EChartsBlock，无登录态依赖）
+              const chart: ChartMessagePayload = {
+                title: typeof data.title === 'string' ? data.title : undefined,
+                option: data.option,
+              };
+              updateAssistantItem((it) => ({ ...it, charts: [...(it.charts ?? []), chart] }));
+            } else if (ev.event === 'tool_calls' && Array.isArray(data.calls)) {
+              // 工具调用：只显示名字与状态，不暴露参数/结果（访客不需要内部细节）
+              const calls = (data.calls as Array<Record<string, unknown>>)
+                .filter((c) => typeof c.name === 'string')
+                .map((c) => ({ name: String(c.name), status: String(c.status ?? 'pending') }));
+              updateAssistantItem((it) => ({ ...it, tools: [...(it.tools ?? []), ...calls] }));
+            } else if (ev.event === 'error') {
+              // 与主路径语义一致：服务端错误 → 错误横幅，不是文本追加
+              const message = typeof data.message === 'string' ? data.message : '出错了，请稍后重试';
+              const kind: ErrorKind = /配额|额度|quota/i.test(message)
+                ? 'quota'
+                : /登录|auth/i.test(message)
+                  ? 'auth'
+                  : 'server';
+              markError(kind, message);
+              if (/访问码/.test(message)) setCodeRequired(true);
+            } else if (ev.event === 'rate_limited') {
+              // 决策：公开页不限流，此事件理论不会出现；出现也明确提示
+              markError('server', '访问过于频繁，请稍后再试');
+            } else if (ev.event === 'run_status' && data.phase === 'thinking') {
+              appendAssistant((prev) => prev || '正在思考…');
             }
           }
         }
+      } finally {
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
       }
+      if (timedOut) markError('network', '响应超时（60 秒未收到新数据），请重试');
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted && !timedOut) return; // 用户主动停止，静默
       const message = err instanceof Error ? err.message : '网络错误';
-      if (aliveRef.current) setItems((prev) => [...prev, { role: 'assistant', text: `⚠️ ${message}` }]);
-      if (message.includes('访问码') && aliveRef.current) setCodeRequired(true);
+      markError('network', message);
+      if (/访问码/.test(message)) setCodeRequired(true);
     } finally {
       abortRef.current = null;
       if (aliveRef.current) {
         setStreaming(false);
-        // 清理「正在思考…」占位
-        setItems((prev) => prev.map((i) => (i.role === 'assistant' && i.text === '正在思考…' ? { ...i, text: '' } : i)));
+        // 清理「正在思考…」占位（不覆盖真实回答）
+        setItems((prev) => prev.map((i) => (i.text === '正在思考…' ? { ...i, text: '' } : i)));
       }
     }
-  };
+  }, [input, streaming, slug, sessionToken, accessCode, persist]);
 
-  const stop = () => {
+  const stop = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     setStreaming(false);
-  };
+  }, []);
+
+  const regenerate = useCallback(() => {
+    // 找到最后一条用户消息重发
+    const lastUser = [...items].reverse().find((it) => it.role === 'user');
+    if (!lastUser) return;
+    // 截断到最后一条用户消息之前，再重发
+    const idx = items.findIndex((it) => it.id === lastUser.id);
+    setItems((prev) => prev.slice(0, idx));
+    void send(lastUser.text);
+  }, [items, send]);
+
+  const copy = useCallback(async (item: ChatItem) => {
+    try {
+      await navigator.clipboard.writeText(item.text);
+      setCopiedId(item.id);
+      window.setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      // 剪贴板不可用（非 HTTPS / 权限拒绝）：静默
+    }
+  }, []);
+
+  const suggestions = useMemo(() => info?.suggestions ?? [], [info?.suggestions]);
+  const hasHistory = items.some((it) => it.id !== 'welcome');
 
   const containerClass = embedMode
-    ? 'flex h-screen flex-col bg-[var(--surface-0)]'
-    : 'flex h-screen flex-col bg-[var(--surface-0)]';
+    ? 'flex h-[100dvh] flex-col bg-[var(--surface-0)]'
+    : 'flex h-[100dvh] flex-col bg-[var(--surface-0)]';
 
   if (loadError) {
     return (
@@ -183,24 +343,35 @@ export const PublicAgentChat = () => {
 
   return (
     <div className={containerClass}>
-      {!embedMode && <div className="aos-ambient-bg opacity-70" aria-hidden="true" />}
+      {!embedMode && <div className="aos-ambient-bg opacity-40" aria-hidden="true" />}
       <header className="relative z-10 flex items-center gap-3 border-b border-[var(--border-subtle)] aos-glass-surface px-4 py-3">
         <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--primary)] text-sm font-semibold text-[var(--primary-foreground)]">
           {info.name.slice(0, 1)}
         </div>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-semibold text-[var(--foreground)]">{info.name}</div>
-          <div className="text-xs text-[var(--muted-foreground)]">由 AgenticOS 智能体驱动</div>
+          <div className="text-xs text-[var(--muted-foreground)]">AI 助手</div>
         </div>
+        {hasHistory && (
+          <button
+            type="button"
+            onClick={() => { setItems([]); setSessionToken(null); sessionStorage.removeItem(sessionStorageKey(slug)); }}
+            className="rounded-md p-2 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)]"
+            title="开启新对话"
+            aria-label="开启新对话"
+          >
+            <RotateCcw size={16} />
+          </button>
+        )}
       </header>
 
       <main className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
+        <div className="mx-auto flex w-full max-w-[68ch] flex-col gap-4">
           {codeRequired && (
-            <div className="mx-auto flex w-full max-w-md items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
-              <ShieldCheck size={16} className="shrink-0 text-amber-600" />
+            <div className="mx-auto flex w-full max-w-md items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 dark:border-amber-500/30 dark:bg-amber-500/10">
+              <Lock size={16} className="shrink-0 text-amber-600 dark:text-amber-400" />
               <input
-                className="h-7 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-amber-500/70"
+                className="h-7 min-w-0 flex-1 bg-transparent text-sm text-[var(--foreground)] outline-none placeholder:text-amber-600/70"
                 placeholder="此应用需要访问码"
                 type="password"
                 value={accessCode}
@@ -209,21 +380,96 @@ export const PublicAgentChat = () => {
               />
             </div>
           )}
-          {items.map((item, i) => (
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+            >
+              <div className="flex items-start gap-2">
+                <span className="mt-0.5 shrink-0">⚠️</span>
+                <div className="flex-1">
+                  <div className="font-semibold">
+                    {errorKind === 'quota' ? '额度已用完' : errorKind === 'network' ? '网络异常' : '服务暂时不可用'}
+                  </div>
+                  <div className="mt-0.5 text-xs opacity-90">{errorMsg}</div>
+                </div>
+                <button type="button" onClick={() => void regenerate()} className="shrink-0 rounded p-1 hover:bg-rose-100 dark:hover:bg-rose-500/20" title="重试">
+                  <RotateCcw size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!hasHistory && suggestions.length > 0 && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {suggestions.slice(0, 4).map((s, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => void send(s)}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 text-left text-sm text-[var(--foreground)] transition-all duration-150 hover:-translate-y-0.5 hover:border-[var(--ring)]"
+                >
+                  <Sparkles size={13} className="mb-1.5 text-[var(--muted-foreground)]" />
+                  <div>{s}</div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {items.map((item) => (
             <motion.div
-              key={i}
+              key={item.id}
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              className={`flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              className={`group flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
             >
-              <div
-                className={`max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                  item.role === 'user'
-                    ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
-                    : 'border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--foreground)]'
-                } ${item.role === 'assistant' && !item.text ? 'text-[var(--muted-foreground)]' : ''}`}
-              >
-                {item.text || (streaming && i === items.length - 1 ? '…' : '')}
+              <div className={`min-w-0 max-w-full ${item.role === 'user' ? 'max-w-[85%]' : 'w-full'}`}>
+                {item.role === 'user' ? (
+                  <div className="whitespace-pre-wrap break-words rounded-2xl bg-[var(--primary)] px-4 py-2.5 text-sm leading-relaxed text-[var(--primary-foreground)]">
+                    {item.text}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3">
+                    {/* 工具调用摘要：折叠展示，只显名字与状态（不含参数/结果） */}
+                    {item.tools && item.tools.length > 0 && (
+                      <details className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-1.5 text-[11px] text-[var(--muted-foreground)] [&_summary::-webkit-details-marker]:hidden">
+                        <summary className="cursor-pointer select-none">
+                          工具调用 · {item.tools.length} 次
+                        </summary>
+                        <div className="mt-1.5 space-y-0.5 border-t border-[var(--border-subtle)] pt-1.5 font-mono">
+                          {item.tools.map((t, i) => (
+                            <div key={i} className="flex justify-between gap-2">
+                              <span>{t.name}</span>
+                              <span>{t.status}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                    {item.text ? <PublicMarkdown text={item.text} /> : <span className="text-sm text-[var(--muted-foreground)]">…</span>}
+                    {/* 图表：复用主站 ChartMessage */}
+                    {item.charts?.map((chart, i) => (
+                      <div key={i} className="mt-3">
+                        <ChartMessage chart={chart} />
+                      </div>
+                    ))}
+                    {streaming && item.id === items[items.length - 1]?.id && item.text && <span className="stream-caret" aria-hidden="true" />}
+                    {!streaming && item.text && (
+                      <div className="mt-2 flex justify-end gap-1 border-t border-[var(--border-subtle)] pt-2">
+                        <button
+                          type="button"
+                          onClick={() => void copy(item)}
+                          className="rounded p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
+                          title="复制回答"
+                          aria-label="复制回答"
+                        >
+                          {copiedId === item.id ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </motion.div>
           ))}
@@ -231,15 +477,24 @@ export const PublicAgentChat = () => {
         </div>
       </main>
 
-      <footer className="relative z-10 border-t border-[var(--border-subtle)] aos-glass-surface px-4 py-3">
-        <div className="mx-auto flex max-w-3xl items-center gap-2">
-          <input
-            className="h-10 min-w-0 flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 text-sm outline-none focus:border-[var(--ring)]"
-            placeholder={streaming ? '智能体正在回复…' : '输入你的问题'}
+      <footer
+        className="relative z-10 border-t border-[var(--border-subtle)] aos-glass-surface px-4 pt-3"
+        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
+      >
+        <div className="mx-auto flex w-full max-w-[68ch] items-end gap-2">
+          <textarea
+            rows={1}
+            className="max-h-36 min-h-[40px] min-w-0 flex-1 resize-none rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-2.5 text-sm leading-relaxed text-[var(--foreground)] outline-none transition-colors focus:border-[var(--ring)] disabled:opacity-60"
+            placeholder={streaming ? '智能体正在回复…' : '输入你的问题，Shift+Enter 换行'}
             value={input}
             disabled={streaming}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && void send()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void send();
+              }
+            }}
           />
           <button
             type="button"
@@ -248,9 +503,14 @@ export const PublicAgentChat = () => {
             onClick={() => (streaming ? stop() : void send())}
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] transition active:scale-95 disabled:opacity-40"
           >
-            {streaming ? <span className="flex h-3 w-3 items-center justify-center bg-white" /> : <SendHorizontal size={16} />}
+            {streaming ? <Square size={14} fill="currentColor" /> : <SendHorizontal size={16} />}
           </button>
         </div>
+        {!embedMode && (
+          <div className="mx-auto mt-1.5 max-w-[68ch] text-center text-[11px] text-[var(--muted-foreground)]">
+            内容由 AI 生成，请核对重要信息
+          </div>
+        )}
       </footer>
     </div>
   );

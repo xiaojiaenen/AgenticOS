@@ -39,6 +39,7 @@ import { listSystems } from '@/services/integrationService';
 import { AgentFormDialog } from './AgentFormDialog';
 import { modeLabel } from './agentHelpers';
 import { toastError } from '../../lib/errors';
+import { usePermission } from '../../hooks/usePermission';
 
 // ---------------------------------------------------------------------------
 // 主页面
@@ -46,6 +47,9 @@ import { toastError } from '../../lib/errors';
 
 export const AgentManagement = () => {
   const queryClient = useQueryClient();
+  // 用户下拉仅用于「分配可见用户」，需要用户查询权限点 user:view。
+  // 页面门槛 agent:manage 并不同时授予 user:view，无条件请求只会吃到 403。
+  const { can: canPerm } = usePermission();
   const [formOpen, setFormOpen] = React.useState(false);
   const [editingProfile, setEditingProfile] = React.useState<AgentProfile | null>(null);
   const [deletingProfile, setDeletingProfile] = React.useState<AgentProfile | null>(null);
@@ -60,6 +64,8 @@ export const AgentManagement = () => {
     queryKey: ['admin', 'users', 'all'],
     queryFn: () => listUsers({ offset: 0, limit: 100 }),
     select: (data) => data.items.filter((user) => user.is_active),
+    // 没有 user:view 就不发请求：避免运营角色进入本页时静默 403
+    enabled: canPerm('user:view'),
   });
 
   const systemsQuery = useQuery({
@@ -113,7 +119,7 @@ export const AgentManagement = () => {
               <div className="flex items-center gap-2">
                 <p className="truncate text-sm font-semibold text-[var(--foreground)]">{profile.name}</p>
                 {profile.is_builtin && (
-                  <span className="rounded-full border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-800">
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--foreground)]">
                     内置
                   </span>
                 )}
@@ -217,7 +223,7 @@ export const AgentManagement = () => {
               >
                 {profile.listed ? '上架' : '未上架'}
               </span>
-              <span className="inline-flex items-center rounded-full border border-zinc-200 bg-zinc-100 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-800">
+              <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--foreground)]">
                 {profile.audience_mode === 'selected'
                   ? `指定用户 ${profile.audience_users.length}`
                   : '全体用户'}

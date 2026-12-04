@@ -151,7 +151,7 @@ export const AgentToolPolicyPanel: React.FC = () => {
       <AdminPageHeader
         kicker="智能体与能力"
         title="能力限制"
-        description="标记为受限的工具与 Skill 只对管理员拥有的智能体与平台内置可用。普通用户自建的智能体既看不到它们，也勾不上。"
+        description="受限能力跟着智能体走：管理员/平台内置的智能体可以用全部工具与 Skill；普通用户自建的智能体看不到受限项，也勾不上。普通用户使用管理员发布的智能体时，仍能用其中配置的能力。"
       />
 
       {error ? <ErrorBanner message="限制策略加载失败，请刷新重试" /> : null}

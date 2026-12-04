@@ -97,7 +97,7 @@ export function KnowledgeGraph({ kbId }: { kbId: number }) {
               cx={node.x}
               cy={node.y}
               r={node.authority === 'L3' ? 20 : node.authority === 'L2' ? 16 : 12}
-              fill={node.authority === 'L3' ? '#4f46e5' : node.authority === 'L2' ? '#8b5cf6' : '#a1a1aa'}
+              fill={node.authority === 'L3' ? '#0f766e' : node.authority === 'L2' ? '#14b8a6' : '#a1a1aa'}
               opacity={0.85}
             />
             <text x={node.x} y={node.y + 30} textAnchor="middle" fill="#52525b" fontSize={10}>
@@ -110,7 +110,7 @@ export function KnowledgeGraph({ kbId }: { kbId: number }) {
       </svg>
       <div className="mt-4 flex gap-4 text-xs font-medium text-[var(--muted-foreground)]">
         <span className="flex items-center gap-1"><span className="h-3 w-3 rounded-full bg-zinc-900" /> L3 锁定</span>
-        <span className="flex items-center gap-1"><span className="h-3 w-3 rounded-full bg-violet-500" /> L2 已审核</span>
+        <span className="flex items-center gap-1"><span className="h-3 w-3 rounded-full bg-teal-500" /> L2 已审核</span>
         <span className="flex items-center gap-1"><span className="h-3 w-3 rounded-full bg-zinc-400" /> L1 自动</span>
       </div>
     </div>

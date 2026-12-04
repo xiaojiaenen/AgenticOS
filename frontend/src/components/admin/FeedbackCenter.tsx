@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { MessageSquare, RefreshCw, Trash2 } from 'lucide-react';
 import { AdminPageHeader, AdminPanel, ErrorBanner, KpiPill } from './shared';
 import { DataTable } from './data-table';
+import { Pagination } from './Pagination';
 import { Button } from '../shadcn/button';
 import { Input } from '../shadcn/input';
 import {
@@ -144,7 +145,7 @@ export function FeedbackCenter() {
   const columns = React.useMemo<ColumnDef<FeedbackIssue>[]>(() => [
     { accessorKey: 'id', header: '#', cell: (c) => <span className="text-[var(--muted-foreground)]">{c.getValue() as number}</span> },
     { accessorKey: 'title', header: '标题', cell: (c) => (
-      <button type="button" onClick={() => setManageId(c.row.original.id)} className="flex items-center gap-1.5 text-left font-medium text-[var(--foreground)] hover:text-zinc-600">
+      <button type="button" onClick={() => setManageId(c.row.original.id)} className="flex items-center gap-1.5 text-left font-medium text-[var(--foreground)] hover:text-[var(--foreground)]">
         <span>{TYPE_META[c.row.original.type].emoji}</span><span className="line-clamp-1">{c.getValue() as string}</span>
       </button>
     ) },
@@ -192,11 +193,13 @@ export function FeedbackCenter() {
           emptyState={<div className="flex flex-col items-center gap-2 py-12 text-center"><MessageSquare size={28} className="text-[var(--muted-foreground)]" /><p className="text-sm text-[var(--muted-foreground)]">暂无反馈</p></div>}
         />
         {(list.data?.total ?? 0) > 20 && (
-          <div className="flex items-center justify-center gap-2 border-t border-[var(--border-subtle)] p-3 text-xs">
-            <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</Button>
-            <span className="text-[var(--muted-foreground)]">{page} / {Math.ceil((list.data?.total ?? 0) / 20)}</span>
-            <Button variant="outline" size="sm" disabled={page >= Math.ceil((list.data?.total ?? 0) / 20)} onClick={() => setPage((p) => p + 1)}>下一页</Button>
-          </div>
+          <Pagination
+            currentPage={page}
+            totalPages={Math.max(1, Math.ceil((list.data?.total ?? 0) / 20))}
+            onPageChange={setPage}
+            totalLabel={`共 ${list.data?.total ?? 0} 条`}
+            dense
+          />
         )}
       </AdminPanel>
       <ManageDialog issueId={manageId} onClose={() => setManageId(null)} />

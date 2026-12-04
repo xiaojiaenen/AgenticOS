@@ -9,6 +9,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/shadcn/button';
 import { Input } from '@/components/shadcn/input';
 import { Skeleton } from '@/components/shadcn/skeleton';
+import { Pagination } from '@/components/admin/Pagination';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -179,27 +180,15 @@ export function AuditLogTab() {
       </div>
 
       {total > PAGE_SIZE && (
-        <div className="flex items-center justify-between">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page === 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-          >
-            上一页
-          </Button>
-          <span className="text-xs text-[var(--muted-foreground)]">
-            第 {page + 1} / {maxPage + 1} 页
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page >= maxPage}
-            onClick={() => setPage((p) => Math.min(maxPage, p + 1))}
-          >
-            下一页
-          </Button>
-        </div>
+        // 统一分页组件（§5.5）：此前这里是手写的上一页/下一页，
+        // 与其余面板的 <Pagination> 视觉与键盘行为不一致
+        // （缺页码跳转、缺 aria-current、缺 focus ring）。
+        <Pagination
+          currentPage={page + 1}
+          totalPages={maxPage + 1}
+          onPageChange={(p) => setPage(p - 1)}
+          totalLabel={`共 ${total} 条`}
+        />
       )}
 
       <AlertDialog open={purging} onOpenChange={setPurging}>

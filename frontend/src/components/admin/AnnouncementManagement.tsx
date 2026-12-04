@@ -41,8 +41,11 @@ import {
   type AnnouncementFormValues,
 } from './announcementHelpers';
 import { toastError } from '../../lib/errors';
+import { usePermission } from '../../hooks/usePermission';
 
 export const AnnouncementManagement = () => {
+  // 写操作按细粒度权限点隐藏（体验层；后端 require_perm 才是真正门禁）
+  const { can } = usePermission();
   const queryClient = useQueryClient();
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -165,19 +168,21 @@ export const AnnouncementManagement = () => {
             <KpiPill label="总公告数" value={stats.total} />
             <KpiPill label="已发布" value={stats.published} />
             <KpiPill label="当前生效" value={stats.activeNow} />
-            <Button
-              variant="outline"
-              size="sm"
-              className="gap-1.5"
-              onClick={() => {
-                form.setValue('content_format', formValues.content_format);
-                form.setValue('theme', formValues.theme);
-                setAiDialogOpen(true);
-              }}
-            >
-              <Wand2 size={14} />
-              AI 生成
-            </Button>
+            {can('announcement:edit') && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => {
+                  form.setValue('content_format', formValues.content_format);
+                  form.setValue('theme', formValues.theme);
+                  setAiDialogOpen(true);
+                }}
+              >
+                <Wand2 size={14} />
+                AI 生成
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -192,10 +197,12 @@ export const AnnouncementManagement = () => {
               )}
               刷新
             </Button>
-            <Button size="sm" className="gap-1.5" onClick={handleCreateNew}>
-              <Plus size={14} />
-              新建公告
-            </Button>
+            {can('announcement:create') && (
+              <Button size="sm" className="gap-1.5" onClick={handleCreateNew}>
+                <Plus size={14} />
+                新建公告
+              </Button>
+            )}
           </>
         }
       />
@@ -238,6 +245,8 @@ export const AnnouncementManagement = () => {
             isSaving={saveMutation.isPending}
             onSubmit={(values) => void saveMutation.mutateAsync(values)}
             onDeleteClick={() => setDeleteConfirmOpen(true)}
+            canEdit={can('announcement:edit') || can('announcement:create')}
+            canDelete={can('announcement:delete')}
           />
 
           {/* Live Preview */}

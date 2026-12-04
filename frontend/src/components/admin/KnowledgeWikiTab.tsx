@@ -49,11 +49,11 @@ export function KnowledgeWikiTab({
             <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs font-medium text-[var(--muted-foreground)]">
               {selectedPage.page_type}
             </span>
-            <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700">
+            <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
               {selectedPage.authority_level}
             </span>
           </div>
-          <pre className="whitespace-pre-wrap rounded-lg border border-zinc-100 bg-[var(--surface-2)] p-4 font-mono text-sm leading-relaxed text-zinc-700">
+          <pre className="whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4 font-mono text-sm leading-relaxed text-[var(--foreground)]">
             {selectedPage.content}
           </pre>
           {selectedPage.sources.length > 0 && (
@@ -80,7 +80,7 @@ export function KnowledgeWikiTab({
         <button
           key={wikiPage.id}
           onClick={() => onSelectPage(wikiPage)}
-          className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 text-left shadow-sm transition hover:border-zinc-300 hover:bg-[var(--surface-2)]"
+          className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-3 text-left shadow-sm transition hover:border-[var(--border-subtle)] hover:bg-[var(--surface-2)]"
         >
           <div className="flex items-center gap-3">
             <BookOpen className="h-4 w-4 text-[var(--muted-foreground)]" />

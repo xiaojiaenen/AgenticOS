@@ -30,6 +30,7 @@ import {
 import { cn } from '@/lib/utils';
 import {
   CredentialField,
+  CredentialTemplate,
   IntegrationSystem,
   createSystem,
   updateSystem,
@@ -66,6 +67,7 @@ export function SystemModal({
       description: '',
       auth_type: 'api_key',
       published: true,
+      visibility: 'public',
       oauth_client_id: '',
       oauth_client_secret: '',
       oauth_auth_url: '',
@@ -99,6 +101,7 @@ export function SystemModal({
         description: editingSystem?.description ?? '',
         auth_type: editingSystem?.auth_type ?? 'api_key',
         published: editingSystem?.published ?? true,
+        visibility: editingSystem?.visibility ?? 'public',
         oauth_client_id: '',
         oauth_client_secret: '',
         oauth_auth_url: editingSystem?.oauth_auth_url ?? '',
@@ -117,9 +120,7 @@ export function SystemModal({
         login_inject_mode: editingSystem?.login_inject_mode ?? 'bearer',
         login_inject_header_name: editingSystem?.login_inject_header_name ?? '',
         credential_fields: editingSystem
-          ? Object.values(
-              (editingSystem.credential_template as { fields?: CredentialField[] }).fields ?? {},
-            ).map((f: CredentialField) => ({
+          ? (editingSystem.credential_template?.fields ?? []).map((f: CredentialField) => ({
               key: f.key ?? '',
               label: f.label ?? '',
               type: f.type ?? 'text',
@@ -160,7 +161,7 @@ export function SystemModal({
 
   const saveMutation = useMutation({
     mutationFn: async (values: SystemFormValues) => {
-      const credential_template = { fields: values.credential_fields } as unknown as Record<string, CredentialField>;
+      const credential_template: CredentialTemplate = { fields: values.credential_fields };
       const payload = {
         name: values.name.trim(),
         description: values.description,
@@ -185,6 +186,7 @@ export function SystemModal({
         login_inject_mode: values.login_inject_mode || undefined,
         login_inject_header_name: values.login_inject_header_name || undefined,
         published: values.published,
+        visibility: values.visibility,
         headers: editingSystem?.headers ?? {},
         advanced_auth: advancedAuth,
         default_credential_data: defaultCreds,
@@ -231,9 +233,9 @@ export function SystemModal({
                 className={cn(
                   'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-all',
                   i === step
-                    ? 'bg-zinc-200 text-zinc-800'
+                    ? 'bg-zinc-200 text-[var(--foreground)]'
                     : i < step
-                      ? 'text-[var(--muted-foreground)] hover:bg-zinc-100'
+                      ? 'text-[var(--muted-foreground)] hover:bg-[var(--surface-2)]'
                       : 'text-[var(--muted-foreground)]',
                 )}
               >
@@ -256,7 +258,15 @@ export function SystemModal({
         </div>
 
         <form
-          onSubmit={form.handleSubmit((values) => void saveMutation.mutateAsync(values))}
+          // 只在最后一步（高级设置）才允许提交：前两步输入框按回车会触发
+          // form 的 onSubmit，导致「第二步点下一步/按回车就直接更新」。
+          onSubmit={(e) => {
+            if (step < 2) {
+              e.preventDefault();
+              return;
+            }
+            void form.handleSubmit((values) => void saveMutation.mutateAsync(values))(e);
+          }}
           className="flex min-h-0 flex-1 flex-col"
         >
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-1 py-2">
@@ -291,13 +301,29 @@ export function SystemModal({
                     className="w-full resize-y rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-sm text-[var(--foreground)] outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/25"
                   />
                 </div>
-                <label className="flex items-center gap-2.5 text-sm font-medium text-zinc-700">
+                <label className="flex items-center gap-2.5 text-sm font-medium text-[var(--foreground)]">
                   <Checkbox
                     checked={form.watch('published')}
                     onCheckedChange={(checked) => form.setValue('published', checked === true)}
                   />
                   发布（用户可见）
                 </label>
+                <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] p-3">
+                  <Label className="text-xs">可见范围</Label>
+                  <Select
+                    value={form.watch('visibility')}
+                    onValueChange={(v) => form.setValue('visibility', v as 'public' | 'private', { shouldDirty: true })}
+                  >
+                    <SelectTrigger className="h-9 text-sm"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="public">公开 — 有后台集成权限的人都可见（绑定智能体后普通用户可见）</SelectItem>
+                      <SelectItem value="private">私有 — 只有我（创建者）可见</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                    两种范围都需要绑定到智能体，才会在用户侧集成市场出现。
+                  </p>
+                </div>
               </>
             )}
 
@@ -316,8 +342,8 @@ export function SystemModal({
                           className={cn(
                             'flex flex-col items-center gap-1.5 rounded-lg border-2 px-3 py-3 text-center transition-all',
                             authType === t.value
-                              ? 'border-zinc-900 bg-zinc-100 text-zinc-800 shadow-sm'
-                              : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:border-zinc-300',
+                              ? 'border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--foreground)] shadow-sm'
+                              : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] hover:border-[var(--border-subtle)]',
                           )}
                         >
                           <Icon size={18} className={authType === t.value ? 'text-[var(--muted-foreground)]' : 'text-[var(--muted-foreground)]'} />
@@ -329,7 +355,7 @@ export function SystemModal({
                 </div>
 
                 {authType === 'oauth2' && (
-                  <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-100/50 p-4">
+                  <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/50 p-4">
                     <p className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">OAuth 2.0 配置</p>
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       <div className="space-y-1.5">
@@ -364,8 +390,8 @@ export function SystemModal({
 
                 {authType === 'jwt_login' && (
                   <>
-                    <div className="space-y-3 rounded-lg border border-violet-100 bg-violet-50/50 p-4">
-                      <p className="text-xs font-semibold uppercase tracking-wider text-violet-500">登录端点</p>
+                    <div className="space-y-3 rounded-lg border border-teal-100 bg-teal-50/50 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-teal-500">登录端点</p>
                       <div className="space-y-1.5">
                         <Label>登录地址</Label>
                         <Input className="font-mono text-sm" {...form.register('jwt_login_url')} />
@@ -389,8 +415,8 @@ export function SystemModal({
                         />
                       </div>
                     </div>
-                    <div className="space-y-3 rounded-lg border border-violet-100 bg-violet-50/50 p-4">
-                      <p className="text-xs font-semibold uppercase tracking-wider text-violet-500">
+                    <div className="space-y-3 rounded-lg border border-teal-100 bg-teal-50/50 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-teal-500">
                         Token 解析与注入
                       </p>
                       <div>
@@ -400,7 +426,7 @@ export function SystemModal({
                             type="button"
                             variant="ghost"
                             size="xs"
-                            className="gap-1 text-zinc-700"
+                            className="gap-1 text-[var(--foreground)]"
                             onClick={() => writeJwtPairs([...jwtPairs, { key: '', value: '' }])}
                           >
                             <Plus size={13} />
@@ -590,8 +616,8 @@ export function SystemModal({
                 </div>
 
                 {/* 默认凭据 */}
-                <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-100/30 p-4">
-                  <p className="text-sm font-semibold text-zinc-700">默认凭据（可选）</p>
+                <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/30 p-4">
+                  <p className="text-sm font-semibold text-[var(--foreground)]">默认凭据（可选）</p>
                   <p className="text-xs font-medium text-[var(--muted-foreground)]">
                     管理员设置默认凭据后，普通用户无需配置即可直接使用该集成。用户只能看到「已就绪」状态，无法查看具体凭据值。
                   </p>
@@ -623,7 +649,12 @@ export function SystemModal({
             )}
 
             {step === 2 && (
-              <AdvancedAuthPanel aa={advancedAuth} onChange={setAdvancedAuth} />
+              <>
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  高级设置用于配置请求签名、加密与响应解密；无需这些能力可直接保存。
+                </p>
+                <AdvancedAuthPanel aa={advancedAuth} onChange={setAdvancedAuth} />
+              </>
             )}
           </div>
 

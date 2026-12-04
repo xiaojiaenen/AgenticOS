@@ -170,6 +170,7 @@ export function UserAnalytics() {
         <DataTable
           columns={columns}
           data={q.data?.items ?? []}
+          pageSize={20}
           isLoading={q.isLoading}
           emptyState={<div className="flex flex-col items-center gap-2 py-12 text-center"><Users size={28} className="text-[var(--muted-foreground)]" /><p className="text-sm text-[var(--muted-foreground)]">暂无用户数据</p></div>}
         />

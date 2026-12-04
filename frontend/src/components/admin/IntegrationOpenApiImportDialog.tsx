@@ -66,7 +66,7 @@ export function OpenApiImportDialog({
           </Button>
 
           {preview && (
-            <div className="space-y-2 rounded-lg border border-zinc-200 bg-zinc-100/50 p-4">
+            <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/50 p-4">
               <p className="font-semibold text-[var(--foreground)]">{preview.system_name}</p>
               <p className="text-sm font-medium text-[var(--muted-foreground)]">{preview.system_description}</p>
               <div className="flex flex-wrap items-center gap-4 text-xs font-medium text-[var(--muted-foreground)]">
@@ -75,7 +75,7 @@ export function OpenApiImportDialog({
                 </span>
                 <span>鉴权: {preview.auth_type}</span>
               </div>
-              <p className="text-sm font-semibold text-zinc-700">
+              <p className="text-sm font-semibold text-[var(--foreground)]">
                 {preview.apis.length} 个接口将被导入:
               </p>
               <div className="max-h-[200px] space-y-1 overflow-y-auto">

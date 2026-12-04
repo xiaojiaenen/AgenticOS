@@ -154,7 +154,7 @@ export function AiGenerateDialog({
                       onClick={() => form.setValue('theme', theme)}
                       className={cn(
                         'rounded-lg border p-2 text-center transition-all',
-                        active ? 'border-zinc-900 bg-zinc-100/80 shadow-sm' : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:shadow-sm',
+                        active ? 'border-[var(--border-medium)] bg-[var(--surface-2)] shadow-sm' : 'border-[var(--border-subtle)] bg-[var(--surface-1)] hover:shadow-sm',
                       )}
                     >
                       <div className="h-8 rounded-lg" style={{ background: meta.chipGradient }} />

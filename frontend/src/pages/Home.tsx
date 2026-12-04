@@ -6,25 +6,25 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bot,
-  Calculator,
   Cpu,
-  Database,
   Globe,
-  Layout,
   Mail,
-  Map,
   Paperclip,
   Plus,
   Presentation,
+  RefreshCcw,
   Search,
-  Send,
-  ShieldCheck,
   Table2,
 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { AgentSelector } from '../components/ui/AgentSelector';
+import { ApprovalPolicySelector } from '../components/ui/ApprovalPolicySelector';
 import { ArtifactMiniPreview, type MiniPreviewKind } from '../components/ui/ArtifactMiniPreview';
 import { InlineSpinner } from '../components/ui/Skeletons';
 import { getStoredUser } from '../services/authService';
+import { isAdmin } from '../services/authTokenStore';
+import { listGallery } from '../services/websiteService';
+import { useLazyCount } from '../lib/useLazyCount';
 import { AgentProfile, getMyAgents } from '../services/agentProfileService';
 import { cn } from '../lib/utils';
 
@@ -32,7 +32,7 @@ const QUICK_STARTS = [
   { text: '根据 Q4 华东区销售数据，设计一份 10 页商务风季度复盘 PPT', label: 'Q4 季度复盘 PPT', tag: 'SVG', mode: 'ppt', icon: Presentation, color: '#EA580C' },
   { text: '为 AI 硬件新品设计一个极简官网落地页，包含预约表单', label: '产品发布落地页', tag: 'React', mode: 'website', icon: Globe, color: '#0284C7' },
   { text: '清洗上传的营收明细表，按大区汇总同比增速并生成 Excel', label: '营收数据报表', tag: 'Excel', mode: 'general', icon: Table2, color: '#059669' },
-  { text: '检索本周核心客户的未读邮件并起草回复建议', label: '重要邮件汇总', tag: 'IMAP', mode: 'general', icon: Mail, color: '#7C3AED' },
+  { text: '检索本周核心客户的未读邮件并起草回复建议', label: '重要邮件汇总', tag: 'IMAP', mode: 'general', icon: Mail, color: '#0D9488' },
 ] as const;
 
 const WORKFLOW_CARDS = [
@@ -89,8 +89,15 @@ interface ShowcaseArtifact {
   title: string;
   meta: string;
   slug: string;
-  mode: string;
-  prompt: string;
+  /** 演示卡：点击带入对话 */
+  mode?: string;
+  prompt?: string;
+  /** 真实已发布作品：点击直接打开短链/部署地址 */
+  href?: string;
+  /** 真实封面（PPT 首屏 SVG / 网站截图），有则覆盖在占位图上 */
+  coverUrl?: string;
+  /** 访问量（真实作品展示用；演示卡没有） */
+  views?: number;
 }
 
 const SHOWCASE_ARTIFACTS: ShowcaseArtifact[] = [
@@ -100,22 +107,43 @@ const SHOWCASE_ARTIFACTS: ShowcaseArtifact[] = [
   { id: 'g4', type: 'report', filterKey: 'report', title: '供应链风险知识图谱分析', meta: 'LlamaIndex · 38 节点', slug: '/app/risk-kg', mode: 'general', prompt: '基于企业知识库生成供应链风险分析报告与关键关系图谱' },
 ];
 
-const SCENARIO_TEMPLATES = [
-  { title: '产品路线图评审', desc: '16:9 甘特图与里程碑卡片', mode: 'ppt', prompt: '制作一份产品路线图与里程碑评审 PPT', icon: Map, tone: 'aos-tone-amber' },
-  { title: 'SaaS 定价对比页', desc: '月付/年付切换与响应式布局', mode: 'website', prompt: '生成一个高转化 SaaS 定价与对比页面', icon: Layout, tone: 'aos-tone-sky' },
-  { title: '预算偏差分析表', desc: '自动生成同比、环比与达成公式', mode: 'general', prompt: '生成季度预算执行偏差分析 Excel 表', icon: Calculator, tone: 'aos-tone-emerald' },
-  { title: '项目风险周报邮件', desc: '自动提炼阻塞项，发送前人工确认', mode: 'general', prompt: '总结本周项目风险并起草给管理层的周报邮件', icon: Send, tone: 'aos-tone-violet' },
-] as const;
+/** 卡片预览：通用矢量占位 + 真实封面（PPT 首屏 SVG / 网站截图）淡入覆盖 */
+const CardPreview: React.FC<{ kind: MiniPreviewKind; coverUrl?: string; aspect: string }> = ({
+  kind,
+  coverUrl,
+  aspect,
+}) => {
+  const [loaded, setLoaded] = React.useState(false);
+  return (
+    <div className={cn('relative w-full overflow-hidden rounded-xl border border-[var(--border-subtle)]', aspect)}>
+      <ArtifactMiniPreview kind={kind} />
+      {coverUrl && (
+        <img
+          src={coverUrl}
+          alt=""
+          loading="lazy"
+          onLoad={() => setLoaded(true)}
+          className={cn(
+            'absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-300',
+            loaded ? 'opacity-100' : 'opacity-0',
+          )}
+        />
+      )}
+    </div>
+  );
+};
 
 export const Home = () => {
   const [inputValue, setInputValue] = useState('');
+  // 首页执行策略：与对话页共用三档口径，随首条消息带到 /chat。
+  // 默认 auto（只读自动放行），管理员可切到 full。
+  const [approvalMode, setApprovalMode] = useState<'ask' | 'auto' | 'full'>('auto');
   const [agentProfiles, setAgentProfiles] = useState<AgentProfile[]>([]);
   const [agentsState, setAgentsState] = useState<'idle' | 'loading' | 'error'>('idle');
   const [selectedAgentProfileId, setSelectedAgentProfileId] = useState<number | null>(null);
   const [wfFilter, setWfFilter] = useState<string>('all');
   const [galFilter, setGalFilter] = useState<string>('all');
   const [galSearch, setGalSearch] = useState<string>('');
-  const [ragEnabled, setRagEnabled] = useState<boolean>(true);
   const [showBottomBar, setShowBottomBar] = useState(false);
 
   const navigate = useNavigate();
@@ -125,6 +153,17 @@ export const Home = () => {
 
   const [user] = useState(() => getStoredUser());
   const isLoggedIn = Boolean(user);
+  const platformAdmin = isAdmin();
+
+  // 真实作品：首页「作品库」区优先展示已发布作品（点开即看短链）；
+  // 没有作品（或未登录/接口失败）时回退到内置演示卡。
+  // 与 /gallery 共用 queryKey，审批/发布后两处缓存一起失效。
+  const galleryQuery = useQuery({
+    queryKey: ['gallery'],
+    queryFn: listGallery,
+    enabled: isLoggedIn,
+    staleTime: 30_000,
+  });
   const selectedAgent = agentProfiles.find((a) => a.id === selectedAgentProfileId) || null;
   const hasAppliedDefaultRef = useRef(false);
 
@@ -170,11 +209,16 @@ export const Home = () => {
       navigate('/login', { state: { from: trimmed } });
       return;
     }
+    const targetMode = modeOverride || selectedAgent?.response_mode || 'general';
+    const targetProfileId = modeOverride
+      ? agentProfiles.find((a) => a.response_mode === modeOverride)?.id ?? null
+      : selectedAgentProfileId;
     navigate('/chat', {
       state: {
         initialMessage: trimmed,
-        mode: modeOverride || selectedAgent?.response_mode || 'general',
-        agentProfileId: selectedAgentProfileId,
+        mode: targetMode,
+        agentProfileId: targetProfileId,
+        approvalMode: platformAdmin ? approvalMode : approvalMode === 'full' ? 'auto' : approvalMode,
       },
     });
   };
@@ -190,17 +234,64 @@ export const Home = () => {
     }
   };
 
+  // 精选卡片必须跟着权限走：agentProfiles 是后端按 audience/visibility 过滤后的
+  // 可用智能体（如网站工程师仅管理员可用），硬编码卡片会让无权用户看到点不动的入口。
+  const availableModes = new Set(agentProfiles.map((a) => a.response_mode));
+  const visibleWorkflows = WORKFLOW_CARDS.filter((w) => availableModes.has(w.mode));
   const filteredWorkflows =
-    wfFilter === 'all' ? WORKFLOW_CARDS : WORKFLOW_CARDS.filter((w) => w.category === wfFilter);
+    wfFilter === 'all' ? visibleWorkflows : visibleWorkflows.filter((w) => w.category === wfFilter);
+
+  const realArtifacts = useMemo<ShowcaseArtifact[]>(() => {
+    return (galleryQuery.data ?? []).map((item) => {
+      const itemType = item.item_type ?? 'website';
+      const filterKey: ShowcaseArtifact['filterKey'] =
+        itemType === 'ppt' ? 'ppt'
+          : itemType === 'website' ? 'website'
+            : itemType === 'sheet' ? 'office'
+              : 'report';
+      const type: MiniPreviewKind =
+        itemType === 'ppt' ? 'ppt'
+          : itemType === 'website' ? 'website'
+            : itemType === 'sheet' ? 'office'
+              : 'report';
+      // 私密站点必须用带令牌的 access_url —— 直接用 deploy_url（/sites/...）
+      // 会被后端 403「缺少访问令牌」（用户从首页点卡片实测踩到）。
+      const openUrl =
+        item.visibility === 'private' && item.access_url
+          ? item.access_url
+          : item.short_url ?? item.deploy_url ?? undefined;
+      return {
+        id: `gallery-${item.id}`,
+        type,
+        filterKey,
+        title: item.title?.trim() || item.project_slug,
+        meta: item.kind_label || item.stack || (itemType === 'website' ? '网站' : '已发布作品'),
+        slug: item.short_url || (item.visibility === 'private' ? '私密访问' : '已发布'),
+        href: openUrl,
+        coverUrl: item.cover_url ?? undefined,
+        views: item.view_count ?? 0,
+      };
+    });
+  }, [galleryQuery.data]);
 
   const filteredArtifacts = useMemo(() => {
     const q = galSearch.trim().toLowerCase();
-    return SHOWCASE_ARTIFACTS.filter(
+    // 有真实作品就展示真实作品；没有才回退演示卡（避免新部署环境一片空白）
+    const source = realArtifacts.length > 0 ? realArtifacts : SHOWCASE_ARTIFACTS;
+    return source.filter(
       (item) =>
         (galFilter === 'all' || item.filterKey === galFilter) &&
         (!q || item.title.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q)),
     );
-  }, [galFilter, galSearch]);
+  }, [galFilter, galSearch, realArtifacts]);
+
+  // 瀑布流懒加载：一次只渲染 12 张，滚到底自动追加（筛选/搜索变化时重置）
+  const { visibleCount, sentinelRef } = useLazyCount(
+    filteredArtifacts.length,
+    12,
+    `${galFilter}|${galSearch}`,
+  );
+  const shownArtifacts = filteredArtifacts.slice(0, visibleCount);
 
   return (
     <motion.div
@@ -215,22 +306,16 @@ export const Home = () => {
             {/* Hero 区 + 原型同款动态 SVG 星环 */}
             <section className="relative flex flex-col items-center pb-7 pt-5 text-center sm:pt-9">
               <svg
-                className="pointer-events-none absolute -top-2 left-1/2 h-[120px] w-[480px] max-w-full -translate-x-1/2 opacity-90"
+                className="pointer-events-none absolute -top-2 left-1/2 h-[120px] w-[480px] max-w-full -translate-x-1/2 opacity-90 motion-reduce:[&_animate]:hidden"
                 viewBox="0 0 480 120"
                 fill="none"
                 aria-hidden="true"
               >
                 <ellipse cx="240" cy="64" rx="210" ry="38" stroke="#EA580C" strokeOpacity="0.32" strokeWidth="1.2" className="aos-svg-flow" />
                 <ellipse cx="240" cy="64" rx="150" ry="26" stroke="#0284C7" strokeOpacity="0.28" strokeWidth="1.2" strokeDasharray="3 6" />
-                <circle cx="56" cy="52" r="3.4" fill="#EA580C" fillOpacity="0.75">
-                  <animate attributeName="cy" values="52;46;52" dur="4s" repeatCount="indefinite" />
-                </circle>
-                <circle cx="424" cy="56" r="3.8" fill="#0284C7" fillOpacity="0.7">
-                  <animate attributeName="cy" values="56;62;56" dur="4.6s" repeatCount="indefinite" />
-                </circle>
-                <circle cx="385" cy="24" r="2.6" fill="#7C3AED" fillOpacity="0.7">
-                  <animate attributeName="opacity" values="0.25;0.95;0.25" dur="3.2s" repeatCount="indefinite" />
-                </circle>
+                <circle cx="56" cy="52" r="3.4" fill="#EA580C" fillOpacity="0.75" />
+                <circle cx="424" cy="56" r="3.8" fill="#0284C7" fillOpacity="0.7" />
+                <circle cx="385" cy="24" r="2.6" fill="#0D9488" fillOpacity="0.7" />
               </svg>
 
               <motion.h1
@@ -297,6 +382,7 @@ export const Home = () => {
                           selectedId={selectedAgentProfileId}
                           onSelect={(agent) => setSelectedAgentProfileId(agent.id)}
                           variant="full"
+                          placement="bottom"
                         />
                       ) : (
                         <InlineSpinner label="加载智能体…" />
@@ -308,25 +394,19 @@ export const Home = () => {
                       </button>
                     )}
 
-                    <span className="aos-pill-btn hidden sm:inline-flex">
-                      <ShieldCheck size={14} style={{ color: '#059669' }} />
-                      <span>审批: 询问</span>
-                    </span>
+                    <div className="hidden sm:block">
+                      <ApprovalPolicySelector
+                        value={approvalMode}
+                        onChange={setApprovalMode}
+                        isAdmin={platformAdmin}
+                        placement="bottom"
+                      />
+                    </div>
 
-                    {/* 模型胶囊：与原型一致展示当前模型名（实际模型由管理后台配置） */}
-                    <span className="aos-pill-btn hidden sm:inline-flex">
-                      <Cpu size={14} style={{ color: '#7C3AED' }} />
+                    <span className="aos-glass-surface hidden items-center gap-1.5 rounded-full px-3 py-1.5 text-xs text-[var(--muted-foreground)] sm:inline-flex">
+                      <Cpu size={14} style={{ color: '#0D9488' }} />
                       <span>默认模型</span>
                     </span>
-
-                    <button
-                      type="button"
-                      onClick={() => setRagEnabled((v) => !v)}
-                      className={cn('aos-pill-btn', ragEnabled && 'active')}
-                    >
-                      <Database size={14} />
-                      <span>知识库</span>
-                    </button>
                   </div>
 
                   <button
@@ -342,8 +422,10 @@ export const Home = () => {
                 </div>
               </motion.div>
 
-              {/* 试一试快捷芯片 */}
-              <div className="relative z-10 mt-4 flex max-w-[820px] flex-wrap items-center justify-center gap-2">
+              {/* 试一试快捷芯片 —— 不设 z-index：composer 卡片（z-10）里的
+                  智能体下拉要能盖过这一行，两者同 z-index 时会按 DOM 顺序
+                  让后面的芯片压住菜单（实测下拉顶部被遮）。 */}
+              <div className="relative mt-4 flex max-w-[820px] flex-wrap items-center justify-center gap-2">
                 <span className="mr-1 text-xs text-[var(--muted-foreground)]">试一试</span>
                 {QUICK_STARTS.map((item) => (
                   <button
@@ -387,7 +469,7 @@ export const Home = () => {
                   onClick={() => navigate('/agents')}
                   className="inline-flex items-center gap-1 border-0 bg-transparent text-xs font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
                 >
-                  <span>全部 5 个内置智能体</span>
+                  <span>全部 {agentProfiles.length} 个可用智能体</span>
                   <ArrowRight size={14} />
                 </button>
               </div>
@@ -415,7 +497,7 @@ export const Home = () => {
                         <div className="text-[15px] font-semibold leading-snug text-white">{w.title}</div>
                         <div className="mt-0.5 line-clamp-1 text-[11.5px] text-white/75">{w.desc}</div>
                       </div>
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-[#141416] shadow-md transition-transform duration-200 group-hover:scale-110">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--surface-1)] text-[#141416] shadow-md transition-transform duration-200 group-hover:scale-110">
                         <ArrowUpRight size={16} />
                       </span>
                     </div>
@@ -478,24 +560,33 @@ export const Home = () => {
               ) : (
                 /* 瀑布流：CSS columns + break-inside-avoid，卡片预览按类型错落高度 */
                 <div className="columns-1 gap-4 sm:columns-2 lg:columns-3 xl:columns-4">
-                  {filteredArtifacts.map((item, idx) => {
+                  {shownArtifacts.map((item, idx) => {
                     // 四种高度循环，形成错落瀑布流（ppt 偏高、website 中、office 矮、report 中高）
                     const previewAspect = ['aspect-[4/3]', 'aspect-[16/11]', 'aspect-[16/9]', 'aspect-[3/2]'][idx % 4];
                     return (
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => navigateToChat(item.prompt, item.mode)}
+                        onClick={() => {
+                          // 真实作品：直接打开短链/部署地址；演示卡：带入对话
+                          if (item.href) {
+                            window.open(item.href, '_blank', 'noopener,noreferrer');
+                          } else {
+                            navigateToChat(item.prompt ?? '', item.mode);
+                          }
+                        }}
                         className="aos-glass-surface aos-surface-interactive group mb-4 flex w-full break-inside-avoid flex-col gap-3 rounded-2xl p-3 text-left cursor-pointer"
                       >
-                        <div className={cn('w-full overflow-hidden rounded-xl border border-[var(--border-subtle)]', previewAspect)}>
-                          <ArtifactMiniPreview kind={item.type} />
-                        </div>
+                        <CardPreview kind={item.type} coverUrl={item.coverUrl} aspect={previewAspect} />
                         <div className="px-1">
                           <div className="truncate text-[13.5px] font-semibold text-[var(--foreground)]">{item.title}</div>
                           <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--muted-foreground)]">
                             <span>{item.meta}</span>
-                            <span className="font-mono">{item.slug}</span>
+                            {item.views != null ? (
+                              <span>{item.views} 次浏览</span>
+                            ) : (
+                              <span className="font-mono">{item.slug}</span>
+                            )}
                           </div>
                         </div>
                       </button>
@@ -503,38 +594,15 @@ export const Home = () => {
                   })}
                 </div>
               )}
-            </section>
-
-            {/* Section 3: 团队高频场景模板 */}
-            <section className="mt-10">
-              <div className="mb-4 flex items-center justify-between">
-                <h2 className="text-[16px] font-semibold text-[var(--foreground)]">团队高频场景模板</h2>
-                <button
-                  type="button"
-                  onClick={() => navigate('/agents')}
-                  className="border-0 bg-transparent text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+              {visibleCount < filteredArtifacts.length && (
+                <div
+                  ref={sentinelRef}
+                  className="flex items-center justify-center py-5 text-xs text-[var(--muted-foreground)]"
                 >
-                  自定义模板 →
-                </button>
-              </div>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {SCENARIO_TEMPLATES.map((tpl) => (
-                  <button
-                    key={tpl.title}
-                    type="button"
-                    onClick={() => navigateToChat(tpl.prompt, tpl.mode)}
-                    className="aos-glass-surface aos-surface-interactive flex items-start gap-3 rounded-2xl p-4 text-left cursor-pointer"
-                  >
-                    <span className={cn('aos-icon-badge h-10 w-10', tpl.tone)}>
-                      <tpl.icon size={17} />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-[var(--foreground)]">{tpl.title}</div>
-                      <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted-foreground)]">{tpl.desc}</div>
-                    </div>
-                  </button>
-                ))}
-              </div>
+                  <RefreshCcw size={13} className="mr-2 animate-spin" />
+                  正在加载更多（{visibleCount} / {filteredArtifacts.length}）
+                </div>
+              )}
             </section>
           </div>
         </div>
