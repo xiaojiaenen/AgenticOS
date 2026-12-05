@@ -16,10 +16,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
+  BookMarked,
   Check,
   Copy,
   Loader2,
   Lock,
+  Paperclip,
   RotateCcw,
   SendHorizontal,
   Sparkles,
@@ -27,6 +29,7 @@ import {
 } from 'lucide-react';
 import { PublicMarkdown } from '../components/public/PublicMarkdown';
 import { ChartMessage, type ChartMessagePayload } from '../components/a2ui/ChartMessage';
+import { A2uiRenderer } from '../components/a2ui/A2uiRenderer';
 import { parseSseChunk, parseSseData } from '../lib/sse';
 
 interface ChatItem {
@@ -39,6 +42,12 @@ interface ChatItem {
   charts?: ChartMessagePayload[];
   /** 工具调用摘要（只显示名字与状态，不暴露参数/结果细节） */
   tools?: Array<{ name: string; status: string }>;
+  /** 生成式 UI 消息序列（a2ui 事件累积，交给 A2uiRenderer 渲染） */
+  a2uiMessages?: Array<Record<string, unknown>>;
+  /** 产物（artifact_ready 事件产出，如 PPT/网站/表格） */
+  artifacts?: Array<{ type: string; title?: string; url?: string }>;
+  /** 引用溯源（知识库检索来源，展示为 chip） */
+  sources?: Array<{ title: string; kb?: string }>;
 }
 
 interface PublicAgentInfo {
@@ -51,6 +60,43 @@ interface PublicAgentInfo {
   theme?: 'auto' | 'light' | 'dark';
   allow_upload?: boolean;
   daily_quota?: number;
+  /** 分享卡描述（OpenGraph） */
+  description?: string;
+  /** 分享卡配图（绝对 URL） */
+  og_image?: string | null;
+}
+
+/** 写入 OpenGraph/Twitter 分享卡 meta。
+ *
+ * 注意：这只对**执行 JS 的**爬虫（Google/Bing）有效。Twitter/微信/钉钉
+ * 不执行 JS，必须靠服务端渲染 —— nginx 按 User-Agent 分流到
+ * `/api/v1/public/agents/{slug}/og`，那里有同一份数据的服务端 HTML。
+ * 两处并存是为了「真人页面 + 主流搜索引擎」都有正确的分享卡。
+ */
+function applyOpenGraph(info: PublicAgentInfo, slug: string): void {
+  const setMeta = (attr: 'property' | 'name', key: string, content: string) => {
+    let el = document.head.querySelector<HTMLMetaElement>(`meta[${attr}="${key}"]`);
+    if (!el) {
+      el = document.createElement('meta');
+      el.setAttribute(attr, key);
+      document.head.appendChild(el);
+    }
+    el.setAttribute('content', content);
+  };
+  const title = info.name || 'AI 智能体';
+  const description = info.description || info.welcome || '基于 AgenticOS 构建的 AI 智能体';
+  document.title = title;
+  setMeta('property', 'og:type', 'website');
+  setMeta('property', 'og:title', title);
+  setMeta('property', 'og:description', description);
+  setMeta('property', 'og:url', `${window.location.origin}/app/${slug}`);
+  setMeta('name', 'twitter:card', info.og_image ? 'summary_large_image' : 'summary');
+  setMeta('name', 'twitter:title', title);
+  setMeta('name', 'twitter:description', description);
+  if (info.og_image) {
+    setMeta('property', 'og:image', info.og_image);
+    setMeta('name', 'twitter:image', info.og_image);
+  }
 }
 
 type ErrorKind = 'network' | 'quota' | 'auth' | 'server' | null;
@@ -128,6 +174,7 @@ export const PublicAgentChat = () => {
         if (!alive) return;
         setInfo(data);
         setCodeRequired(Boolean(data.require_code));
+        applyOpenGraph(data, slug);
         // 欢迎语只在首屏（本地无历史）时插入
         setItems((prev) => (prev.length ? prev : data.welcome ? [{ id: 'welcome', role: 'assistant', text: data.welcome }] : []));
       })
@@ -253,6 +300,53 @@ export const PublicAgentChat = () => {
                 .filter((c) => typeof c.name === 'string')
                 .map((c) => ({ name: String(c.name), status: String(c.status ?? 'pending') }));
               updateAssistantItem((it) => ({ ...it, tools: [...(it.tools ?? []), ...calls] }));
+            } else if (ev.event === 'a2ui' && data) {
+              // 生成式 UI：访客也能看到卡片/表单（公开页的核心价值之一）。
+              // a2ui 事件携带的是一段消息序列（createSurface → updateComponents
+              // → updateDataModel），累积后整体交给 A2uiRenderer —— 单个
+              // surface 直接渲染会因缺前序消息而校验失败。
+              const batch = Array.isArray(data.messages)
+                ? (data.messages as Array<Record<string, unknown>>)
+                : [data as Record<string, unknown>];
+              updateAssistantItem((it) => ({
+                ...it,
+                a2uiMessages: [...(it.a2uiMessages ?? []), ...batch],
+              }));
+            } else if (ev.event === 'artifact_ready' && data) {
+              // 产物：给出可访问链接（PPT/网站/表格），访客点开即看
+              const type = typeof data.type === 'string' ? data.type : 'artifact';
+              const url =
+                typeof data.url === 'string'
+                  ? data.url
+                  : typeof data.preview_url === 'string'
+                    ? data.preview_url
+                    : undefined;
+              const title = typeof data.title === 'string' ? data.title : undefined;
+              updateAssistantItem((it) => ({
+                ...it,
+                artifacts: [...(it.artifacts ?? []), { type, title, url }],
+              }));
+            } else if (ev.event === 'tool_results' && data) {
+              // 引用溯源：知识库工具返回的 sources 转成 chip。
+              // 只取标题，不暴露 chunk 全文。
+              const raw = (data.sources ?? data.references) as unknown;
+              if (Array.isArray(raw)) {
+                const sources = raw
+                  .map((s) => {
+                    if (typeof s === 'string') return { title: s };
+                    if (s && typeof s === 'object') {
+                      const obj = s as Record<string, unknown>;
+                      const title = typeof obj.title === 'string' ? obj.title : typeof obj.page_title === 'string' ? obj.page_title : null;
+                      if (!title) return null;
+                      return { title, kb: typeof obj.kb === 'string' ? obj.kb : undefined };
+                    }
+                    return null;
+                  })
+                  .filter((x): x is { title: string; kb?: string } => x !== null);
+                if (sources.length > 0) {
+                  updateAssistantItem((it) => ({ ...it, sources: [...(it.sources ?? []), ...sources] }));
+                }
+              }
             } else if (ev.event === 'error') {
               // 与主路径语义一致：服务端错误 → 错误横幅，不是文本追加
               const message = typeof data.message === 'string' ? data.message : '出错了，请稍后重试';
@@ -448,6 +542,46 @@ export const PublicAgentChat = () => {
                       </details>
                     )}
                     {item.text ? <PublicMarkdown text={item.text} /> : <span className="text-sm text-[var(--muted-foreground)]">…</span>}
+                    {/* 生成式 UI：卡片/表单（访客可见） */}
+                    {item.a2uiMessages?.length ? (
+                      <div className="mt-3">
+                        <A2uiRenderer messages={item.a2uiMessages as never} />
+                      </div>
+                    ) : null}
+                    {/* 产物：可访问链接 */}
+                    {item.artifacts?.length ? (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {item.artifacts.map((art, i) =>
+                          art.url ? (
+                            <a
+                              key={i}
+                              href={art.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)]"
+                            >
+                              <Paperclip size={12} />
+                              {art.title || art.type}
+                            </a>
+                          ) : null,
+                        )}
+                      </div>
+                    ) : null}
+                    {/* 引用溯源：chip */}
+                    {item.sources?.length ? (
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {item.sources.map((src, i) => (
+                          <span
+                            key={i}
+                            title={src.kb ? `来源知识库：${src.kb}` : undefined}
+                            className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)]"
+                          >
+                            <BookMarked size={10} />
+                            {src.title}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                     {/* 图表：复用主站 ChartMessage */}
                     {item.charts?.map((chart, i) => (
                       <div key={i} className="mt-3">

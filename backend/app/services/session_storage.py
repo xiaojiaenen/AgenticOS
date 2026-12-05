@@ -570,6 +570,61 @@ class DatabaseAgentStorage:
                 return session
         return await asyncio.to_thread(_run)
 
+    async def load_message_page(
+        self,
+        session_id: str,
+        *,
+        before_id: int | None = None,
+        limit: int = 50,
+    ) -> tuple[list[Any], bool]:
+        """按游标分页读取历史消息（用于前端「上滑加载更早」）。
+
+        与 ``load()`` 的区别：``load()`` 是给模型重建上下文用的（返回整个
+        AgentSession）；本方法是给前端历史列表用的，只返回一页 Message，
+        不碰会话元数据、不做 system/首条 user 的特殊保留。
+
+        游标语义：``before_id`` 为空表示取**最新**一页；否则取 id 严格小于
+        它的更早一页。返回 ``(messages, has_more)``，messages 始终按 id 升序
+        （与展示顺序一致），``has_more`` 表示还有更早的消息。
+
+        为什么用 id 游标而不是 offset：消息会持续追加，offset 分页在新增
+        消息后会整体错位、出现重复或漏条；id 是单调递增且稳定的。
+        """
+        from app.services.agent.native.types import BaseMessage as Message
+
+        def _run():
+            with self.session_factory() as db:
+                stmt = select(AgentMessageModel).where(AgentMessageModel.session_id == session_id)
+                if before_id is not None:
+                    stmt = stmt.where(AgentMessageModel.id < before_id)
+                # 多取一条用来判断是否还有更早的
+                rows = db.scalars(stmt.order_by(AgentMessageModel.id.desc()).limit(limit + 1)).all()
+                has_more = len(rows) > limit
+                rows = list(reversed(rows[:limit]))
+
+                messages: list[Any] = []
+                for row in rows:
+                    parsed = _message_from_row(row, Message)
+                    if parsed is None:
+                        continue
+                    try:
+                        ts = isoformat_app_timezone(row.created_at)
+                        if ts:
+                            meta = dict(getattr(parsed, "metadata", None) or {})
+                            meta.setdefault("created_at", ts)
+                            parsed.metadata = meta
+                    except Exception:  # noqa: BLE001 -- 时间缺失不影响消息本身
+                        pass
+                    # 把 DB 行 id 挂上：前端需要它作为下一页游标
+                    try:
+                        parsed.metadata = dict(getattr(parsed, "metadata", None) or {}, _row_id=row.id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    messages.append(parsed)
+                return messages, has_more
+
+        return await asyncio.to_thread(_run)
+
     async def delete(self, session_id: str) -> None:
         def _run():
             with self.session_factory() as db:

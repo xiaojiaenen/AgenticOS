@@ -863,9 +863,27 @@ def list_wiki_pages(
     total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
     response.headers["X-Total-Count"] = str(total)
 
-    stmt = base.order_by(KBWikiPageModel.title).offset(offset).limit(limit)
-    result = db.execute(stmt)
-    pages = result.scalars().all()
+    # 列表只取「轻量列」：content（整页正文）与 sources（ID 数组）都不取。
+    # 此前 select(KBWikiPageModel) 把每页正文一起搬进内存再逐行
+    # json.loads(sources_json) —— 50 页 × 几 KB 正文纯属浪费，而列表 UI
+    # 只用标题/slug/类型/时间。正文与来源由详情端点按需取。
+    stmt = (
+        select(
+            KBWikiPageModel.id,
+            KBWikiPageModel.knowledge_base_id,
+            KBWikiPageModel.title,
+            KBWikiPageModel.slug,
+            KBWikiPageModel.page_type,
+            KBWikiPageModel.authority_level,
+            KBWikiPageModel.created_at,
+            KBWikiPageModel.updated_at,
+        )
+        .where(and_(*conditions))
+        .order_by(KBWikiPageModel.title)
+        .offset(offset)
+        .limit(limit)
+    )
+    pages = db.execute(stmt).all()
 
     return [
         WikiPageResponse(
@@ -874,8 +892,9 @@ def list_wiki_pages(
             title=page.title,
             slug=page.slug,
             page_type=page.page_type,
-            content=page.content,
-            sources=json.loads(page.sources_json) if page.sources_json else [],
+            # 列表不返回正文与来源（详情端点提供），字段保留为空以维持契约
+            content="",
+            sources=[],
             authority_level=page.authority_level,
             created_at=page.created_at,
             updated_at=page.updated_at,

@@ -64,6 +64,10 @@ export interface ChatContextValue {
   onOpenArtifact: (artifact: Artifact) => void;
   onAgentProfileChange: (profile: AgentProfile | null) => void;
   deleteSession: (id: string, e?: React.MouseEvent) => void;
+  /** 加载更早一页历史消息（游标分页，上滑加载用） */
+  loadEarlierMessages: (sessionId: string) => Promise<number>;
+  /** 当前会话是否还有更早的消息可加载 */
+  hasEarlierMessages: (sessionId: string) => boolean;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);

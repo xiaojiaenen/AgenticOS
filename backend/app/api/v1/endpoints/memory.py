@@ -14,7 +14,7 @@ from typing import Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.roles import is_admin_like
 from app.api.deps import get_current_user
@@ -246,26 +246,39 @@ async def batch_delete_memories(
 @router.get("/scenarios")
 async def list_scenarios(
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict:
-    """L2 场景列表（当前用户的场景块）"""
+    """L2 场景列表（当前用户的场景块）。
+
+    列表**不返回** ``atom_ids``：它是内嵌 ID 数组，列表页用不到，逐条
+    `json.loads` 纯属浪费。需要时走 ``GET /scenarios/{id}``。
+
+    offset 分页：此前只有 limit，第 51 个之后的场景永远看不到。
+    """
     def _run():
         with create_db_session() as db:
-            return db.scalars(
+            total = db.scalar(
+                select(func.count(MemoryScenarioModel.id)).where(
+                    MemoryScenarioModel.user_id == current_user.id
+                )
+            ) or 0
+            rows = db.scalars(
                 select(MemoryScenarioModel)
                 .where(MemoryScenarioModel.user_id == current_user.id)
                 .order_by(MemoryScenarioModel.updated_at.desc())
+                .offset(offset)
                 .limit(limit)
             ).all()
+            return total, rows
 
-    rows = await asyncio.to_thread(_run)
+    total, rows = await asyncio.to_thread(_run)
     items = [
         {
             "id": r.id,
             "title": r.title,
             "summary": r.summary,
             "tags": json.loads(r.tags_json) if r.tags_json else [],
-            "atom_ids": json.loads(r.atom_ids_json) if r.atom_ids_json else [],
             "access_count": r.access_count,
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "updated_at": r.updated_at.isoformat() if r.updated_at else None,
@@ -273,7 +286,42 @@ async def list_scenarios(
         }
         for r in rows
     ]
-    return {"items": items, "count": len(items)}
+    return {"items": items, "count": len(items), "total": total}
+
+
+@router.get("/scenarios/{scenario_id}")
+async def get_scenario(
+    scenario_id: int,
+    current_user: UserModel = Depends(get_current_user),
+) -> dict:
+    """L2 场景详情（含 ``atom_ids``）。
+
+    ``atom_ids`` 按需取：列表页不需要，详情页才展开 —— 列表端点因此不必
+    为每一行反序列化一个数组。
+    """
+    def _run():
+        with create_db_session() as db:
+            return db.scalar(
+                select(MemoryScenarioModel).where(
+                    MemoryScenarioModel.id == scenario_id,
+                    MemoryScenarioModel.user_id == current_user.id,
+                )
+            )
+
+    row = await asyncio.to_thread(_run)
+    if row is None:
+        raise HTTPException(status_code=404, detail="场景不存在")
+    return {
+        "id": row.id,
+        "title": row.title,
+        "summary": row.summary,
+        "tags": json.loads(row.tags_json) if row.tags_json else [],
+        "atom_ids": json.loads(row.atom_ids_json) if row.atom_ids_json else [],
+        "access_count": row.access_count,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "last_accessed_at": row.last_accessed_at.isoformat() if row.last_accessed_at else None,
+    }
 
 
 @router.get("/persona")
@@ -366,7 +414,6 @@ async def memory_stats(
     current_user: UserModel = Depends(get_current_user),
 ) -> dict:
     """记忆统计：各层数量"""
-    from sqlalchemy import func
 
     def _run():
         with create_db_session() as db:

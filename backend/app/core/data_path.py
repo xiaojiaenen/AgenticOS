@@ -51,9 +51,6 @@ DATA_DIR: Path = Path(_data_dir_override).resolve() if _data_dir_override else P
 
 WEBSITES_DIR: Path = DATA_DIR / "websites"
 WEBSITE_TEMPLATES_DIR: Path = DATA_DIR / "website-templates"
-# PPT_SESSIONS_DIR 已废弃：幻灯片草稿现在落在会话工作区的 slides/ 下。
-# 保留常量仅为兼容旧代码/测试的导入，新代码一律用 ``slides_dir()``。
-PPT_SESSIONS_DIR: Path = DATA_DIR / "ppt-sessions"
 PPT_OUTPUT_DIR: Path = DATA_DIR / "ppt-output"
 DESIGN_THEMES_DIR: Path = DATA_DIR / "design-themes"
 NGINX_SERVE_DIR: Path = DATA_DIR / "nginx-serve"

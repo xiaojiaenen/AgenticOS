@@ -51,6 +51,7 @@ const {
     setSearchQuery, setShowSearch,
     prevMatch, nextMatch, onSuggestionClick, onOpenArtifact,
     onAgentProfileChange, isModeLocked,
+    loadEarlierMessages, hasEarlierMessages,
   } = useChat();
 
   // 数据类状态：直接订阅 chatStore（R3-2 迁移后数据不再走 context，
@@ -95,6 +96,9 @@ const {
   const setApprovalMode = useChatStore((s) => s.setApprovalMode);
   // 虚拟化模式（长会话）需要把真实滚动容器传给 Virtuoso 的 customScrollParent
   const [scrollParent, setScrollParent] = useState<HTMLDivElement | null>(null);
+
+  // 更早消息加载中（只影响列表顶部按钮的文案，不阻塞流式）
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
 
   // 长任务已用时（环境感知）：滚离消息区时，粘性状态条需要显示「跑了多久」。
   // 秒级精度足够 —— 它的存在意义是「还在动」的直觉，不是精确计时。
@@ -382,6 +386,13 @@ const {
             messagesEndRef={messagesEndRef}
             scrollParent={scrollParent}
             virtuosoRef={virtuosoRef}
+            hasEarlierMessages={hasEarlierMessages(currentSessionId ?? '')}
+            isLoadingEarlier={isLoadingEarlier}
+            onLoadEarlier={() => {
+              if (!currentSessionId || isLoadingEarlier) return;
+              setIsLoadingEarlier(true);
+              void loadEarlierMessages(currentSessionId).finally(() => setIsLoadingEarlier(false));
+            }}
           />
 
         </div>

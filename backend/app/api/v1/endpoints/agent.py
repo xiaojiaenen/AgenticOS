@@ -270,64 +270,15 @@ async def get_session_state(
     return await agent_service.get_session_state(session_id)
 
 
-@router.get("/sessions/{session_id}/messages", summary="获取会话的完整消息历史")
-async def get_session_messages(
-    session_id: str,
-    current_user: UserModel = Depends(require_perm("conversation:view_own")),
-    agent_service: AgentService = Depends(get_agent_service),
-) -> list[dict[str, Any]]:
-    """加载指定会话的全部消息，用于前端刷新后恢复聊天记录。"""
-    try:
-        await agent_service.ensure_session_access(
-            AgentStreamRequest(message="load_messages", session_id=session_id), current_user
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    session = await agent_service.storage.load(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="会话不存在")
+def _serialize_messages(messages, message_times: list[str | None]) -> list[dict[str, Any]]:
+    """把 Message 对象序列化成前端契约（供历史端点与分页端点共用）。
 
-    # 消息时间戳：只在 DB 行上有（wuwei 的 Message 对象没有 created_at）。
-    # 顺序与 load() 一致，按下标配对。前端此前靠 parseInt(message.id) 从
-    # 流式 id 抠时间，历史消息 id 是 "backend-0"，抠出 NaN → 时间整块消失。
-    try:
-        message_times = await agent_service.storage.load_message_timestamps(session_id)
-    except Exception:  # noqa: BLE001 -- 时间缺失不影响消息本身
-        _logger.warning("load_message_timestamps failed: session=%s", session_id, exc_info=True)
-        message_times = []
-
-    # ── 中断恢复：进程崩溃/发版重启时，run 还没走到「挂 metadata 落库」，
-    # 该轮的 A2UI 界面/图表还留在 Redis 持久化队列里。会话被重新打开的
-    # 时刻把它们补挂到最后一条助手消息（内存合并，不改历史落库），然后
-    # 清掉队列 —— 用户刷新页面就能看到中断前生成的界面，而不是干文本。
-    try:
-        from app.services import session_artifacts
-
-        for kind, meta_key in (("a2ui", "a2ui"), ("chart", "chart")):
-            pending = session_artifacts.read_all(kind, session_id)
-            if not pending:
-                continue
-            for msg in reversed(session.context._messages):
-                if getattr(msg, "role", None) == "assistant":
-                    meta = dict(getattr(msg, "metadata", None) or {})
-                    prev = meta.get(meta_key)
-                    meta[meta_key] = (prev or []) + pending if isinstance(prev, list) else pending
-                    try:
-                        msg.metadata = meta
-                    except Exception:  # noqa: BLE001
-                        _logger.warning("interrupt-recovery attach %s failed", kind, exc_info=True)
-                    break
-            session_artifacts.clear(kind, session_id)
-            _logger.info(
-                "interrupt-recovery: attached %d %s artifacts to session %s",
-                len(pending), kind, session_id[:12],
-            )
-    except Exception:  # noqa: BLE001 -- 恢复失败不影响正常加载
-        _logger.warning("interrupt recovery failed", exc_info=True)
-
+    含四类过滤与两处展示层改写，见下方逐条注释。分页端点复用同一份
+    逻辑，避免两条读取路径对「哪些消息该显示」判断不一致。
+    """
     result = []
-    for index, msg in enumerate(session.context._messages):
+    for index, msg in enumerate(messages):
         role = getattr(msg, "role", None)
         content = msg.content or ""
         if isinstance(content, list):
@@ -425,7 +376,109 @@ async def get_session_messages(
             entry["tool_call_id"] = msg.tool_call_id
             entry["name"] = getattr(msg, "name", None)
         result.append(entry)
-    return result
+        return result
+
+@router.get("/sessions/{session_id}/messages/page", summary="分页读取会话消息（游标）")
+async def get_session_messages_page(
+    session_id: str,
+    before_id: int | None = None,
+    limit: int = 50,
+    current_user: UserModel = Depends(require_perm("conversation:view_own")),
+    agent_service: AgentService = Depends(get_agent_service),
+) -> dict[str, Any]:
+    """游标分页读取历史消息，用于前端「上滑加载更早」。
+
+    不传 ``before_id`` = 取最新一页；传上一页最早消息的 ``row_id`` = 取更早一页。
+    响应 ``{"messages": [...], "has_more": bool, "next_cursor": int|null}``。
+
+    为什么不复用 ``GET /messages`` 做 offset 分页：消息会持续追加，offset
+    在新增后会整体错位（重复或漏条）；id 单调递增且稳定，适合做游标。
+    """
+    try:
+        await agent_service.ensure_session_access(
+            AgentStreamRequest(message="load_messages_page", session_id=session_id), current_user
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    # limit 收敛，防止一次拉爆内存
+    page_limit = max(1, min(limit, 200))
+    messages, has_more = await agent_service.storage.load_message_page(
+        session_id, before_id=before_id, limit=page_limit
+    )
+    entries = _serialize_messages(messages, [])
+    next_cursor = None
+    if entries:
+        # 游标取本页最早一条的 row_id（已挂在 metadata._row_id）。
+        # `_row_id` 是分页内部字段，取完必须从前端可见的 metadata 里剥掉 ——
+        # 它不属于消息契约，留着会污染前端消息对象并被写进 localStorage。
+        first_meta = entries[0].get("metadata") or {}
+        cursor_val = first_meta.get("_row_id")
+        next_cursor = cursor_val if isinstance(cursor_val, int) else None
+        for entry in entries:
+            meta = entry.get("metadata")
+            if isinstance(meta, dict) and "_row_id" in meta:
+                entry["metadata"] = {k: v for k, v in meta.items() if k != "_row_id"}
+    return {"messages": entries, "has_more": has_more, "next_cursor": next_cursor}
+
+
+@router.get("/sessions/{session_id}/messages", summary="获取会话的完整消息历史")
+async def get_session_messages(
+    session_id: str,
+    current_user: UserModel = Depends(require_perm("conversation:view_own")),
+    agent_service: AgentService = Depends(get_agent_service),
+) -> list[dict[str, Any]]:
+    """加载指定会话的全部消息，用于前端刷新后恢复聊天记录。"""
+    try:
+        await agent_service.ensure_session_access(
+            AgentStreamRequest(message="load_messages", session_id=session_id), current_user
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    session = await agent_service.storage.load(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    # 消息时间戳：只在 DB 行上有（wuwei 的 Message 对象没有 created_at）。
+    # 顺序与 load() 一致，按下标配对。前端此前靠 parseInt(message.id) 从
+    # 流式 id 抠时间，历史消息 id 是 "backend-0"，抠出 NaN → 时间整块消失。
+    try:
+        message_times = await agent_service.storage.load_message_timestamps(session_id)
+    except Exception:  # noqa: BLE001 -- 时间缺失不影响消息本身
+        _logger.warning("load_message_timestamps failed: session=%s", session_id, exc_info=True)
+        message_times = []
+
+    # ── 中断恢复：进程崩溃/发版重启时，run 还没走到「挂 metadata 落库」，
+    # 该轮的 A2UI 界面/图表还留在 Redis 持久化队列里。会话被重新打开的
+    # 时刻把它们补挂到最后一条助手消息（内存合并，不改历史落库），然后
+    # 清掉队列 —— 用户刷新页面就能看到中断前生成的界面，而不是干文本。
+    try:
+        from app.services import session_artifacts
+
+        for kind, meta_key in (("a2ui", "a2ui"), ("chart", "chart")):
+            pending = session_artifacts.read_all(kind, session_id)
+            if not pending:
+                continue
+            for msg in reversed(session.context._messages):
+                if getattr(msg, "role", None) == "assistant":
+                    meta = dict(getattr(msg, "metadata", None) or {})
+                    prev = meta.get(meta_key)
+                    meta[meta_key] = (prev or []) + pending if isinstance(prev, list) else pending
+                    try:
+                        msg.metadata = meta
+                    except Exception:  # noqa: BLE001
+                        _logger.warning("interrupt-recovery attach %s failed", kind, exc_info=True)
+                    break
+            session_artifacts.clear(kind, session_id)
+            _logger.info(
+                "interrupt-recovery: attached %d %s artifacts to session %s",
+                len(pending), kind, session_id[:12],
+            )
+    except Exception:  # noqa: BLE001 -- 恢复失败不影响正常加载
+        _logger.warning("interrupt recovery failed", exc_info=True)
+
+    return _serialize_messages(session.context._messages, message_times)
 
 
 # 会话工作区里允许通过带鉴权端点读取的文件名（图片内联展示，其余下载）。

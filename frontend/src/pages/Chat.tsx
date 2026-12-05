@@ -86,6 +86,8 @@ export const Chat = () => {
     currentSession,
     applySessionState,
     loadSessionMessages,
+    loadEarlierMessages,
+    hasEarlierMessages,
     deleteSession: deleteSessionBackend,
   } = useChatSessions();
 
@@ -593,6 +595,8 @@ export const Chat = () => {
     onSuggestionClick, onOpenArtifact: handleOpenArtifact,
     onAgentProfileChange: handleAgentProfileChange,
     deleteSession,
+    loadEarlierMessages,
+    hasEarlierMessages,
   }), [
     // 回调类字段：补齐依赖避免 stale closure（handleSend 等已在 useChatStream 内稳定化）
     isLoading, isUserScrolledUp, showSearch, searchQuery, searchCurrentIndex,
@@ -603,6 +607,7 @@ export const Chat = () => {
     scrollToBottom, handleJumpToBottom, handleScroll,
     setShowSearch, setSearchQuery, prevMatch, nextMatch,
     onSuggestionClick, handleOpenArtifact, handleAgentProfileChange, deleteSession,
+    loadEarlierMessages, hasEarlierMessages,
   ]);
 
   return (

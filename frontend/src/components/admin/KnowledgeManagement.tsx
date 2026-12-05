@@ -46,6 +46,7 @@ import {
   recompileDocument,
   getKnowledgeBases,
   getWikiPages,
+  getWikiPageDetail,
   searchKnowledgeBase,
   uploadDocument,
   type SearchResult,
@@ -417,7 +418,16 @@ export function KnowledgeManagement() {
               onPageChange={setWikiPage}
               isLoading={wikiQuery.isLoading}
               selectedPage={selectedPage}
-              onSelectPage={setSelectedPage}
+              onSelectPage={(wikiPage) => {
+                // 列表只返回轻量列（正文/来源为空），详情按需取。
+                // 先放列表项（标题等立即可见），正文异步补全。
+                setSelectedPage(wikiPage);
+                if (selectedKB && wikiPage) {
+                  void getWikiPageDetail(selectedKB.id, wikiPage.id)
+                    .then((full) => setSelectedPage((cur) => (cur?.id === full.id ? full : cur)))
+                    .catch(() => { /* 详情失败保留列表项，标题仍可读 */ });
+                }
+              }}
             />
           )}
 

@@ -17,8 +17,8 @@ import logging
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from sqlalchemy import delete, func, select
 
 from app.core.roles import is_admin_like
@@ -567,7 +567,79 @@ async def public_agent_info(slug: str) -> dict:
         "theme": config.get("theme") if config.get("theme") in _PUBLIC_THEMES else "auto",
         "allow_upload": bool(config.get("allow_upload", False)),
         "show_branding": bool(config.get("show_branding", True)),
+        # OpenGraph 分享卡（7.6）：社交平台抓取需要这些字段。
+        "description": _og_description(config),
+        "og_image": _og_image_url(profile, config),
     }
+
+
+def _og_description(config: dict[str, Any]) -> str:
+    """分享卡描述：发布者简介 → welcome 首句 → 通用文案。"""
+    for key in ("description", "welcome"):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            for sep in ("。", "！", "？", "\n", ". "):
+                idx = text.find(sep)
+                if 0 < idx < 120:
+                    return text[: idx + 1]
+            return text[:120]
+    return "基于 AgenticOS 构建的 AI 智能体，打开即可对话。"
+
+
+def _og_image_url(profile, config: dict[str, Any]) -> str | None:
+    """分享卡配图：发布者封面 → 智能体头像（只接受绝对 URL）。
+
+    社交爬虫要求 og:image 是可公开访问的绝对地址，相对路径会被忽略。
+    """
+    for candidate in (config.get("cover_image"), config.get("og_image"), profile.avatar):
+        if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+            return candidate
+    return None
+
+
+@router.get("/public/agents/{slug}/og", summary="分享卡 HTML（服务端渲染，供社交爬虫）")
+async def public_agent_og_html(slug: str) -> Response:
+    """给社交爬虫返回带 OpenGraph 的极小 HTML。
+
+    为什么必须服务端渲染：Twitter/微信/钉钉的抓取器**不执行 JS**，
+    SPA 里用 JS 改 <meta> 它们看不到。nginx 按 User-Agent 把 bot 分流到
+    本端点，真人用户仍走前端 SPA。
+    """
+    from html import escape
+
+    profile, config = _published_agent_by_slug(slug)
+    title = str(config.get("title") or profile.name or "AI 智能体")
+    description = _og_description(config)
+    image = _og_image_url(profile, config)
+    settings = get_settings()
+    base = (getattr(settings, "frontend_base_url", "") or "").rstrip("/")
+
+    meta_lines = [
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{escape(title)}" />',
+        f'<meta property="og:description" content="{escape(description)}" />',
+        f'<meta name="twitter:card" content="{"summary_large_image" if image else "summary"}" />',
+        f'<meta name="twitter:title" content="{escape(title)}" />',
+        f'<meta name="twitter:description" content="{escape(description)}" />',
+    ]
+    if image:
+        meta_lines.append(f'<meta property="og:image" content="{escape(image)}" />')
+        meta_lines.append(f'<meta name="twitter:image" content="{escape(image)}" />')
+    if base:
+        meta_lines.append(f'<meta property="og:url" content="{escape(f"{base}/app/{slug}")}" />')
+
+    html = (
+        '<!doctype html><html lang="zh-CN"><head>'
+        '<meta charset="utf-8" />'
+        f"<title>{escape(title)}</title>"
+        + "".join(meta_lines)
+        + f'<meta http-equiv="refresh" content="0; url=/app/{escape(slug)}" />'
+        "</head><body>"
+        f'<a href="/app/{escape(slug)}">{escape(title)}</a>'
+        "</body></html>"
+    )
+    return HTMLResponse(html, headers={"Cache-Control": "public, max-age=300"})
 
 
 @router.post(

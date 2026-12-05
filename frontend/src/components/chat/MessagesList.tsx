@@ -61,6 +61,12 @@ interface MessagesListProps {
   scrollParent?: HTMLDivElement | null;
   /** 虚拟化模式下暴露 Virtuoso 句柄，供搜索跳转 scrollToIndex 回退 */
   virtuosoRef?: React.MutableRefObject<VirtuosoHandle | null>;
+  /** 是否还有更早的历史消息可加载（上滑分页） */
+  hasEarlierMessages?: boolean;
+  /** 更早消息是否正在加载 */
+  isLoadingEarlier?: boolean;
+  /** 触发加载更早的一页 */
+  onLoadEarlier?: () => void;
 }
 
 export const MessagesList = React.memo<MessagesListProps>(({
@@ -79,6 +85,9 @@ export const MessagesList = React.memo<MessagesListProps>(({
   messagesEndRef,
   scrollParent,
   virtuosoRef,
+  hasEarlierMessages = false,
+  isLoadingEarlier = false,
+  onLoadEarlier,
 }) => {
   const isAdmin = useIsAdmin();
   const messages = currentSession?.messages;
@@ -180,6 +189,25 @@ export const MessagesList = React.memo<MessagesListProps>(({
     onSend(parts.join(''), undefined, 'a2ui');
   };
 
+  // 「加载更早的消息」入口：历史分页（后端游标）的触发点。
+  // 放在列表最顶部而不是靠滚动监听：虚拟化列表下 scroll 事件由 Virtuoso
+  // 自己处理，按钮更可靠且对键盘/读屏友好。
+  const earlierLoader = onLoadEarlier ? (
+    <div className="flex justify-center py-3">
+      {isLoadingEarlier ? (
+        <span className="text-xs text-muted-foreground">正在加载更早的消息…</span>
+      ) : hasEarlierMessages ? (
+        <button
+          type="button"
+          onClick={onLoadEarlier}
+          className="text-xs text-muted-foreground hover:text-foreground transition-colors rounded-md px-3 py-1.5 hover:bg-surface-2"
+        >
+          加载更早的消息
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
   const footer = (
     <>
       {showTyping && (
@@ -198,11 +226,15 @@ export const MessagesList = React.memo<MessagesListProps>(({
   if (scrollParent && virtuosoRef && messages.length > VIRTUALIZE_THRESHOLD) {
     const base = displayMessages ?? messages;
     const items = [...base, FOOTER_ITEM];
+    // Virtuoso 用 Header 插槽承载「加载更早」入口：它不参与 items 索引，
+    // 不会干扰 initialTopMostItemIndex / computeItemKey。
+    const VirtuosoHeader = earlierLoader ? () => earlierLoader : undefined;
     return (
       <Virtuoso
         ref={(v) => { virtuosoRef.current = v; }}
         customScrollParent={scrollParent}
         data={items}
+        components={VirtuosoHeader ? { Header: VirtuosoHeader } : undefined}
         computeItemKey={(_, message) => message.id}
         initialTopMostItemIndex={items.length - 1}
         increaseViewportBy={{ top: 800, bottom: 1200 }}
@@ -217,6 +249,7 @@ export const MessagesList = React.memo<MessagesListProps>(({
 
   return (
     <div className="space-y-5 pb-4">
+      {earlierLoader}
       {(displayMessages ?? messages).map((message, idx) => (
         <React.Fragment key={message.id}>
           {renderMessage(message, idx)}

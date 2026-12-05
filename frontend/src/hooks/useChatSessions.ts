@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Session, Message } from '../types';
-import { listSessions, deleteSession as deleteSessionApi, getSessionMessages, getSessionArtifacts } from '../services/agentService';
+import { listSessions, deleteSession as deleteSessionApi, getSessionMessages, getSessionMessagesPage, getSessionArtifacts } from '../services/agentService';
 import { getStoredUser } from '../services/authService';
 import { useChatStore } from '../stores/chatStore';
 import {
@@ -458,6 +458,60 @@ export function useChatSessions() {
     }
   }, [setSessions]);
 
+  /** 每个会话的分页游标状态（上滑加载更早消息用） */
+  const earlierCursorRef = useRef<Record<string, { cursor: number | null; hasMore: boolean; loading: boolean }>>({});
+
+  /** 该会话是否还有更早的历史可加载 */
+  const hasEarlierMessages = useCallback(
+    (sessionId: string): boolean => earlierCursorRef.current[sessionId]?.hasMore ?? false,
+    [],
+  );
+
+  /** 上滑加载更早的一页消息，前插到会话头部。
+   *
+   * 首次调用从「最新一页」之外开始（cursor 为 null 表示还没翻过，此时先取
+   * 最新一页作为基准再往前翻；若会话很短则直接返回 hasMore=false）。
+   * 并发保护：同一会话的加载在途时直接忽略重复触发。
+   */
+  const loadEarlierMessages = useCallback(async (sessionId: string): Promise<number> => {
+    const state = earlierCursorRef.current[sessionId];
+    if (state?.loading) return 0;
+    if (state && !state.hasMore) return 0;
+
+    earlierCursorRef.current[sessionId] = { cursor: state?.cursor ?? null, hasMore: true, loading: true };
+    try {
+      // 游标语义：null = 取最新一页；有值 = 取比它更早的一页。
+      // 后端返回的 next_cursor 就是本页最早一条的 row_id，直接作为下次游标。
+      const page = await getSessionMessagesPage(sessionId, { beforeId: state?.cursor ?? null, limit: 50 });
+      earlierCursorRef.current[sessionId] = {
+        cursor: page.nextCursor,
+        hasMore: page.hasMore,
+        loading: false,
+      };
+      if (page.messages.length === 0) return 0;
+
+      // 前插并去重（按 id），避免与内存里已有消息重复
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sessionId) return s;
+          const existingIds = new Set(s.messages.map((m) => m.id));
+          const fresh = page.messages.filter((m) => !existingIds.has(m.id));
+          if (fresh.length === 0) return s;
+          return { ...s, messages: [...fresh, ...s.messages] };
+        }),
+      );
+      return page.messages.length;
+    } catch (error) {
+      earlierCursorRef.current[sessionId] = {
+        cursor: state?.cursor ?? null,
+        hasMore: state?.hasMore ?? false,
+        loading: false,
+      };
+      console.error('Failed to load earlier messages:', error);
+      return 0;
+    }
+  }, [setSessions]);
+
   return {
     sessions,
     setSessions,
@@ -476,5 +530,7 @@ export function useChatSessions() {
     isLoading,
     refreshSessions,
     loadSessionMessages,
+    loadEarlierMessages,
+    hasEarlierMessages,
   };
 }

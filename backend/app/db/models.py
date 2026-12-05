@@ -774,7 +774,7 @@ class MemoryScenarioModel(Base):
     summary: Mapped[str] = mapped_column(Text)
     tags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     atom_ids_json: Mapped[str | None] = mapped_column(Text)  # [1,2,3]
-    conversation_ids_json: Mapped[str | None] = mapped_column(Text)  # 来源 L0
+    # conversation_ids_json 已删除（2026-12-05）：全仓只写不读的死字段。
     embedding_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_accessed_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, index=True)
     access_count: Mapped[int] = mapped_column(default=0)

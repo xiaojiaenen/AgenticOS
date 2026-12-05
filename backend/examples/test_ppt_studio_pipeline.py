@@ -149,9 +149,9 @@ async def test_pipeline_e2e():
         slide_count = artifact.get("slide_count", 0)
         print(f"  ✅ Pipeline 成功: {slide_count} 页 PPT")
 
-        # 验证生成的 SVG 文件
-        from app.core.data_path import PPT_SESSIONS_DIR
-        slides_dir = PPT_SESSIONS_DIR / session_id
+        # 验证生成的 SVG 文件（草稿落在会话工作区的 slides/ 下）
+        from app.core.data_path import get_current_user_id, slides_dir
+        slides_dir = slides_dir(get_current_user_id() or 0, session_id)
         if slides_dir.exists():
             svg_files = sorted(slides_dir.glob("slide_*.svg"))
             print(f"  📄 SVG 文件: {len(svg_files)} 个")

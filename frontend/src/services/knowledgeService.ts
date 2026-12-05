@@ -173,6 +173,19 @@ export async function getWikiPages(kbId: number, pageType?: string, limit = 10, 
           {}
         );}
 
+/** 读取 Wiki 页面详情（含正文与来源）。
+ *
+ * 列表端点只返回轻量列（正文/来源为空）—— 正文由本方法按需取，
+ * 避免列表把 50 页正文一起搬进内存。
+ */
+export async function getWikiPageDetail(kbId: number, pageId: number): Promise<WikiPage> {
+  return apiFetch<WikiPage>(
+    `${KB_ENDPOINT}/bases/${kbId}/wiki/pages/${pageId}`,
+    {},
+    '加载 Wiki 页面失败',
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------

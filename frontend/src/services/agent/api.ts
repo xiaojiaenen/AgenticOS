@@ -246,6 +246,35 @@ export async function getSessionMessages(sessionId: string): Promise<Message[]> 
   return mapBackendMessages(raw);
 }
 
+/** 游标分页读取更早的历史消息（「上滑加载」用）。
+ *
+ * 不传 beforeId = 最新一页；传上一页的 nextCursor = 更早一页。
+ * 用 id 游标而非 offset：消息会持续追加，offset 在新增后会整体错位。
+ */
+export async function getSessionMessagesPage(
+  sessionId: string,
+  options: { beforeId?: number | null; limit?: number } = {},
+): Promise<{ messages: Message[]; hasMore: boolean; nextCursor: number | null }> {
+  const params = new URLSearchParams();
+  if (options.beforeId != null) params.set('before_id', String(options.beforeId));
+  if (options.limit != null) params.set('limit', String(options.limit));
+  const qs = params.toString();
+  const raw = await apiFetch<{
+    messages: BackendMessage[];
+    has_more: boolean;
+    next_cursor: number | null;
+  }>(
+    `${AGENT_ENDPOINT}/sessions/${sessionId}/messages/page${qs ? `?${qs}` : ''}`,
+    {},
+    '加载更早消息失败',
+  );
+  return {
+    messages: mapBackendMessages(raw.messages ?? []),
+    hasMore: Boolean(raw.has_more),
+    nextCursor: raw.next_cursor ?? null,
+  };
+}
+
 export async function generateTitle(history: Message[]): Promise<string> {
   const firstUserMessage = history.find((item) => item.role === 'user')?.text ?? '';
   const lastAssistantMessage = [...history].reverse().find((item) => item.role === 'model')?.text ?? '';
