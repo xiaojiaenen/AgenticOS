@@ -42,6 +42,25 @@ jobs:
         # seed 脚本因此长期存活（运行必然 404）。
         run: uv run ruff check app tests alembic scripts
 
+      # ── 方案 6.6/6.7/6.14：三条「人工纪律 → 会失败的检查」门禁 ──
+      # 只跑一次（sqlite 档），因为都是静态扫描，与数据库方言无关。
+      - name: Permission points have real consumers (no fake switches)
+        if: matrix.db == 'sqlite'
+        # 42 个权限点若有一个「声明了但没任何端点判定」，它在矩阵里
+        # 可勾选却不起作用 —— 管理员以为收权了，实际什么都没发生。
+        run: uv run python scripts/check_permission_consumers.py
+
+      - name: Deprecation marker ratchet (only down)
+        if: matrix.db == 'sqlite'
+        # 「已废弃/已退役/兼容旧」标记只许减少。新增一个会让 CI 红，
+        # 促使作者删旧代码而不是再留一层兼容。
+        run: uv run python scripts/check_deprecation_ratchet.py
+
+      - name: .env.example in sync with config.py
+        if: matrix.db == 'sqlite'
+        # Settings 加了字段但 .env.example 没同步 → 部署时缺变量。
+        run: uv run python scripts/check_env_example.py
+
       # async 路径同步阻塞守卫（横切 9.1 P0：禁止在 async 函数体**直接**调
       # subprocess.run / time.sleep / requests.*）。同步闭包（def _run(): ...）
       # 经 asyncio.to_thread 派发是安全模式，守卫按「调用点所在的最内层函数
