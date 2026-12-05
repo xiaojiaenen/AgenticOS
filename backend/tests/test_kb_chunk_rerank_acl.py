@@ -201,7 +201,6 @@ def kb_env():
             content=_PAGE_CONTENT,
             summary=None,
             frontmatter_json="{}",
-            sources_json="[]",
             conflicts_json="[]",
             # 页级向量指向「现象」那一节：如果检索还在用页向量，
             # 查「随机抖动」就会被这一页以 0 相似度挡掉

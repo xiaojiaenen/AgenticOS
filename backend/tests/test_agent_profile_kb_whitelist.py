@@ -104,15 +104,18 @@ def test_update_rejects_inactive_and_invisible(tmp_path):
 
 def test_restore_defaults_clears_kb_whitelist(tmp_path):
     svc, SessionLocal, owner_id, _ = _setup(tmp_path)
-    # 造一个内置 profile 并绑定 KB
+    # 造一个内置 profile 并绑定 KB（关联表，替代已删除的 knowledge_base_ids_json）
     with SessionLocal() as db:
-        db.add(AgentProfileModel(
+        profile = AgentProfileModel(
             name="General", slug="general", response_mode="general",
             system_prompt="p", is_builtin=True, enabled=True, created_by=owner_id, owner_id=owner_id,
-            visibility="private", knowledge_base_ids_json="[1, 2]",
-        ))
+            visibility="private",
+        )
+        db.add(profile)
+        db.flush()
+        AgentProfileService._replace_kb_ids(db, profile.id, [1, 2])
         db.commit()
-        pid = db.scalar(select(AgentProfileModel.id).where(AgentProfileModel.slug == "general"))
+        pid = profile.id
     restored = svc.restore_defaults(pid, _owner(SessionLocal, owner_id))
     assert restored["knowledge_base_ids"] == []
 
@@ -135,5 +138,5 @@ def test_version_snapshot_and_rollback_include_kb_ids(tmp_path):
     assert set(snapshot["config"]["knowledge_base_ids"]) == {1}
     assert svc.restore_profile_version(pid, v1) is True
     with SessionLocal() as db:
-        row = db.get(AgentProfileModel, pid)
-        assert set(__import__("json").loads(row.knowledge_base_ids_json)) == {1}
+        # 回滚后关联表必须恢复成 v1 的白名单（替代已删除的 knowledge_base_ids_json）
+        assert set(AgentProfileService._load_kb_ids(db, pid)) == {1}

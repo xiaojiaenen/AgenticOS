@@ -61,13 +61,13 @@ def kb_env():
         p1 = KBWikiPageModel(
             knowledge_base_id=kb_id, title="概念 A", slug="concept-a",
             page_type="concept", content="这是概念 A 的内容，包含关键词 alpha。",
-            frontmatter_json="{}", sources_json="[]", conflicts_json="[]",
+            frontmatter_json="{}", conflicts_json="[]",
             authority_level="L1", is_active=True,
         )
         p2 = KBWikiPageModel(
             knowledge_base_id=kb_id, title="实体 B", slug="entity-b",
             page_type="entity", content="实体 B 的描述，关键词 beta。",
-            frontmatter_json="{}", sources_json="[]", conflicts_json="[]",
+            frontmatter_json="{}", conflicts_json="[]",
             authority_level="L1", is_active=True,
         )
         db.add_all([p1, p2]); db.commit(); db.refresh(p1); db.refresh(p2)

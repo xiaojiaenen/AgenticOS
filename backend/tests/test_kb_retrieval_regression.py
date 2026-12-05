@@ -129,7 +129,6 @@ def _insert_corpus():
                 page_type="concept",
                 content=content,
                 frontmatter_json="{}",
-                sources_json="[]",
                 conflicts_json="[]",
                 authority_level="L1",
                 is_active=True,

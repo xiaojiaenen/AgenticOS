@@ -92,7 +92,6 @@ def kb_fixture():
                 content=content,
                 summary=None,
                 frontmatter_json="{}",
-                sources_json="[]",
                 conflicts_json="[]",
                 embedding=pack_vector(vector),
                 authority_level="L1",

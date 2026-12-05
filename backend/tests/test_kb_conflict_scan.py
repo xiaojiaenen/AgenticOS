@@ -18,10 +18,11 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.core.security import create_access_token, hash_password
 from app.db.models import (
+    KBReviewItemLinkModel,
     KBReviewItemModel,
     KBWikiPageModel,
     KnowledgeBaseModel,
@@ -88,7 +89,6 @@ def scan_env():
                 page_type="concept",
                 content=_PAGE_A,
                 frontmatter_json="{}",
-                sources_json="[]",
                 conflicts_json="[]",
                 authority_level="L1",
                 is_active=True,
@@ -100,7 +100,6 @@ def scan_env():
                 page_type="concept",
                 content=_PAGE_B,
                 frontmatter_json="{}",
-                sources_json="[]",
                 conflicts_json="[]",
                 authority_level="L1",
                 is_active=True,
@@ -112,7 +111,6 @@ def scan_env():
                 page_type="concept",
                 content=_PAGE_C,
                 frontmatter_json="{}",
-                sources_json="[]",
                 conflicts_json="[]",
                 authority_level="L1",
                 is_active=True,
@@ -133,6 +131,15 @@ def scan_env():
     yield env
 
     with create_db_session() as db:
+        # 先删关联表：SQLite 默认不启用 PRAGMA foreign_keys，级联删除不生效，
+        # 残留的 (review_item_id, page_id) 行会撞下一轮测试的唯一约束。
+        item_ids = list(db.scalars(
+            select(KBReviewItemModel.id).where(KBReviewItemModel.knowledge_base_id == env["kb_id"])
+        ).all())
+        if item_ids:
+            db.execute(delete(KBReviewItemLinkModel).where(
+                KBReviewItemLinkModel.review_item_id.in_(item_ids)
+            ))
         db.execute(delete(KBReviewItemModel).where(KBReviewItemModel.knowledge_base_id == env["kb_id"]))
         db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.knowledge_base_id == env["kb_id"]))
         db.execute(delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == env["kb_id"]))
@@ -171,10 +178,18 @@ def test_scan_finds_contradiction_between_existing_pages(scan_env):
         assert len(items) == 1
         item = items[0]
         assert item.title.startswith("内容冲突")
-        # 两页都记进关联，前端才能跳转对照
-        related = item.related_page_ids_json
-        assert str(scan_env["page_ids"][0]) in related
-        assert str(scan_env["page_ids"][1]) in related
+        # 两页都记进关联表（替代已删除的 related_page_ids_json），
+        # 前端才能跳转对照
+        linked = set(
+            db.scalars(
+                select(KBReviewItemLinkModel.target_id).where(
+                    KBReviewItemLinkModel.review_item_id == item.id,
+                    KBReviewItemLinkModel.link_type == "page",
+                )
+            ).all()
+        )
+        assert scan_env["page_ids"][0] in linked
+        assert scan_env["page_ids"][1] in linked
         # 明确标注来源，便于区分编译期产出与巡检产出
         assert "定期巡检" in item.description
 
