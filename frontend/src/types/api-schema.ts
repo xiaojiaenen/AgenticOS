@@ -3532,6 +3532,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/agents/{slug}/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 公开页附件上传（受 allow_upload 控制）
+         * @description 匿名访客上传附件到自己的公开会话工作区。
+         *
+         *     三道闸（缺一不可）：
+         *     1. 发布者在配置里开启了 ``allow_upload``（默认关）；
+         *     2. 访问码正确（若发布者设置了）；
+         *     3. ``session_token`` 是本服务签发的、绑定本 slug 的会话 token
+         *        —— 否则任何人都能往别人的公开会话里塞文件。
+         */
+        post: operations["public_agent_upload_api_v1_public_agents__slug__upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/agents/{slug}/chat": {
         parameters: {
             query?: never;
@@ -3824,8 +3850,8 @@ export interface paths {
          * Get Scenario
          * @description L2 场景详情（含 ``atom_ids``）。
          *
-         *     ``atom_ids`` 按需取：列表页不需要，详情页才展开 —— 列表端点因此不必
-         *     为每一行反序列化一个数组。
+         *     ``atom_ids`` 按需取：列表页不需要，详情页才展开。成员关系来自
+         *     ``memories.scenario_id`` 外键（不再有冗余的 atom_ids_json）。
          */
         get: operations["get_scenario_api_v1_memory_scenarios__scenario_id__get"];
         put?: never;
@@ -6290,6 +6316,21 @@ export interface components {
         Body_probe_upload_api_v1_files_probe_post: {
             /** File */
             file: string;
+        };
+        /** Body_public_agent_upload_api_v1_public_agents__slug__upload_post */
+        Body_public_agent_upload_api_v1_public_agents__slug__upload_post: {
+            /** File */
+            file: string;
+            /**
+             * Session Token
+             * @default
+             */
+            session_token: string;
+            /**
+             * Access Code
+             * @default
+             */
+            access_code: string;
         };
         /** Body_upload_document_api_v1_knowledge_bases__kb_id__documents_post */
         Body_upload_document_api_v1_knowledge_bases__kb_id__documents_post: {
@@ -15628,6 +15669,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_agent_upload_api_v1_public_agents__slug__upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_public_agent_upload_api_v1_public_agents__slug__upload_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

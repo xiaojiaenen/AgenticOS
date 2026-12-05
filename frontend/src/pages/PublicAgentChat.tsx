@@ -26,6 +26,7 @@ import {
   SendHorizontal,
   Sparkles,
   Square,
+  X,
 } from 'lucide-react';
 import { PublicMarkdown } from '../components/public/PublicMarkdown';
 import { ChartMessage, type ChartMessagePayload } from '../components/a2ui/ChartMessage';
@@ -115,6 +116,10 @@ export const PublicAgentChat = () => {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  /** 已上传的附件（受 allow_upload 控制）。relPath 随消息一起发给智能体。 */
+  const [attachments, setAttachments] = useState<Array<{ name: string; relPath: string }>>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorKind, setErrorKind] = useState<ErrorKind>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   // 服务端签发的匿名会话 token。公开页不接受客户端自报 session_id
@@ -200,13 +205,37 @@ export const PublicAgentChat = () => {
     return () => root.removeAttribute('data-theme');
   }, [info?.theme]);
 
+  // embed 模式：响应宿主的可见性通知（widget 打开/关闭）。
+  // 关闭时中止在途流，避免用户在看不到的 iframe 里继续烧 token。
+  useEffect(() => {
+    if (!embedMode) return;
+    const onMessage = (e: MessageEvent) => {
+      const data = e.data as { type?: string; open?: boolean } | null;
+      if (!data || data.type !== 'agenticos:visibility') return;
+      if (!data.open) {
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setStreaming(false);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [embedMode]);
+
   const send = useCallback(async (rawText?: string) => {
     const text = (rawText ?? input).trim();
     if (!text || streaming) return;
     setInput('');
     setErrorKind(null);
     setErrorMsg(null);
-    const userItem: ChatItem = { id: `u-${Date.now()}`, role: 'user', text };
+    // 附件以「文件名 + 工作区相对路径」形式附在消息尾部交给智能体。
+    // 智能体用 read_text_file 等工具按 relPath 读取（与主站一致）。
+    const attachSuffix = attachments.length
+      ? '\n\n[附件]\n' + attachments.map((a) => `- ${a.name}（路径：${a.relPath}）`).join('\n')
+      : '';
+    setAttachments([]);
+    const fullText = text + attachSuffix;
+    const userItem: ChatItem = { id: `u-${Date.now()}`, role: 'user', text: fullText };
     const assistantId = `a-${Date.now()}`;
     setItems((prev) => [...prev, userItem, { id: assistantId, role: 'assistant', text: '' }]);
     setStreaming(true);
@@ -235,7 +264,7 @@ export const PublicAgentChat = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: text,
+          message: fullText,
           // 只传服务端签发的 token，不传 session_id
           session_token: sessionToken || undefined,
           access_code: accessCode || undefined,
@@ -390,6 +419,46 @@ export const PublicAgentChat = () => {
     setStreaming(false);
   }, []);
 
+  /** 附件上传（受发布者 allow_upload 控制）。
+   *
+   * 用 FormData 而不是 JSON：文件走 multipart。必须带 session_token ——
+   * 后端据此确认「这个文件属于你这条公开会话」，否则任何人都能往别人的
+   * 会话里塞文件。
+   */
+  const uploadFiles = useCallback(async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    try {
+      for (const file of Array.from(files)) {
+        const form = new FormData();
+        form.append('file', file);
+        form.append('session_token', sessionToken || '');
+        form.append('access_code', accessCode || '');
+        const resp = await fetch(`/api/v1/public/agents/${encodeURIComponent(slug)}/upload`, {
+          method: 'POST',
+          body: form,
+        });
+        if (!resp.ok) {
+          const body = await resp.json().catch(() => ({}));
+          setErrorKind('server');
+          setErrorMsg((body as { detail?: string }).detail || '附件上传失败');
+          return;
+        }
+        const data = (await resp.json()) as { filename: string; rel_path?: string };
+        setAttachments((prev) => [
+          ...prev,
+          { name: data.filename, relPath: data.rel_path || data.filename },
+        ]);
+      }
+    } catch {
+      setErrorKind('network');
+      setErrorMsg('附件上传失败，请检查网络');
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }, [slug, sessionToken, accessCode]);
+
   const regenerate = useCallback(() => {
     // 找到最后一条用户消息重发
     const lastUser = [...items].reverse().find((it) => it.role === 'user');
@@ -438,6 +507,30 @@ export const PublicAgentChat = () => {
   return (
     <div className={containerClass}>
       {!embedMode && <div className="aos-ambient-bg opacity-40" aria-hidden="true" />}
+      {/* PiP 长任务小窗：流式运行且用户滚离底部时浮起，显示进度 + 停止。
+          目的是让用户能一边读历史一边知道"还在跑"，而不是被一个空转的
+          输入框挡住。点「回到对话」滚回底部。 */}
+      {streaming && (
+        <div className="fixed bottom-24 right-4 z-30 flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-xs shadow-lg">
+          <Loader2 size={13} className="animate-spin text-[var(--ring)]" />
+          <span className="text-[var(--muted-foreground)]">正在生成…</span>
+          <button
+            type="button"
+            onClick={() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' })}
+            className="rounded-full px-2 py-0.5 text-[var(--foreground)] transition-colors hover:bg-[var(--surface-2)]"
+          >
+            查看
+          </button>
+          <button
+            type="button"
+            onClick={stop}
+            aria-label="停止生成"
+            className="rounded-full p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
+          >
+            <Square size={11} fill="currentColor" />
+          </button>
+        </div>
+      )}
       <header className="relative z-10 flex items-center gap-3 border-b border-[var(--border-subtle)] aos-glass-surface px-4 py-3">
         <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--primary)] text-sm font-semibold text-[var(--primary-foreground)]">
           {info.name.slice(0, 1)}
@@ -615,7 +708,52 @@ export const PublicAgentChat = () => {
         className="relative z-10 border-t border-[var(--border-subtle)] aos-glass-surface px-4 pt-3"
         style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
       >
+        <div className="mx-auto w-full max-w-[68ch]">
+          {/* 已上传附件：chip 列表（可移除） */}
+          {attachments.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {attachments.map((a, i) => (
+                <span
+                  key={`${a.relPath}-${i}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--foreground)]"
+                >
+                  <Paperclip size={11} />
+                  <span className="max-w-[16rem] truncate">{a.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${a.name}`}
+                    onClick={() => setAttachments((prev) => prev.filter((_, idx) => idx !== i))}
+                    className="rounded p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--foreground)]"
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
         <div className="mx-auto flex w-full max-w-[68ch] items-end gap-2">
+          {/* 附件按钮：仅发布者开启 allow_upload 时出现 */}
+          {info?.allow_upload && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => void uploadFiles(e.target.files)}
+              />
+              <button
+                type="button"
+                aria-label="添加附件"
+                disabled={streaming || uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--foreground)] disabled:opacity-40"
+              >
+                {uploading ? <Loader2 size={15} className="animate-spin" /> : <Paperclip size={15} />}
+              </button>
+            </>
+          )}
           <textarea
             rows={1}
             className="max-h-36 min-h-[40px] min-w-0 flex-1 resize-none rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-4 py-2.5 text-sm leading-relaxed text-[var(--foreground)] outline-none transition-colors focus:border-[var(--ring)] disabled:opacity-60"

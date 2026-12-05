@@ -18,6 +18,26 @@ from typing import Any
 from app.services.agent.native.tool_registry import ToolRegistry
 
 
+def _profile_kb_ids(db, profile_id: int) -> list[int]:
+    """读取智能体绑定的知识库 ID（关联表）。
+
+    知识库白名单从 `knowledge_base_ids_json` 改成了
+    `agent_profile_knowledge_bases` 关联表 —— 有外键、知识库删除后
+    不残留悬空 ID、也能反查「某个库被哪些智能体绑定」。
+    """
+    from sqlalchemy import select
+
+    from app.db.models import AgentProfileKnowledgeBaseModel
+
+    return list(
+        db.scalars(
+            select(AgentProfileKnowledgeBaseModel.knowledge_base_id)
+            .where(AgentProfileKnowledgeBaseModel.profile_id == profile_id)
+            .order_by(AgentProfileKnowledgeBaseModel.knowledge_base_id)
+        ).all()
+    )
+
+
 async def _current_owner_id() -> int | None:
     """从当前会话 contextvar 解析 owner user_id。"""
     from app.services.agent_service import _current_session_id
@@ -131,7 +151,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                 profile = db.get(AgentProfileModel, pid)
                 if profile is None:
                     return None
-                return [int(x) for x in _json.loads(profile.knowledge_base_ids_json or "[]")] or None
+                return _profile_kb_ids(db, profile.id) or None
 
         allowlist = await asyncio.to_thread(_profile_kb_allowlist)
         if allowlist is not None:
@@ -221,7 +241,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                         if pid:
                             profile = db.get(AgentProfileModel, pid)
                             if profile is not None:
-                                ids = [int(x) for x in _json.loads(profile.knowledge_base_ids_json or "[]")]
+                                ids = _profile_kb_ids(db, profile.id)
                                 if ids:
                                     allowlist = set(ids)
 
@@ -302,7 +322,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                         if pid:
                             profile = db.get(AgentProfileModel, pid)
                             if profile is not None:
-                                ids = [int(x) for x in json.loads(profile.knowledge_base_ids_json or "[]")]
+                                ids = _profile_kb_ids(db, profile.id)
                                 if ids and page.knowledge_base_id not in ids:
                                     return {"error": "当前智能体无权访问该页面"}
 
@@ -312,10 +332,9 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                 ):
                     return {"error": "无权访问该页面"}
 
-                try:
-                    sources = json.loads(page.sources_json) if page.sources_json else []
-                except json.JSONDecodeError:
-                    sources = []
+                from app.services.knowledge.sources import load_sources
+
+                sources = load_sources(db, page.id)
 
                 try:
                     conflicts = json.loads(page.conflicts_json) if page.conflicts_json else []

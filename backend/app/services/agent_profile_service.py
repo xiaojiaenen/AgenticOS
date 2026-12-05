@@ -726,9 +726,7 @@ class AgentProfileService:
             "tools_unrestricted": self._is_privileged_profile(db, profile),
             "visibility": profile.visibility or "private",
             "audience_mode": self._audience_mode(db, profile),
-            "knowledge_base_ids": [
-                int(x) for x in _json.loads(getattr(profile, "knowledge_base_ids_json", None) or "[]")
-            ],
+            "knowledge_base_ids": self._load_kb_ids(db, profile.id),
             "audience_users": [self._serialize_audience_user(user) for user in audience_users],
             "tools": self._merge_tools_with_catalog(tools, hidden_names=hidden_tools),
             "skills": [self._serialize_skill_reference(skill) for skill in skills],
@@ -876,9 +874,7 @@ class AgentProfileService:
             "tools_unrestricted": profile.owner_id is None or (profile.owner_id in privileged_owner_ids),
             "visibility": profile.visibility or "private",
             "audience_mode": self._audience_mode(db, profile),
-            "knowledge_base_ids": [
-                int(x) for x in _json.loads(getattr(profile, "knowledge_base_ids_json", None) or "[]")
-            ],
+            "knowledge_base_ids": self._load_kb_ids(db, profile.id),
             "audience_users": [self._serialize_audience_user(user) for user in audience_users],
             "tools": self._merge_tools_with_catalog(tools, hidden_names=hidden_tools),
             "skills": [self._serialize_skill_reference(skill) for skill in skills],
@@ -1325,6 +1321,37 @@ class AgentProfileService:
         return is_admin_like(user.role)
 
     @staticmethod
+    def _load_kb_ids(db: Session, profile_id: int) -> list[int]:
+        """读取智能体绑定的知识库 ID（关联表，按 id 升序保证稳定）。"""
+        from app.db.models import AgentProfileKnowledgeBaseModel
+
+        return list(
+            db.scalars(
+                select(AgentProfileKnowledgeBaseModel.knowledge_base_id)
+                .where(AgentProfileKnowledgeBaseModel.profile_id == profile_id)
+                .order_by(AgentProfileKnowledgeBaseModel.knowledge_base_id)
+            ).all()
+        )
+
+    @staticmethod
+    def _replace_kb_ids(db: Session, profile_id: int, kb_ids: list[int]) -> None:
+        """整体替换智能体的知识库绑定（先删后插，去重保序）。"""
+        from app.db.models import AgentProfileKnowledgeBaseModel
+
+        db.execute(
+            delete(AgentProfileKnowledgeBaseModel).where(
+                AgentProfileKnowledgeBaseModel.profile_id == profile_id
+            )
+        )
+        for kb_id in dict.fromkeys(int(i) for i in kb_ids):
+            db.add(
+                AgentProfileKnowledgeBaseModel(
+                    profile_id=profile_id, knowledge_base_id=kb_id
+                )
+            )
+        db.flush()
+
+    @staticmethod
     def _validate_kb_ids(db: Session, ids: list[int] | None, user: UserModel | None) -> list[int]:
         """校验知识库白名单：存在 + active + 对当前用户可见。
 
@@ -1401,12 +1428,14 @@ class AgentProfileService:
                     created_by=creator.id,
                     owner_id=creator.id,
                     visibility=request.visibility,
-                    knowledge_base_ids_json=_json.dumps(
-                        self._validate_kb_ids(db, request.knowledge_base_ids, creator)
-                    ),
                 )
                 db.add(profile)
                 db.flush()
+                # 知识库白名单写关联表（替代 knowledge_base_ids_json）
+                self._replace_kb_ids(
+                    db, profile.id,
+                    self._validate_kb_ids(db, request.knowledge_base_ids, creator),
+                )
                 self._ensure_profile_tools(db, profile, DEFAULT_MODE_TOOLS.get(request.response_mode))
                 db.flush()
                 if request.tools:
@@ -1490,8 +1519,9 @@ class AgentProfileService:
                 profile.visibility = request.visibility
             if request.knowledge_base_ids is not None:
                 # 统一口径：存在 + active + owner/admin/ACL 可见（与 create 一致）
-                profile.knowledge_base_ids_json = _json.dumps(
-                    self._validate_kb_ids(db, request.knowledge_base_ids, user)
+                self._replace_kb_ids(
+                    db, profile.id,
+                    self._validate_kb_ids(db, request.knowledge_base_ids, user),
                 )
             if request.tools is not None:
                 self._ensure_profile_tools(db, profile, DEFAULT_MODE_TOOLS.get(profile.response_mode))
@@ -1560,7 +1590,7 @@ class AgentProfileService:
             profile.visibility = "private"
             # 还原默认必须清空 KB 白名单（内置出厂定义不绑定任何知识库，
             # 否则"还原"后仍残留上次绑定的库）。
-            profile.knowledge_base_ids_json = _json.dumps([])
+            self._replace_kb_ids(db, profile.id, [])
             db.execute(
                 delete(AgentProfileAudienceModel).where(
                     AgentProfileAudienceModel.profile_id == profile.id
@@ -1712,9 +1742,7 @@ class AgentProfileService:
             "avatar": profile.avatar,
             "max_steps": profile.max_steps,
             "visibility": profile.visibility,
-            "knowledge_base_ids": _json.loads(
-                getattr(profile, "knowledge_base_ids_json", None) or "[]"
-            ),
+            "knowledge_base_ids": self._load_kb_ids(db, profile.id),
             "tools": [
                 {"tool_name": t.tool_name, "enabled": t.enabled, "requires_approval": t.requires_approval}
                 for t in tools
@@ -1810,7 +1838,7 @@ class AgentProfileService:
             # "回滚后工具和技能对了，但知识库绑定丢了"。
             if "visibility" in config:
                 profile.visibility = config["visibility"]
-            profile.knowledge_base_ids_json = _json.dumps(config.get("knowledge_base_ids") or [])
+            self._replace_kb_ids(db, profile_id, config.get("knowledge_base_ids") or [])
             db.execute(
                 delete(AgentProfileToolModel).where(AgentProfileToolModel.profile_id == profile_id)
             )
@@ -1984,9 +2012,7 @@ class AgentProfileService:
             approval_mode=approval_mode,
             is_admin_actor=is_admin_actor,
             allowed_tools=allowed_tools,
-            knowledge_base_ids=tuple(
-                int(x) for x in _json.loads(getattr(profile, "knowledge_base_ids_json", None) or "[]")
-            ),
+            knowledge_base_ids=tuple(self._load_kb_ids(db, profile.id)),
             owner_id=profile.owner_id,
         )
 

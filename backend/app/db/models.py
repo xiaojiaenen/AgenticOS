@@ -252,9 +252,10 @@ class AgentProfileModel(AuditColumnsMixin, Base):
     # 内置智能体被管理员改过的时间戳。非空 = 尊重现有配置，启动种子不再回写
     # 默认 prompt / 工具开关；清空（一键还原）后会重新跟随内置默认值。
     customized_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
-    # 智能体绑定的知识库白名单（JSON 数组 of kb_id）。空 = 不限制（按使用者
-    # 权限检索全部可见库）；非空 = 只检索这些库（仍需通过可见性过滤）。
-    knowledge_base_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 智能体绑定的知识库白名单改用 agent_profile_knowledge_bases 关联表
+    # （2026-12-05）。knowledge_base_ids_json 保留一版灰度：写入时双写，
+    # 读取时优先关联表、为空再回退 JSON，供存量库平滑过渡。
+    # 空 = 不限制（按使用者权限检索全部可见库）；非空 = 只检索这些库。
     max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     # 所有者：NULL = 平台内置（管理员可改、不可删）；有值 = 该用户自建，仅本人与管理员可管理
@@ -409,6 +410,27 @@ class SkillModel(AuditColumnsMixin, Base):
     usage_count: Mapped[int] = mapped_column(default=0)
     last_used_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
     visibility: Mapped[str] = mapped_column(String(16), default="private", index=True)  # private / team / restricted
+
+
+class AgentProfileKnowledgeBaseModel(Base):
+    """智能体 ↔ 知识库白名单（关联表，替代 ``agent_profiles.knowledge_base_ids_json``）。
+
+    原实现存 JSON ``[1,2]``：没有外键、知识库删除后留下悬空 ID、
+    也查不了「某个知识库被哪些智能体绑定」。
+    """
+    __tablename__ = "agent_profile_knowledge_bases"
+    __table_args__ = (
+        UniqueConstraint("profile_id", "knowledge_base_id", name="uq_agent_profile_kb"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    profile_id: Mapped[int] = mapped_column(
+        ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True
+    )
+    knowledge_base_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
 class AgentProfileSkillModel(Base):
@@ -773,7 +795,9 @@ class MemoryScenarioModel(Base):
     title: Mapped[str] = mapped_column(String(128))
     summary: Mapped[str] = mapped_column(Text)
     tags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
-    atom_ids_json: Mapped[str | None] = mapped_column(Text)  # [1,2,3]
+    # atom_ids_json 已删除（2026-12-05）：它是 memories.scenario_id 外键的
+    # 冗余副本 —— 成员关系早已通过 MemoryModel.scenario_id 表达（一对多），
+    # 存一份 JSON 列表只会漂移。查成员直接 `WHERE scenario_id = ?`。
     # conversation_ids_json 已删除（2026-12-05）：全仓只写不读的死字段。
     embedding_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_accessed_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, index=True)
@@ -986,13 +1010,44 @@ class KBWikiPageModel(Base):
     # 参考 Dify 的 Summary Auto-Gen；为空时检索只匹配正文
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     frontmatter_json: Mapped[str] = mapped_column(Text, default="{}")  # YAML frontmatter 结构化存储
-    sources_json: Mapped[str] = mapped_column(Text, default="[]")  # 溯源：["kb_document:3", "kb_document:7"]
+    # sources_json 已删除（2026-12-05）：改用 kb_page_sources 关联表，
+    # 读写走 services/knowledge/sources.py（对外仍是 "kb_document:3" 字符串契约）。
     embedding: Mapped[str | None] = mapped_column(Text, nullable=True)  # 向量 embedding
     authority_level: Mapped[str] = mapped_column(String(10), default="L1", index=True)  # L3 / L2 / L1 / L0
     conflicts_json: Mapped[str] = mapped_column(Text, default="[]")  # 冲突标记
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
+
+
+class KBPageSourceModel(Base):
+    """Wiki 页面的溯源来源（关联表，替代 ``kb_wiki_pages.sources_json``）。
+
+    原实现把来源存成 JSON 数组 ``["kb_document:3", "kb_document:7"]``：
+    没有外键、无法 join、改一个来源要全量重写、也查不了「哪些页面引用了
+    文档 3」。
+
+    来源是**字符串引用**而非纯 ID —— 可能指向文档（``kb_document``）或
+    页面（``kb_page``），所以拆成 ``source_type`` + ``source_id`` 两列。
+    """
+    __tablename__ = "kb_page_sources"
+    __table_args__ = (
+        UniqueConstraint("page_id", "source_type", "source_id", name="uq_kb_page_source"),
+        Index("ix_kb_page_sources_doc", "source_type", "source_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    page_id: Mapped[int] = mapped_column(
+        ForeignKey("kb_wiki_pages.id", ondelete="CASCADE"), index=True
+    )
+    # kb_document / kb_page（与旧 JSON 里的 "kb_document:3" 前缀一致）
+    source_type: Mapped[str] = mapped_column(String(32), default="kb_document")
+    source_id: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
+
+    def as_ref(self) -> str:
+        """还原成旧格式的引用串（API 对外契约保持不变）。"""
+        return f"{self.source_type}:{self.source_id}"
 
 
 class KBWikiLinkModel(Base):
@@ -1078,12 +1133,35 @@ class KBReviewItemModel(Base):
     title: Mapped[str] = mapped_column(String(500))
     description: Mapped[str] = mapped_column(Text, default="")
     options_json: Mapped[str] = mapped_column(Text, default="[]")  # 可选操作列表
-    related_page_ids_json: Mapped[str] = mapped_column(Text, default="[]")  # 关联的 Wiki 页面 ID
-    related_document_ids_json: Mapped[str] = mapped_column(Text, default="[]")  # 关联的原始文档 ID
+    # related_page_ids_json / related_document_ids_json 已删除（2026-12-05）：
+    # 改用 kb_review_item_links 关联表 —— 原实现要靠 Python 解析 JSON 才能
+    # 判断「这个页对是否已被标记」（conflict_scanner._existing_pairs 每次
+    # 把整批 JSON 拉进内存），改成关联表后可直接 SQL 查询。
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending / approved / rejected / resolved
     resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
     resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
+
+
+class KBReviewItemLinkModel(Base):
+    """审核项关联的资源（关联表，替代 ``kb_review_items.related_*_ids_json``）。
+
+    一个审核项可关联多个 Wiki 页面 / 原始文档，用 ``link_type`` 区分。
+    """
+    __tablename__ = "kb_review_item_links"
+    __table_args__ = (
+        UniqueConstraint("review_item_id", "link_type", "target_id", name="uq_kb_review_item_link"),
+        Index("ix_kb_review_item_links_target", "link_type", "target_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    review_item_id: Mapped[int] = mapped_column(
+        ForeignKey("kb_review_items.id", ondelete="CASCADE"), index=True
+    )
+    # page / document
+    link_type: Mapped[str] = mapped_column(String(16), default="page")
+    target_id: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 

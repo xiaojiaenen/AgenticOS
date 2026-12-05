@@ -358,18 +358,34 @@ class UserMemoryService:
         }
 
     async def list_scenarios(self, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        """列出用户 L2 场景块"""
-        from app.db.models import MemoryScenarioModel
+        """列出用户 L2 场景块（含成员 atom_ids）。
+
+        atom_ids 来自 ``memories.scenario_id`` 外键 —— 不再有冗余的
+        atom_ids_json 列。这里按场景分组一次性取回，避免 N+1。
+        """
+        from app.db.models import MemoryModel, MemoryScenarioModel
 
         def _run():
             with create_db_session() as db:
-                return db.scalars(
+                rows = db.scalars(
                     select(MemoryScenarioModel).where(
                         MemoryScenarioModel.user_id == user_id
                     ).order_by(MemoryScenarioModel.updated_at.desc()).limit(limit)
                 ).all()
+                if not rows:
+                    return [], {}
+                scenario_ids = [r.id for r in rows]
+                atom_rows = db.execute(
+                    select(MemoryModel.scenario_id, MemoryModel.id).where(
+                        MemoryModel.scenario_id.in_(scenario_ids)
+                    )
+                ).all()
+                by_scenario: dict[int, list[int]] = {}
+                for scenario_id, atom_id in atom_rows:
+                    by_scenario.setdefault(int(scenario_id), []).append(int(atom_id))
+                return rows, by_scenario
 
-        rows = await asyncio.to_thread(_run)
+        rows, atoms_by_scenario = await asyncio.to_thread(_run)
         import json
         return [
             {
@@ -377,7 +393,7 @@ class UserMemoryService:
                 "title": r.title,
                 "summary": r.summary,
                 "tags": json.loads(r.tags_json) if r.tags_json else [],
-                "atom_ids": json.loads(r.atom_ids_json) if r.atom_ids_json else [],
+                "atom_ids": atoms_by_scenario.get(r.id, []),
                 "access_count": r.access_count,
                 "updated_at": r.updated_at.isoformat() if r.updated_at else None,
             }

@@ -691,7 +691,8 @@ class MemoryPipeline:
                     title=str(sc.get("title", "未命名场景"))[:128],
                     summary=str(sc.get("summary", "")),
                     tags_json=json.dumps(sc.get("tags", []), ensure_ascii=False),
-                    atom_ids_json=json.dumps(atom_ids) if atom_ids else None,
+                    # 成员关系由 memories.scenario_id 外键表达（下方 _link），
+                    # 不再冗余存 atom_ids_json。
                 )
                 db.add(row)
                 db.commit()

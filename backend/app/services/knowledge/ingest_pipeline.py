@@ -228,15 +228,10 @@ class IngestPipeline:
             # 更新已有页面
             existing.content = draft.content
             existing.frontmatter_json = json.dumps(draft.frontmatter, ensure_ascii=False)
-            # 追加来源
-            try:
-                sources = json.loads(existing.sources_json) if existing.sources_json else []
-            except json.JSONDecodeError:
-                sources = []
-            source_ref = f"kb_document:{document_id}"
-            if source_ref not in sources:
-                sources.append(source_ref)
-            existing.sources_json = json.dumps(sources)
+            # 追加来源（关联表，已存在的不重复加）
+            from app.services.knowledge.sources import append_sources
+
+            append_sources(db, existing.id, [f"kb_document:{document_id}"])
             db.flush()
             return existing
         else:
@@ -244,14 +239,9 @@ class IngestPipeline:
             if existing:
                 existing.content = draft.content
                 existing.frontmatter_json = json.dumps(draft.frontmatter, ensure_ascii=False)
-                try:
-                    sources = json.loads(existing.sources_json) if existing.sources_json else []
-                except json.JSONDecodeError:
-                    sources = []
-                source_ref = f"kb_document:{document_id}"
-                if source_ref not in sources:
-                    sources.append(source_ref)
-                existing.sources_json = json.dumps(sources)
+                from app.services.knowledge.sources import append_sources
+
+                append_sources(db, existing.id, [f"kb_document:{document_id}"])
                 db.flush()
                 return existing
 
@@ -264,11 +254,14 @@ class IngestPipeline:
                 # 摘要取 frontmatter.summary（编译器已产出），参与检索命中
                 summary=(draft.frontmatter.get("summary") or None),
                 frontmatter_json=json.dumps(draft.frontmatter, ensure_ascii=False),
-                sources_json=json.dumps(draft.sources),
                 authority_level="L1",  # 默认自动编译
             )
             db.add(page)
             db.flush()
+            # 来源写关联表（需要 page.id）
+            from app.services.knowledge.sources import replace_sources
+
+            replace_sources(db, page.id, list(draft.sources or []))
             return page
 
     def _persist_wikilinks(
@@ -352,10 +345,25 @@ class IngestPipeline:
                 {"action": "merge", "label": "合并两者"},
                 {"action": "skip", "label": "跳过"},
             ]),
-            related_document_ids_json=json.dumps([document_id]),
-            related_page_ids_json=json.dumps([conflict.existing_page_id]) if conflict.existing_page_id else "[]",
         )
         db.add(review)
+        db.flush()
+        # 关联文档/页面写关联表（替代 related_*_ids_json）
+        from app.db.models import KBReviewItemLinkModel
+
+        db.add(
+            KBReviewItemLinkModel(
+                review_item_id=review.id, link_type="document", target_id=document_id
+            )
+        )
+        if conflict.existing_page_id:
+            db.add(
+                KBReviewItemLinkModel(
+                    review_item_id=review.id,
+                    link_type="page",
+                    target_id=conflict.existing_page_id,
+                )
+            )
         db.flush()
 
     def _slugify(self, text: str) -> str:

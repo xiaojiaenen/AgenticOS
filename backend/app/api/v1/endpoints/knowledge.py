@@ -746,15 +746,14 @@ def delete_document(
 
     removed_page_ids: list[int] = []
     for page in pages:
-        try:
-            sources = json.loads(page.sources_json) if page.sources_json else []
-        except json.JSONDecodeError:
-            sources = []
+        from app.services.knowledge.sources import load_sources, replace_sources
+
+        sources = load_sources(db, page.id)
         if source_ref not in sources:
             continue
         sources = [s for s in sources if s != source_ref]
         if sources:
-            page.sources_json = json.dumps(sources, ensure_ascii=False)
+            replace_sources(db, page.id, sources)
         else:
             # 仅由该文档生成 → 删除页面
             removed_page_ids.append(page.id)
@@ -918,6 +917,8 @@ def get_wiki_page(
     if not page or page.knowledge_base_id != kb_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="页面不存在")
 
+    from app.services.knowledge.sources import load_sources
+
     return WikiPageResponse(
         id=page.id,
         knowledge_base_id=page.knowledge_base_id,
@@ -925,7 +926,7 @@ def get_wiki_page(
         slug=page.slug,
         page_type=page.page_type,
         content=page.content,
-        sources=json.loads(page.sources_json) if page.sources_json else [],
+        sources=load_sources(db, page.id),
         authority_level=page.authority_level,
         created_at=page.created_at,
         updated_at=page.updated_at,

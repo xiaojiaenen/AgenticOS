@@ -979,15 +979,16 @@ class KnowledgeRetrieval:
         chunk_snippets = snippet_map
 
         results = []
+        # 来源一次性批量取回（避免逐页查关联表造成 N+1）
+        from app.services.knowledge.sources import load_sources_bulk
+
+        sources_by_page = load_sources_bulk(self.db, list(page_ids))
         for page_id in page_ids:
             page = pages.get(page_id)
             if not page:
                 continue
 
-            try:
-                sources = json.loads(page.sources_json) if page.sources_json else []
-            except json.JSONDecodeError:
-                sources = []
+            sources = sources_by_page.get(page.id, [])
 
             try:
                 conflicts = json.loads(page.conflicts_json) if page.conflicts_json else []

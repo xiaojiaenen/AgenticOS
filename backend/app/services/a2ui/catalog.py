@@ -167,6 +167,18 @@ def catalog_prompt() -> str:
         "4. 不要用未列出的组件名。\n"
         "5. Button 必须带 action，写法 {'event':{'name':'动作名'}}；只写 {name:...} 或缺 action 都会渲染失败。"
     )
+    lines.append("")
+    lines.append(
+        "常用组合（没有专门的卡片/测验组件，用下列原语组合）：\n"
+        "· 闪卡（flashcard）：Card 包 Column，内含 Text(h3)=问题 + Button('显示答案')；"
+        "答案放 updateDataModel，点按钮后渲染答案。\n"
+        "· 测验（quiz）：Column 里若干 Card，每个 Card = Text(题目) + "
+        "ChoicePicker(options=[...], variant='mutuallyExclusive', displayStyle='chips') + "
+        "Button('提交答案')。一次只出 3-5 题，不要一次塞 20 题。\n"
+        "· 进度（progress）：Text(caption)='3 / 10' + List(direction='horizontal') "
+        "里放小 Card 表示步骤（已完成用 Icon name='check'），"
+        "或用只读 Slider 展示百分比。不要画自定义进度条。"
+    )
     return "\n".join(lines)
 
 

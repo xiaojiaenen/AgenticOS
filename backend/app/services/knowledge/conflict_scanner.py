@@ -131,21 +131,34 @@ def _candidate_pairs(pages: list[dict]) -> list[tuple[int, int]]:
 
 
 def _existing_pairs(db: Session, kb_id: int) -> set[frozenset[int]]:
-    """已存在待裁决审核项的页面对集合（用于幂等去重）。"""
+    """已存在待裁决审核项的页面对集合（用于幂等去重）。
+
+    改关联表后的收益就在这里：原实现要把这批审核项的 JSON 全部拉进
+    Python 再逐条 `json.loads` 才能拼出页对；现在直接 join 关联表拿到
+    (审核项, 页面) 行，按审核项分组即可 —— 少一次序列化，且能走索引。
+    """
+    from app.db.models import KBReviewItemLinkModel
+
     rows = db.execute(
-        select(KBReviewItemModel.related_page_ids_json).where(
+        select(KBReviewItemModel.id, KBReviewItemLinkModel.target_id)
+        .join(
+            KBReviewItemLinkModel,
+            KBReviewItemLinkModel.review_item_id == KBReviewItemModel.id,
+        )
+        .where(
             KBReviewItemModel.knowledge_base_id == kb_id,
             KBReviewItemModel.review_type == "conflict_resolution",
             KBReviewItemModel.status.in_(_BLOCKING_STATUSES),
+            KBReviewItemLinkModel.link_type == "page",
         )
     ).all()
 
+    by_item: dict[int, list[int]] = {}
+    for item_id, page_id in rows:
+        by_item.setdefault(int(item_id), []).append(int(page_id))
+
     pairs: set[frozenset[int]] = set()
-    for (raw,) in rows:
-        try:
-            ids = [int(i) for i in json.loads(raw or "[]")]
-        except (ValueError, TypeError, json.JSONDecodeError):
-            continue
+    for ids in by_item.values():
         # 只有单页的旧记录（编译期产出）无法判断另一侧，按「与该页相关」全部拦掉
         for page_id in ids:
             pairs.add(frozenset({page_id}))
@@ -183,8 +196,8 @@ def _build_review_item(kb_id: int, a: dict, b: dict, nature: str) -> KBReviewIte
             ],
             ensure_ascii=False,
         ),
-        related_page_ids_json=json.dumps([a["id"], b["id"]]),
-        related_document_ids_json="[]",
+        # 关联页对改由调用方在 flush 后写 kb_review_item_links
+        # （需要先有 review_item.id）。
     )
 
 
@@ -252,7 +265,29 @@ def scan_knowledge_base(
             continue
 
         stats["conflicts_found"] += 1
-        db.add(_build_review_item(kb_id, page_a, page_b, conflict))
+        item = _build_review_item(kb_id, page_a, page_b, conflict)
+        db.add(item)
+        # 关联页对写关联表：需要 item.id，所以 flush 一次（仅新建时）。
+        # 先查后插而不是直接 add：SQLite 默认不启用 PRAGMA foreign_keys，
+        # 级联删除不生效，理论上可能残留同 (item_id, page_id) 行；唯一约束
+        # 撞上会让整批扫描失败。去重 + 存在性检查保证幂等。
+        db.flush()
+        from app.db.models import KBReviewItemLinkModel
+
+        for page_id in dict.fromkeys((page_a["id"], page_b["id"])):
+            exists = db.scalar(
+                select(KBReviewItemLinkModel.id).where(
+                    KBReviewItemLinkModel.review_item_id == item.id,
+                    KBReviewItemLinkModel.link_type == "page",
+                    KBReviewItemLinkModel.target_id == page_id,
+                )
+            )
+            if exists is None:
+                db.add(
+                    KBReviewItemLinkModel(
+                        review_item_id=item.id, link_type="page", target_id=page_id
+                    )
+                )
         existing.add(frozenset({page_a["id"], page_b["id"]}))
         stats["created"] += 1
 

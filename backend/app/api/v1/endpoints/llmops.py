@@ -17,7 +17,7 @@ import logging
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from sqlalchemy import delete, func, select
 
@@ -642,6 +642,83 @@ async def public_agent_og_html(slug: str) -> Response:
     return HTMLResponse(html, headers={"Cache-Control": "public, max-age=300"})
 
 
+#: 公开页允许上传的扩展名（与主站附件白名单一致）。
+_PUBLIC_UPLOAD_ALLOWED_EXT = frozenset({
+    "txt", "md", "csv", "json", "pdf", "docx", "xlsx", "pptx",
+    "png", "jpg", "jpeg", "webp", "gif",
+})
+
+#: 公开页上传单文件上限（比登录用户更严：匿名入口要防滥用）。
+_PUBLIC_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+
+
+@router.post("/public/agents/{slug}/upload", summary="公开页附件上传（受 allow_upload 控制）")
+async def public_agent_upload(
+    slug: str,
+    file: UploadFile = File(...),
+    session_token: str = Form(default=""),
+    access_code: str = Form(default=""),
+) -> dict[str, Any]:
+    """匿名访客上传附件到自己的公开会话工作区。
+
+    三道闸（缺一不可）：
+    1. 发布者在配置里开启了 ``allow_upload``（默认关）；
+    2. 访问码正确（若发布者设置了）；
+    3. ``session_token`` 是本服务签发的、绑定本 slug 的会话 token
+       —— 否则任何人都能往别人的公开会话里塞文件。
+    """
+    import asyncio
+    import mimetypes
+    import uuid as _uuid
+
+    from app.core.data_path import uploads_dir
+    from app.services.public_session import access_code_matches, resolve_session_from_token
+
+    profile, config = _published_agent_by_slug(slug)
+    if not bool(config.get("allow_upload", False)):
+        raise HTTPException(status_code=403, detail="该应用未开启附件上传")
+    if not access_code_matches(access_code, config.get("access_code")):
+        raise HTTPException(status_code=403, detail="访问码错误")
+
+    session_id = resolve_session_from_token(session_token, slug)
+    if session_id is None:
+        raise HTTPException(status_code=403, detail="会话无效，请刷新页面重试")
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="文件名不能为空")
+    safe_name = file.filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
+    if ext not in _PUBLIC_UPLOAD_ALLOWED_EXT:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型：{ext or '未知'}")
+
+    content = await file.read()
+    if len(content) > _PUBLIC_UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="文件大小不能超过 10MB")
+
+    # 公开会话的 user_id 用 0（不属于任何登录用户）；工作区按 session 隔离，
+    # 与登录用户的工作区物理分开，避免匿名文件混进某个用户目录。
+    upload_dir = uploads_dir(0, session_id, create=True)
+    stored_name = f"{_uuid.uuid4().hex[:12]}_{safe_name}"
+    stored_path = upload_dir / stored_name
+    await asyncio.to_thread(stored_path.write_bytes, content)
+
+    rel_path = None
+    try:
+        rel_path = str(stored_path.relative_to(upload_dir.parent))
+    except ValueError:
+        rel_path = None
+
+    return {
+        "filename": safe_name,
+        "size": len(content),
+        "mime_type": file.content_type
+        or mimetypes.guess_type(safe_name)[0]
+        or "application/octet-stream",
+        "rel_path": rel_path,
+        "session_id": session_id,
+    }
+
+
 @router.post(
     "/public/agents/{slug}/chat",
     summary="已发布应用对话（SSE，公开）",
@@ -740,59 +817,114 @@ _WIDGET_TEMPLATE = """(function () {
   var script = document.currentScript;
   var API = __API_BASE__;
   var SLUG = __SLUG__;
-  // 宿主可用 data-* 配置位置/主题/初始打开；默认值保持向后兼容。
+  // 宿主可用 data-* 配置；默认值保持向后兼容。
+  //   data-position  right | left
+  //   data-theme     auto | light | dark
+  //   data-brand     任意 CSS 颜色（气泡底色）
+  //   data-open      true = 首屏展开
+  //   data-label     气泡的无障碍标签
   var cfg = {
     position: (script && script.getAttribute('data-position')) || 'right',
     theme: (script && script.getAttribute('data-theme')) || 'auto',
     brand: (script && script.getAttribute('data-brand')) || '#18181b',
-    open: (script && script.getAttribute('data-open')) === 'true'
+    open: (script && script.getAttribute('data-open')) === 'true',
+    label: (script && script.getAttribute('data-label')) || '打开智能助手'
   };
-  var right = cfg.position === 'left' ? 'auto' : '24px';
-  var left = cfg.position === 'left' ? '24px' : 'auto';
+  var isLeft = cfg.position === 'left';
+  var side = isLeft ? 'left' : 'right';
+  var other = isLeft ? 'right' : 'left';
+
+  // auto 主题跟随宿主 prefers-color-scheme
+  var prefersDark = false;
+  try {
+    prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  } catch (e) {}
+  var resolvedTheme = cfg.theme === 'auto' ? (prefersDark ? 'dark' : 'light') : cfg.theme;
+
   var style = document.createElement('style');
   style.textContent = [
-    '.agos-launcher{position:fixed;right:' + right + ';left:' + left + ';bottom:24px;z-index:2147483000;',
-    'width:56px;height:56px;border-radius:50%;border:none;cursor:pointer;',
+    '.agos-launcher{position:fixed;' + side + ':24px;bottom:24px;z-index:2147483000;',
+    'width:56px;height:56px;border-radius:50%;border:none;cursor:pointer;padding:0;',
     'box-shadow:0 8px 24px rgba(0,0,0,.2);background:' + cfg.brand + ';',
-    'display:flex;align-items:center;justify-content:center;transition:transform .15s ease;}',
-    '.agos-launcher:hover{transform:translateY(-2px);}',
+    'display:flex;align-items:center;justify-content:center;',
+    'transition:transform .15s ease,box-shadow .15s ease;}',
+    '.agos-launcher:hover{transform:translateY(-2px);box-shadow:0 12px 28px rgba(0,0,0,.26);}',
+    '.agos-launcher:focus-visible{outline:2px solid ' + cfg.brand + ';outline-offset:3px;}',
     '.agos-launcher svg{width:24px;height:24px;fill:#fff;}',
-    '.agos-frame{position:fixed;right:' + right + ';left:' + left + ';bottom:92px;',
-    'z-index:2147483000;width:400px;height:600px;max-height:80vh;max-width:calc(100vw - 32px);',
-    'border:none;border-radius:16px;box-shadow:0 12px 40px rgba(0,0,0,.25);',
-    'display:none;background:#fff;}',
-    '.agos-frame.agos-open{display:block;}',
-    '@media (max-width:640px){.agos-frame{width:100vw;height:85vh;max-width:100vw;',
-    'right:0;left:0;bottom:0;border-radius:16px 16px 0 0;}}'
+    '.agos-frame{position:fixed;' + side + ':24px;bottom:92px;',
+    'z-index:2147483000;width:400px;height:600px;max-height:calc(100vh - 120px);',
+    'max-width:calc(100vw - 32px);border:none;border-radius:16px;',
+    'box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;background:' +
+      (resolvedTheme === 'dark' ? '#18181b' : '#fff') + ';',
+    'opacity:0;transform:translateY(8px);transition:opacity .18s ease,transform .18s ease;}',
+    '.agos-frame.agos-open{display:block;opacity:1;transform:translateY(0);}',
+    '@media (max-width:640px){.agos-frame{width:100vw;height:88vh;max-width:100vw;',
+    'max-height:88vh;' + side + ':0;' + other + ':0;bottom:0;border-radius:16px 16px 0 0;}}',
+    '@media (prefers-reduced-motion:reduce){',
+    '.agos-launcher,.agos-frame{transition:none;}}'
   ].join('');
   document.head.appendChild(style);
+
   var btn = document.createElement('button');
   btn.className = 'agos-launcher';
-  // 用 SVG 图标替代 emoji：跨平台一致，符合项目"克制装饰"的设计原则。
+  btn.type = 'button';
+  btn.setAttribute('aria-label', cfg.label);
+  btn.setAttribute('aria-expanded', 'false');
+  // SVG 图标而非 emoji：跨平台一致，符合项目"克制装饰"原则。
   btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.5 2 2 6.1 2 11.2c0 1.6.4 3.1 1.2 4.5L2 21l5.3-1.1c1.4.7 3 1.1 4.7 1.1 5.5 0 10-4.1 10-9.2S17.5 2 12 2z"/></svg>';
-  btn.setAttribute('aria-label', '打开智能助手');
+
   var frame = document.createElement('iframe');
   frame.className = 'agos-frame';
-  frame.title = '智能助手';
-  frame.src = API + '/app/' + SLUG + '?embed=1&theme=' + encodeURIComponent(cfg.theme);
+  frame.title = cfg.label;
+  // 懒加载：先不设 src（省一次完整 SPA 下载），首次打开才赋值。
+  var embedUrl = API + '/app/' + SLUG + '?embed=1&theme=' + encodeURIComponent(resolvedTheme);
   // 安全：iframe 内容与宿主不同源（不给 allow-same-origin），
   // 模型生成的页面读不到宿主的 localStorage / cookie。
-  frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-downloads');
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-downloads allow-modals');
   frame.allow = 'clipboard-write';
   frame.referrerPolicy = 'no-referrer';
-  function toggle() {
-    var open = frame.classList.toggle('agos-open');
-    // 通知宿主页面（可选监听 agenticos:widget-toggle 事件）
-    try { window.dispatchEvent(new CustomEvent('agenticos:widget-toggle', { detail: { open: open } })); } catch (e) {}
+  var loaded = false;
+
+  function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    frame.src = embedUrl;
   }
+
+  function setOpen(open) {
+    if (open) ensureLoaded();
+    frame.classList.toggle('agos-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    try {
+      window.dispatchEvent(new CustomEvent('agenticos:widget-toggle', { detail: { open: open } }));
+    } catch (e) {}
+    // 通知 iframe（公开页据此暂停轮询/清理定时器）
+    try {
+      frame.contentWindow.postMessage({ type: 'agenticos:visibility', open: open }, '*');
+    } catch (e) {}
+  }
+  function toggle() { setOpen(!frame.classList.contains('agos-open')); }
   btn.addEventListener('click', toggle);
-  // 公开页可通过 postMessage 请求关闭（例如"完成"按钮）
+
+  // 公开页 → 宿主的消息：
+  //   agenticos:close   请求关闭
+  //   agenticos:resize  请求高度（移动端全屏时用）
   window.addEventListener('message', function (e) {
-    if (e.source === frame.contentWindow && e.data && e.data.type === 'agenticos:close') {
-      frame.classList.remove('agos-open');
+    if (e.source !== frame.contentWindow || !e.data) return;
+    var type = e.data.type;
+    if (type === 'agenticos:close') {
+      setOpen(false);
+    } else if (type === 'agenticos:resize' && typeof e.data.height === 'number') {
+      frame.style.height = Math.max(240, Math.min(e.data.height, window.innerHeight - 120)) + 'px';
     }
   });
-  if (cfg.open) frame.classList.add('agos-open');
+
+  // Esc 关闭（键盘可达）
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && frame.classList.contains('agos-open')) setOpen(false);
+  });
+
+  if (cfg.open) setOpen(true);
   document.body.appendChild(btn);
   document.body.appendChild(frame);
 })();

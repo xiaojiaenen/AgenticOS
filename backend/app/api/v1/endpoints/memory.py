@@ -296,19 +296,27 @@ async def get_scenario(
 ) -> dict:
     """L2 场景详情（含 ``atom_ids``）。
 
-    ``atom_ids`` 按需取：列表页不需要，详情页才展开 —— 列表端点因此不必
-    为每一行反序列化一个数组。
+    ``atom_ids`` 按需取：列表页不需要，详情页才展开。成员关系来自
+    ``memories.scenario_id`` 外键（不再有冗余的 atom_ids_json）。
     """
     def _run():
         with create_db_session() as db:
-            return db.scalar(
+            row = db.scalar(
                 select(MemoryScenarioModel).where(
                     MemoryScenarioModel.id == scenario_id,
                     MemoryScenarioModel.user_id == current_user.id,
                 )
             )
+            if row is None:
+                return None, []
+            atom_ids = list(
+                db.scalars(
+                    select(MemoryModel.id).where(MemoryModel.scenario_id == scenario_id)
+                ).all()
+            )
+            return row, atom_ids
 
-    row = await asyncio.to_thread(_run)
+    row, atom_ids = await asyncio.to_thread(_run)
     if row is None:
         raise HTTPException(status_code=404, detail="场景不存在")
     return {
@@ -316,7 +324,7 @@ async def get_scenario(
         "title": row.title,
         "summary": row.summary,
         "tags": json.loads(row.tags_json) if row.tags_json else [],
-        "atom_ids": json.loads(row.atom_ids_json) if row.atom_ids_json else [],
+        "atom_ids": atom_ids,
         "access_count": row.access_count,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
