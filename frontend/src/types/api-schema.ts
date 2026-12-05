@@ -547,6 +547,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/sessions/{session_id}/messages/page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 分页读取会话消息（游标）
+         * @description 游标分页读取历史消息，用于前端「上滑加载更早」。
+         *
+         *     不传 ``before_id`` = 取最新一页；传上一页最早消息的 ``row_id`` = 取更早一页。
+         *     响应 ``{"messages": [...], "has_more": bool, "next_cursor": int|null}``。
+         *
+         *     为什么不复用 ``GET /messages`` 做 offset 分页：消息会持续追加，offset
+         *     在新增后会整体错位（重复或漏条）；id 单调递增且稳定，适合做游标。
+         */
+        get: operations["get_session_messages_page_api_v1_agent_sessions__session_id__messages_page_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/sessions/{session_id}/messages": {
         parameters: {
             query?: never;
@@ -3482,6 +3508,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/agents/{slug}/og": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 分享卡 HTML（服务端渲染，供社交爬虫）
+         * @description 给社交爬虫返回带 OpenGraph 的极小 HTML。
+         *
+         *     为什么必须服务端渲染：Twitter/微信/钉钉的抓取器**不执行 JS**，
+         *     SPA 里用 JS 改 <meta> 它们看不到。nginx 按 User-Agent 把 bot 分流到
+         *     本端点，真人用户仍走前端 SPA。
+         */
+        get: operations["public_agent_og_html_api_v1_public_agents__slug__og_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/agents/{slug}/chat": {
         parameters: {
             query?: never;
@@ -3747,9 +3797,37 @@ export interface paths {
         };
         /**
          * List Scenarios
-         * @description L2 场景列表（当前用户的场景块）
+         * @description L2 场景列表（当前用户的场景块）。
+         *
+         *     列表**不返回** ``atom_ids``：它是内嵌 ID 数组，列表页用不到，逐条
+         *     `json.loads` 纯属浪费。需要时走 ``GET /scenarios/{id}``。
+         *
+         *     offset 分页：此前只有 limit，第 51 个之后的场景永远看不到。
          */
         get: operations["list_scenarios_api_v1_memory_scenarios_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memory/scenarios/{scenario_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Scenario
+         * @description L2 场景详情（含 ``atom_ids``）。
+         *
+         *     ``atom_ids`` 按需取：列表页不需要，详情页才展开 —— 列表端点因此不必
+         *     为每一行反序列化一个数组。
+         */
+        get: operations["get_scenario_api_v1_memory_scenarios__scenario_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -10031,6 +10109,42 @@ export interface operations {
             };
         };
     };
+    get_session_messages_page_api_v1_agent_sessions__session_id__messages_page_get: {
+        parameters: {
+            query?: {
+                before_id?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_session_messages_api_v1_agent_sessions__session_id__messages_get: {
         parameters: {
             query?: never;
@@ -15496,6 +15610,37 @@ export interface operations {
             };
         };
     };
+    public_agent_og_html_api_v1_public_agents__slug__og_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     public_agent_chat_api_v1_public_agents__slug__chat_post: {
         parameters: {
             query?: never;
@@ -16089,9 +16234,43 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_scenario_api_v1_memory_scenarios__scenario_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scenario_id: number;
+            };
             cookie?: never;
         };
         requestBody?: never;
