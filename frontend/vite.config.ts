@@ -4,6 +4,46 @@ import legacy from '@vitejs/plugin-legacy';
 import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 
+// 手工分包表。
+//
+// **vite 8 换成了 rolldown 引擎**：`output.manualChunks` 只接受函数形式，
+// 原来那种 `{ 'react-core': ['react', ...] }` 对象式会直接抛
+// `TypeError: manualChunks is not a function` 让构建失败。
+//
+// 对象式还会自动把「仅被该 chunk 使用」的传递依赖一起吸进去，函数式不会 ——
+// 所以 scheduler / zrender / prismjs 这类必须显式列全，否则会散出一批小 chunk。
+const CHUNK_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['react-core', ['react', 'react-dom', 'scheduler', 'react-router-dom']],
+  ['motion-vendor', ['motion', 'framer-motion', 'motion-dom', 'motion-utils']],
+  // mermaid 不在此列出 —— 它仅被动态 import（ChatMessageSubComponents 的
+  // import('mermaid')），列进来会废掉懒加载语义、打进首屏。
+  ['markdown-vendor', [
+    'react-markdown',
+    'remark-gfm',
+    'remark-math',
+    'rehype-katex',
+    'katex',
+    'react-syntax-highlighter',
+  ]],
+  // lucide-react 被聊天组件直接静态 import，放进 admin-vendor 会让聊天页
+  // 加载 recharts；不列它，跟随使用方 chunk 拆分。
+  ['admin-vendor', ['recharts']],
+  // echarts 仅被动态 import（import('echarts')），但实测会被并入首屏 entry，
+  // 显式独立成 chunk 保证懒加载；zrender 是它唯一的依赖，一起收进来。
+  ['echarts-vendor', ['echarts', 'zrender']],
+];
+
+function manualChunks(id: string): string | undefined {
+  if (!id.includes('node_modules')) return undefined;
+  const normalized = id.replace(/\\/g, '/');
+  for (const [chunkName, packages] of CHUNK_GROUPS) {
+    for (const pkg of packages) {
+      if (normalized.includes(`/node_modules/${pkg}/`)) return chunkName;
+    }
+  }
+  return undefined;
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
   const apiProxyTarget = env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8001';
@@ -23,7 +63,9 @@ export default defineConfig(({ mode }) => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, 'src'),
+        // vite 8 的 configLoader: 'native' 计划成为默认，那时 __dirname 不可用
+        // （构建会告警）。import.meta.dirname 是等价且前向兼容的写法。
+        '@': path.resolve(import.meta.dirname, 'src'),
       },
     },
     server: {
@@ -53,27 +95,7 @@ export default defineConfig(({ mode }) => {
       cssTarget: 'chrome85',
       rollupOptions: {
         output: {
-          manualChunks: {
-            'react-core': ['react', 'react-dom', 'react-router-dom'],
-            'motion-vendor': ['motion'],
-            // 注意：mermaid / echarts（含 zrender）不在此列出 —— 两者仅被动态 import
-            // （ChatMessageSubComponents 的 import('mermaid') / import('echarts')），
-            // 加入 manualChunks 会废掉动态导入的懒加载语义，打进首屏 chunk。
-            'markdown-vendor': [
-              'react-markdown',
-              'remark-gfm',
-              'remark-math',
-              'rehype-katex',
-              'katex',
-              'react-syntax-highlighter',
-            ],
-            // lucide-react 被聊天组件（ChatMessage 等）直接静态 import，
-            // 放入 admin-vendor 会导致聊天页加载 recharts；移除后跟随使用方 chunk 拆分。
-            'admin-vendor': ['recharts'],
-            // echarts 仅被动态 import（import('echarts')），但实测仍会被并入首屏 entry chunk，
-            // 显式独立成 chunk 保证懒加载（zrender 作为其唯一依赖会被一并归入该 chunk）。
-            'echarts-vendor': ['echarts'],
-          },
+          manualChunks,
         },
       },
     },

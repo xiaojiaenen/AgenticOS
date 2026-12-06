@@ -19,10 +19,10 @@ jobs:
         # 在所有方言下验证。PG/MySQL 用服务容器起临时实例；SQLite 是默认档。
         db: [sqlite, postgres, mysql]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
 
@@ -175,9 +175,9 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: frontend/.nvmrc
           cache: npm
@@ -255,14 +255,14 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: frontend/.nvmrc
           cache: npm
@@ -300,12 +300,16 @@ jobs:
 
       # 建 e2e 测试账号（第一个注册用户自动成为 admin）
       - name: Seed e2e account
+        id: seed_e2e
         env:
           E2E_EMAIL: tester@agenticos.dev
           E2E_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
         run: |
+          # 没配 secret 就整段 e2e 跳过。此前这里 exit 0 但没设 E2E_READY，
+          # 下游 `if: env.E2E_READY != 'skip'` 恒为真 → e2e 照跑 → 因缺密码失败。
           if [ -z "$E2E_PASSWORD" ]; then
             echo "::warning::未配置 E2E_TEST_PASSWORD secret，跳过 e2e"
+            echo "E2E_READY=skip" >> "$GITHUB_ENV"
             exit 0
           fi
           curl -sf -X POST http://127.0.0.1:8001/api/v1/auth/register \
@@ -336,7 +340,7 @@ jobs:
 
       - name: Upload e2e artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-report
           path: |

@@ -10,7 +10,7 @@ dependencies = [
     "python-multipart>=0.0.20,<1.0.0",
     "pydantic-settings>=2.10.0,<3.0.0",
     "sqlalchemy>=2.0.44,<3.0.0",
-    "uvicorn[standard]>=0.35.0,<1.0.0",
+    "uvicorn[standard]>=0.55.0,<1.0.0",
     # （wuwei 框架已按迁移方案完全退役，见 docs/design/wuwei迁移LangChain方案.md）
     # 下面两个是**直接依赖**，必须显式声明，不能靠传递依赖侥幸拿到：
     # - httpx：app/ 下 14 个文件直接 import（外部系统、图像工具、鉴权代理等）。
@@ -28,7 +28,7 @@ dependencies = [
     # 5→8 之间未变，已实测通过。
     "redis>=8.0.0,<9.0.0",
     "cryptography>=44.0.0,<45.0.0",
-    "cachetools>=5.0.0,<6.0.0",
+    "cachetools>=8.0.5,<9.0.0",
     "alembic>=1.14.0,<2.0.0",
     "playwright>=1.49.0",
     "pyyaml>=6.0.0",
@@ -72,8 +72,8 @@ dependencies = [
     # 沿用现有 traces 展示；不接 Langfuse（外部系统）/ 不部署 collector。
     "opentelemetry-api>=1.29.0,<2.0.0",
     "opentelemetry-sdk>=1.29.0,<2.0.0",
-    "llama-index-core>=0.12.0,<0.13.0",
-    "llama-index-retrievers-bm25>=0.5.2",
+    "llama-index-core>=0.14.26,<0.15.0",
+    "llama-index-retrievers-bm25>=0.9.0",
     "deepagents==0.7.41",
 ]
 
@@ -89,7 +89,7 @@ litellm = ["litellm>=1.80.0"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8.4.0,<9.0.0",
+    "pytest>=9.2.0,<10.0.0",
     # tests/ 下 30+ 个用例用 @pytest.mark.asyncio 驱动 async 测试；
     # 不声明的话 uv sync 出的干净环境里它们全部以
     # "async def functions are not natively supported" 失败（本地能跑只是因为

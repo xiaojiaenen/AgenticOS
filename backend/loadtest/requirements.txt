@@ -6,5 +6,5 @@
 # 刻意不写进 pyproject：locust 只在压测机上跑，进了主依赖会拖慢
 # 容器镜像构建并扩大攻击面（locust 是个 Web 服务）。
 
-locust>=2.32.0
+locust>=2.48.0
 httpx>=0.27.0
