@@ -213,7 +213,7 @@ def test_shared_pool_empty_maps_to_503(enterprise_provider, monkeypatch) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_direct_usage_recorder_writes_event_with_requesting_user():
+def test_direct_usage_recorder_writes_event_with_requesting_user(user_id):
     """直通用量记进 agent_usage_events，user_id 是发起人，credential_id 是实际号。"""
     from app.services.llm_providers.route import attach_route
     from app.services.usage_recorder import record_direct_usage
@@ -235,7 +235,7 @@ def test_direct_usage_recorder_writes_event_with_requesting_user():
     before = _usage_count()
     ok = _run_async(
         record_direct_usage(
-            user_id=1234,
+            user_id=user_id,
             gateway=gateway,
             usage={"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
             model_name="gpt-test",
@@ -247,7 +247,7 @@ def test_direct_usage_recorder_writes_event_with_requesting_user():
     with create_db_session() as db:
         row = db.scalars(
             select(AgentUsageEventModel)
-            .where(AgentUsageEventModel.user_id == 1234)
+            .where(AgentUsageEventModel.user_id == user_id)
             .order_by(AgentUsageEventModel.id.desc())
             .limit(1)
         ).first()

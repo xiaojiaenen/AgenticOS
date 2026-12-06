@@ -189,8 +189,9 @@ class TestPlatformModeGuide:
         monkeypatch.setattr(ManifestAIService, "generate_draft", fake_generate)
 
         sid = f"sess-plat-{uuid4().hex[:8]}"
+        # apps.owner_user_id 是外键，必须指向真实用户（SQLite 不校验才一直没暴露）
         tokens = [
-            data_path._current_user_id.set(1),
+            data_path._current_user_id.set(_make_test_user()),
             data_path._current_session_id.set(sid),
         ]
         try:

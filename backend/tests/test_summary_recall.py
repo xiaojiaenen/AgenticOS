@@ -9,6 +9,28 @@ from app.db.session import create_db_session
 from app.services.knowledge.retrieval import KnowledgeRetrieval
 
 
+def _ensure_owner() -> int:
+    """取或建一个真实用户（knowledge_bases.owner_id 是外键）。
+
+    历史上这里写死 ``owner_id=1`` —— SQLite 不校验外键所以一直能过，
+    PG/MySQL 会以 ForeignKeyViolation 拒绝。
+    """
+    from app.db.models import UserModel
+
+    with create_db_session() as db:
+        user = db.query(UserModel).order_by(UserModel.id).first()
+        if user is not None:
+            return int(user.id)
+        user = UserModel(
+            email="summary-recall@example.test", name="Summary Recall",
+            password_hash="x", role="admin", is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return int(user.id)
+
+
 @pytest.fixture
 def kb_with_pages():
     """构造一个知识库：正文不含关键词，但标题/摘要含——用于验证扩展召回。
@@ -23,7 +45,7 @@ def kb_with_pages():
             db.rollback()
             return int(existing.id)
         kb = KnowledgeBaseModel(
-            owner_id=1,
+            owner_id=_ensure_owner(),
             name="摘要检索测试库",
             slug="summary-recall-test",
             description="验证标题/摘要参与召回",
