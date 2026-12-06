@@ -53,7 +53,7 @@
     "kubai-icons-react": "^0.16.0",
     "lucide-react": "^0.546.0",
     "mermaid": "^11.14.0",
-    "motion": "^12.23.24",
+    "motion": "^14.14.0",
     "ogl": "^1.0.11",
     "openapi-fetch": "^0.14.1",
     "radix-ui": "^1.6.7",
