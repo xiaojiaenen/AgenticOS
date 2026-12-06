@@ -121,7 +121,7 @@ class UserEmailCredentialsModel(Base):
     __tablename__ = "user_email_credentials"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
     email_address: Mapped[str] = mapped_column(String(255))
     # 可空：0004 迁移会把明文残留置 NULL 清除；声明 NOT NULL 会让该迁移
     # 在有存量的库上撞约束（见 0041_email_credential_nullable 迁移）。
@@ -141,7 +141,7 @@ class AuthSessionModel(Base):
     __tablename__ = "auth_sessions"
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(AppDateTime(), index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
@@ -155,8 +155,8 @@ class AgentSessionModel(Base):
     __table_args__ = (Index("ix_agent_sessions_user_updated", "user_id", "updated_at"),)
 
     session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
-    agent_profile_id: Mapped[int | None] = mapped_column(ForeignKey("agent_profiles.id"), nullable=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    agent_profile_id: Mapped[int | None] = mapped_column(ForeignKey("agent_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
     system_prompt: Mapped[str] = mapped_column(Text)
     max_steps: Mapped[int] = mapped_column(Integer, default=10)
     parallel_tool_calls: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -183,8 +183,8 @@ class AgentUsageEventModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
-    agent_profile_id: Mapped[int | None] = mapped_column(ForeignKey("agent_profiles.id"), nullable=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    agent_profile_id: Mapped[int | None] = mapped_column(ForeignKey("agent_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
     session_id: Mapped[str] = mapped_column(String(128), index=True)
     model_name: Mapped[str] = mapped_column(String(128), index=True)
     response_mode: Mapped[str] = mapped_column(String(32), default="general", index=True)
@@ -257,9 +257,9 @@ class AgentProfileModel(AuditColumnsMixin, Base):
     # 读取时优先关联表、为空再回退 JSON，供存量库平滑过渡。
     # 空 = 不限制（按使用者权限检索全部可见库）；非空 = 只检索这些库。
     max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     # 所有者：NULL = 平台内置（管理员可改、不可删）；有值 = 该用户自建，仅本人与管理员可管理
-    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     # private = 仅自己可见可用；public = 可出现在商店供他人安装
     visibility: Mapped[str] = mapped_column(String(16), default="private", index=True)
     # ── 启用范围（授权 ACL）──
@@ -285,12 +285,12 @@ class AgentProfileVersionModel(Base):
     __tablename__ = "agent_profile_versions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     version: Mapped[int] = mapped_column(Integer)
     # 整份可回滚配置：system_prompt/response_mode/max_steps + 工具与技能清单
     config_json: Mapped[str] = mapped_column(Text)
     note: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
@@ -343,7 +343,7 @@ class EvalDatasetModel(AuditColumnsMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(120))
     description: Mapped[str] = mapped_column(Text, default="")
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
@@ -364,7 +364,7 @@ class EvalRunModel(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     dataset_id: Mapped[int] = mapped_column(ForeignKey("agent_eval_datasets.id"), index=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     profile_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="running", index=True)  # running/done/error
     total: Mapped[int] = mapped_column(Integer, default=0)
@@ -382,7 +382,7 @@ class AgentProfileToolModel(Base):
     __table_args__ = (UniqueConstraint("profile_id", "tool_name", name="uq_agent_profile_tool"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     tool_name: Mapped[str] = mapped_column(String(64), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -399,7 +399,7 @@ class SkillModel(AuditColumnsMixin, Base):
     description: Mapped[str] = mapped_column(Text, default="")
     root_dir: Mapped[str] = mapped_column(String(767), unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
@@ -438,7 +438,7 @@ class AgentProfileSkillModel(Base):
     __table_args__ = (UniqueConstraint("profile_id", "skill_id", name="uq_agent_profile_skill"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     skill_id: Mapped[int] = mapped_column(ForeignKey("skills.id"), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
@@ -449,8 +449,8 @@ class UserInstalledAgentModel(Base):
     __table_args__ = (UniqueConstraint("user_id", "profile_id", name="uq_user_installed_agent"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     installed_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
@@ -460,8 +460,8 @@ class AgentProfileAudienceModel(Base):
     __table_args__ = (UniqueConstraint("profile_id", "user_id", name="uq_agent_profile_audience"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
@@ -577,7 +577,7 @@ class AgentProfileMCPServerModel(Base):
     __table_args__ = (UniqueConstraint("profile_id", "server_name", name="uq_profile_mcp_server"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     server_name: Mapped[str] = mapped_column(String(120), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
@@ -588,7 +588,7 @@ class VideoArtifactModel(Base):
 
     artifact_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(128), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     project_id: Mapped[str] = mapped_column(String(64), index=True)
     title: Mapped[str] = mapped_column(String(256))
     video_path: Mapped[str] = mapped_column(Text)
@@ -624,7 +624,7 @@ class AnnouncementModel(AuditColumnsMixin, Base):
     show_once: Mapped[bool] = mapped_column(Boolean, default=True)
     starts_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True, index=True)
     ends_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True, index=True)
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
@@ -635,7 +635,7 @@ class ApiKeyModel(AuditColumnsMixin, Base):
     __tablename__ = "api_keys"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(128), default="default")
     prefix: Mapped[str] = mapped_column(String(32), index=True)
     key_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
@@ -673,8 +673,8 @@ class WebsiteDeployModel(Base):
     # 访问统计：凡经过本平台站点端点的请求都计数（含作品库外链 / 私密签名访问）
     view_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_viewed_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
-    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
@@ -696,7 +696,7 @@ class PublishedItemModel(Base):
     session_id: Mapped[str] = mapped_column(String(128), index=True)
     # 指向源产物：ppt = artifact_id；document/sheet = 工作区目录名
     source_ref: Mapped[str] = mapped_column(String(160), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(200), default="")
     description: Mapped[str] = mapped_column(Text, default="")
     # 文件型产物只能公开（用户明确要求）
@@ -711,8 +711,8 @@ class PublishedItemModel(Base):
     cover_path: Mapped[str | None] = mapped_column(String(300), nullable=True)
     view_count: Mapped[int] = mapped_column(Integer, default=0)
     last_viewed_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
-    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
-    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
@@ -745,7 +745,7 @@ class MemoryModel(AuditColumnsMixin, Base):
     __tablename__ = "memories"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     content: Mapped[str] = mapped_column(Text)
     memory_type: Mapped[str] = mapped_column(String(32), default="fact")
     importance: Mapped[float] = mapped_column(default=0.5)
@@ -765,7 +765,7 @@ class MemoryModel(AuditColumnsMixin, Base):
 
     # 知识库扩展字段
     scope: Mapped[str] = mapped_column(String(10), default="user", index=True)  # user / org
-    knowledge_base_id: Mapped[int | None] = mapped_column(ForeignKey("knowledge_bases.id"), nullable=True, index=True)
+    knowledge_base_id: Mapped[int | None] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="SET NULL"), nullable=True, index=True)
     authority_level: Mapped[str] = mapped_column(String(10), default="L1", index=True)  # L3 / L2 / L1 / L0
 
 
@@ -777,7 +777,7 @@ class MemoryConversationModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     user_message: Mapped[str] = mapped_column(Text)
     assistant_message: Mapped[str] = mapped_column(Text)
@@ -791,7 +791,7 @@ class MemoryScenarioModel(Base):
     __tablename__ = "memory_scenarios"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(128))
     summary: Mapped[str] = mapped_column(Text)
     tags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -811,7 +811,7 @@ class MemoryPersonaModel(Base):
     __tablename__ = "memory_personas"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
     identity_json: Mapped[str] = mapped_column(Text, default="{}")
     preferences_json: Mapped[str] = mapped_column(Text, default="{}")
     tech_stack_json: Mapped[str] = mapped_column(Text, default="[]")
@@ -861,7 +861,7 @@ class ExternalSystemModel(AuditColumnsMixin, Base):
     visibility: Mapped[str] = mapped_column(String(16), default="public", index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     default_credential_data_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, comment="管理员默认凭据(加密JSON)")
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
@@ -871,7 +871,7 @@ class ExternalUserCredentialModel(Base):
     __table_args__ = (UniqueConstraint("user_id", "system_id", name="uq_user_ext_credential"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     system_id: Mapped[int] = mapped_column(ForeignKey("external_systems.id"), index=True)
     credential_data_encrypted: Mapped[str] = mapped_column(Text, default="")
     oauth_access_token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -929,7 +929,7 @@ class AgentProfileExternalSystemModel(Base):
     __table_args__ = (UniqueConstraint("profile_id", "system_id", name="uq_profile_ext_system"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("agent_profiles.id", ondelete="CASCADE"), index=True)
     system_id: Mapped[int] = mapped_column(ForeignKey("external_systems.id"), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
@@ -962,7 +962,7 @@ class KnowledgeBaseModel(AuditColumnsMixin, Base):
     # 不再有「组织」概念。用户侧创建时显式传 visibility="private" 即为
     # 「我的知识库」，要分享时改 public/restricted，无需理解 scope。
     scope: Mapped[str] = mapped_column(String(20), default="org", index=True)  # org / personal
-    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     visibility: Mapped[str] = mapped_column(String(20), default="public")  # public / restricted / private
     settings_json: Mapped[str] = mapped_column(Text, default="{}")  # 编译参数（LLM 模型、chunk 大小等）
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
@@ -978,7 +978,7 @@ class KBDocumentModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(500))
     file_path: Mapped[str] = mapped_column(String(1000))
     file_type: Mapped[str] = mapped_column(String(20))  # pdf / docx / md / html / epub
@@ -988,7 +988,7 @@ class KBDocumentModel(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending / compiling / compiled / failed
     compiled_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
@@ -1001,7 +1001,7 @@ class KBWikiPageModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(500))
     slug: Mapped[str] = mapped_column(String(500), index=True)
     page_type: Mapped[str] = mapped_column(String(30), index=True)  # entity / concept / source_summary / synthesis / comparison / faq / procedure
@@ -1059,8 +1059,8 @@ class KBWikiLinkModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    source_page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id"), index=True)
-    target_page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id"), index=True)
+    source_page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id", ondelete="CASCADE"), index=True)
+    target_page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id", ondelete="CASCADE"), index=True)
     link_type: Mapped[str] = mapped_column(String(20), default="reference")  # reference / related / contradicts / extends
     context: Mapped[str | None] = mapped_column(String(500), nullable=True)  # 链接上下文
 
@@ -1086,8 +1086,8 @@ class KBChunkModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id"), index=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    page_id: Mapped[int] = mapped_column(ForeignKey("kb_wiki_pages.id", ondelete="CASCADE"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     chunk_index: Mapped[int] = mapped_column(Integer, default=0)
     # 该段所属的最近一级 Markdown 标题，向量化时前置（Contextual Retrieval 的简化版）
     heading: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -1107,7 +1107,7 @@ class KBIngestTaskModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     document_id: Mapped[int] = mapped_column(ForeignKey("kb_documents.id"), index=True)
     task_type: Mapped[str] = mapped_column(String(20), default="compile")  # compile / recompile / delete
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending / running / completed / failed / retrying
@@ -1128,7 +1128,7 @@ class KBReviewItemModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     review_type: Mapped[str] = mapped_column(String(30), index=True)  # conflict_resolution / page_creation / page_merge / page_delete / authority_upgrade
     title: Mapped[str] = mapped_column(String(500))
     description: Mapped[str] = mapped_column(Text, default="")
@@ -1138,7 +1138,7 @@ class KBReviewItemModel(Base):
     # 判断「这个页对是否已被标记」（conflict_scanner._existing_pairs 每次
     # 把整批 JSON 拉进内存），改成关联表后可直接 SQL 查询。
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending / approved / rejected / resolved
-    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
     resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
@@ -1173,13 +1173,13 @@ class KBAccessControlModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"), index=True)
+    knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
     # team 主体已下线：principal_type 实际只有 'user'（保留字段是为了兼容
     # 唯一约束与历史数据，不再支持 team 授权）。
     principal_type: Mapped[str] = mapped_column(String(10))  # user
     principal_id: Mapped[int] = mapped_column(Integer, index=True)  # user_id
     role: Mapped[str] = mapped_column(String(20), default="viewer")  # admin / editor / viewer
-    granted_by: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    granted_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
@@ -1265,7 +1265,7 @@ class LlmProviderModel(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
-    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
@@ -1290,7 +1290,7 @@ class LlmProviderCredentialModel(Base):
     __table_args__ = (Index("ix_llm_provider_cred_provider_status", "provider_id", "status"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    provider_id: Mapped[int] = mapped_column(ForeignKey("llm_providers.id"), index=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("llm_providers.id", ondelete="CASCADE"), index=True)
     # 绑定的平台用户（LDAP 账号 == 企业网关账号的部署形态）。
     #
     # 为空 = 传统共享池账号，acquire 行为不变。
@@ -1343,7 +1343,7 @@ class LlmModelCatalogModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    provider_id: Mapped[int] = mapped_column(ForeignKey("llm_providers.id"), index=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("llm_providers.id", ondelete="CASCADE"), index=True)
     # 上游注册表里的 ID（上游注册表 ID：qwen3.6-35b）
     model_key: Mapped[str] = mapped_column(String(128))
     # 请求体里真正要填的名字（请求体模型名：Qwen3.6-35B-A3B）
@@ -1373,7 +1373,7 @@ class AuditLogModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    actor_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     actor_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     action: Mapped[str] = mapped_column(String(64), index=True)
     resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
@@ -1395,7 +1395,7 @@ class FeedbackIssueModel(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     # bug / feature / question / other
     type: Mapped[str] = mapped_column(String(20), default="feature", index=True)
     title: Mapped[str] = mapped_column(String(200))
@@ -1411,7 +1411,7 @@ class FeedbackIssueModel(Base):
     # 反规范化计数，便于排序/列表，避免每次 JOIN 聚合
     vote_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     comment_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(AppDateTime(), nullable=True)
     resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     shipped_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -1425,7 +1425,7 @@ class FeedbackCommentModel(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     issue_id: Mapped[int] = mapped_column(ForeignKey("feedback_issues.id", ondelete="CASCADE"), index=True)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     body: Mapped[str] = mapped_column(Text, default="")
     is_official: Mapped[bool] = mapped_column(Boolean, default=False)
     is_system: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -1441,7 +1441,7 @@ class FeedbackVoteModel(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     issue_id: Mapped[int] = mapped_column(ForeignKey("feedback_issues.id", ondelete="CASCADE"), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
@@ -1493,7 +1493,7 @@ class AppModel(Base):
     # draft / pending / deployed / rejected（与 website_deploys 状态机对齐，设计文档 5.3）
     status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
     # 平台侧创建者（管理员）；应用级用户在 app_users，与平台账号完全分离
-    owner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    owner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     # 应用 secret key 只存 sha256（对齐 api_keys 的哈希纪律），明文仅在创建时返回一次
     api_key_hash: Mapped[str] = mapped_column(String(64), default="")
     # 访问控制：all = 所有登录的平台用户都能进；allowlist = 仅 app_access 名单
@@ -1524,9 +1524,11 @@ class AppUserModel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     app_id: Mapped[str] = mapped_column(ForeignKey("apps.id"), index=True)
     email: Mapped[str] = mapped_column(String(255), index=True)
-    # 平台账号来源：users.id；NULL = 应用自有账号（builtin 注册）
+    # 平台账号来源：users.id；NULL = 应用自有账号（builtin 注册）。
+    # SET NULL：平台账号被删后，应用内的账号映射行要保留（应用自有账号
+    # 与历史审计都依赖它），只是不再指向平台用户。
     platform_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id"), nullable=True, index=True,
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True,
     )
     display_name: Mapped[str] = mapped_column(String(120), default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -1547,7 +1549,7 @@ class AppAccessModel(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     app_id: Mapped[str] = mapped_column(ForeignKey("apps.id"), index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 

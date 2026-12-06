@@ -190,3 +190,40 @@ def test_delete_provider_also_clears_model_catalog(fk_enforced_db) -> None:
             text("SELECT COUNT(*) FROM llm_provider_chat_models WHERE provider_id = :i"),
             {"i": pid},
         ).scalar() == 0, "模型目录必须随提供商一起删掉"
+
+
+def test_model_declares_ondelete_for_user_references() -> None:
+    """模型层必须声明删除语义 —— 这是 PG/MySQL 矩阵能过的根因修复。
+
+    历史问题：60 余处 ``ForeignKey`` 全没写 ``ondelete``，数据库不知道删用户时
+    子行该跟着删还是该保留，只能拒绝删除。SQLite 不校验外键掩盖了这一点，
+    PG/MySQL 上 17 个测试文件的清理逻辑因此全部失败。
+    """
+    from app.db.models import Base
+
+    users = Base.metadata.tables["users"]
+    missing: list[str] = []
+    for table in Base.metadata.sorted_tables:
+        for fk in table.foreign_keys:
+            if fk.column.table is not users:
+                continue
+            if not fk.ondelete:
+                missing.append(f"{table.name}.{fk.parent.name}")
+    assert not missing, (
+        "以下引用 users.id 的外键没有 ondelete，PG/MySQL 上删用户会被挡住：\n  "
+        + "\n  ".join(missing)
+    )
+
+
+def test_ondelete_matches_column_nullability() -> None:
+    """可空列才能 SET NULL；非空列写 SET NULL 会在运行时报 NOT NULL。"""
+    from app.db.models import Base
+
+    bad: list[str] = []
+    for table in Base.metadata.sorted_tables:
+        for fk in table.foreign_keys:
+            if (fk.ondelete or "").upper() != "SET NULL":
+                continue
+            if not fk.parent.nullable:
+                bad.append(f"{table.name}.{fk.parent.name}")
+    assert not bad, f"非空列不能 SET NULL：{bad}"
