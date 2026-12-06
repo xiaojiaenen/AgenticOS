@@ -147,7 +147,7 @@ def test_allowlist_blocks_and_revokes_immediately(client):
         # 5) 审计：访问策略变更 + 登录拒绝 + 数据读取拒绝 都有留痕
         with create_db_session() as db:
             by_action: dict[str, set[str]] = {}
-            for row in db.query(AuditLogModel).filter(AuditLogModel.resource_id == app_id).all():
+            for row in db.query(AuditLogModel).filter(AuditLogModel.resource_id == str(app_id)).all():
                 by_action.setdefault(row.action, set()).add(row.result)
             assert "allow" in by_action.get("app_platform.access.update", set())
             assert "deny" in by_action.get("app_platform.auth.platform_login", set())

@@ -309,20 +309,32 @@ def test_audit_endpoint_requires_admin_and_paginates() -> None:
 
 
 def test_query_logs_filters_by_actor_and_resource() -> None:
-    with create_db_session() as db:
-        record(db, action="knowledge.create", actor_id=101, actor_email="a@x.com", resource_id="7")
-        record(db, action="knowledge.delete", actor_id=102, actor_email="b@x.com", resource_id="7")
-        record(db, action="user.update", actor_id=101, actor_email="a@x.com", resource_id="9")
+    # actor_id 必须是**真实存在**的用户：audit_logs.actor_id 是外键（0047 起
+    # 带 ON DELETE SET NULL），写假 id 在 PG/MySQL 上会被拒。此前用 101/102
+    # 这类虚构值，靠 SQLite 不校验外键才过。
+    a_email = f"audit-a-{uuid4().hex[:8]}@example.com"
+    b_email = f"audit-b-{uuid4().hex[:8]}@example.com"
+    a_id, _ = _create_user(a_email)
+    b_id, _ = _create_user(b_email)
+    try:
+        with create_db_session() as db:
+            record(db, action="knowledge.create", actor_id=a_id, actor_email=a_email, resource_id="7")
+            record(db, action="knowledge.delete", actor_id=b_id, actor_email=b_email, resource_id="7")
+            record(db, action="user.update", actor_id=a_id, actor_email=a_email, resource_id="9")
 
-        rows, total = query_logs(db, actor_id=101)
-        assert total == 2
-        assert {r.action for r in rows} == {"knowledge.create", "user.update"}
+            rows, total = query_logs(db, actor_id=a_id)
+            assert total == 2
+            assert {r.action for r in rows} == {"knowledge.create", "user.update"}
 
-        rows, total = query_logs(db, resource_type=None, resource_id="7")
-        assert total == 2
+            rows, total = query_logs(db, resource_type=None, resource_id="7")
+            assert total == 2
 
-        rows, total = query_logs(db, action="knowledge.delete")
-        assert total == 1 and rows[0].actor_id == 102
+            rows, total = query_logs(db, action="knowledge.delete")
+            assert total == 1 and rows[0].actor_id == b_id
+    finally:
+        from tests.conftest import safe_delete_users
+
+        safe_delete_users(a_email, b_email)
 
 
 def test_purge_older_than_removes_expired_rows_only() -> None:

@@ -40,6 +40,26 @@ def proxy_env(monkeypatch):
     return token
 
 
+def _make_user(tag: str = "u") -> int:
+    """建一个真实用户并返回 id。
+
+    ``external_user_credentials.user_id`` 是外键（0047 起带 ON DELETE CASCADE），
+    历史上这里传 ``owner_user_id=0`` 这种不存在的 id —— SQLite 不校验外键所以能过，
+    PG/MySQL 会直接 ForeignKeyViolation。凡是落库的 user_id 都必须是真用户。
+    """
+    from app.core.security import hash_password
+    from app.db.models import UserModel
+
+    email = f"credproxy-{tag}-{__import__('uuid').uuid4().hex[:8]}@example.com"
+    with create_db_session() as db:
+        u = UserModel(email=email, name=tag, password_hash=hash_password("x"),
+                      role="user", is_active=True)
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        return int(u.id)
+
+
 def _seed_system_and_credential(suffix: str, owner_user_id: int = 0, *, other_user_id: int | None = None):
     """建系统 + 用户的凭据（secret 明文仅本次返回）。"""
     with create_db_session() as db:
@@ -113,7 +133,7 @@ def test_reject_all_when_token_not_configured(client, monkeypatch):
 
 
 def test_reject_missing_or_wrong_token(client, proxy_env):
-    system_id, owner_id = _seed_system_and_credential("gate", owner_user_id=0)
+    system_id, owner_id = _seed_system_and_credential("gate", owner_user_id=_make_user("own"))
     try:
         # 缺头
         r1 = client.post("/api/v1/credential-proxy/get", json={"system_id": system_id, "user_id": owner_id})
@@ -154,7 +174,7 @@ def test_get_credential_happy_path_decrypts(client, proxy_env):
         db.refresh(other)
         other_id = int(other.id)
 
-    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=0, other_user_id=other_id)
+    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=_make_user("own"), other_user_id=other_id)
     try:
         resp = client.post(
             "/api/v1/credential-proxy/get",
@@ -183,7 +203,7 @@ def test_get_credential_rejects_other_users_credential(client, proxy_env):
         db.refresh(other)
         other_id = int(other.id)
 
-    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=0, other_user_id=other_id)
+    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=_make_user("own"), other_user_id=other_id)
     try:
         resp = client.post(
             "/api/v1/credential-proxy/get",
@@ -200,7 +220,7 @@ def test_get_credential_404_when_system_missing(client, proxy_env):
     import uuid
 
     suffix = uuid.uuid4().hex[:8]
-    _, owner_id = _seed_system_and_credential(suffix, owner_user_id=0)
+    _, owner_id = _seed_system_and_credential(suffix, owner_user_id=_make_user("own"))
     try:
         resp = client.post(
             "/api/v1/credential-proxy/get",
@@ -219,7 +239,7 @@ def test_validate_returns_status_without_decryption(client, proxy_env):
     import uuid
 
     suffix = uuid.uuid4().hex[:8]
-    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=0)
+    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=_make_user("own"))
     try:
         resp = client.post(
             "/api/v1/credential-proxy/validate",
@@ -242,7 +262,7 @@ def test_batch_partial_success(client, proxy_env):
     import uuid
 
     suffix = uuid.uuid4().hex[:8]
-    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=0)
+    system_id, owner_id = _seed_system_and_credential(suffix, owner_user_id=_make_user("own"))
     try:
         resp = client.post(
             "/api/v1/credential-proxy/batch",

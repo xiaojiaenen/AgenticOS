@@ -45,6 +45,21 @@ MANIFEST = {
 }
 
 
+def _make_test_user() -> int:
+    """建一个真实用户并返回 id（apps.owner_user_id 是外键）。"""
+    from app.core.security import hash_password
+    from app.db.models import UserModel
+
+    email = f"apptool-{uuid4().hex[:8]}@example.com"
+    with create_db_session() as db:
+        u = UserModel(email=email, name="AppTool", password_hash=hash_password("x"),
+                      role="user", is_active=True)
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        return int(u.id)
+
+
 def _slug_valid(slug: str) -> bool:
     import re
 
@@ -69,8 +84,11 @@ class TestRequestAppBackendTool:
     @pytest.fixture()
     def env(self, monkeypatch):
         sid = f"sess-apptool-{uuid4().hex[:10]}"
+        # 建一个**真实**用户：apps.owner_user_id 是外键（0047 起 SET NULL），
+        # 硬编码 id=1 在 PG/MySQL 上会 ForeignKeyViolation（SQLite 不校验外键）。
+        uid = _make_test_user()
         tokens = [
-            data_path._current_user_id.set(1),
+            data_path._current_user_id.set(uid),
             data_path._current_session_id.set(sid),
         ]
 
@@ -80,7 +98,7 @@ class TestRequestAppBackendTool:
         monkeypatch.setattr(ManifestAIService, "generate_draft", fake_generate)
         reg = ToolRegistry()
         register_app_platform_tools(reg)
-        yield {"sid": sid, "reg": reg}
+        yield {"sid": sid, "reg": reg, "uid": uid}
         for var, token in zip(
             (data_path._current_user_id, data_path._current_session_id), tokens
         ):
@@ -105,7 +123,7 @@ class TestRequestAppBackendTool:
         with create_db_session() as db:
             app = db.query(AppModel).filter(AppModel.slug == slug).one()
             assert app.status == "pending"
-            assert app.owner_user_id == 1
+            assert app.owner_user_id == env["uid"]
             assert app.manifest_json is None, "审批前不能有生效版本"
             pending = json.loads(app.pending_manifest_json)
             assert pending["models"][0]["name"] == "travel_plan"

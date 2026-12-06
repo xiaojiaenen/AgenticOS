@@ -734,7 +734,9 @@ def test_provider_operations_are_audited():
             db.scalars(
                 select(AuditLogModel.action).where(
                     AuditLogModel.resource_type == "llm_provider",
-                    AuditLogModel.resource_id == provider_id,
+                    # resource_id 是 String 列：传 int 在 SQLite 上能隐式比较，
+                    # PG 会直接报 `character varying = integer`。
+                    AuditLogModel.resource_id == str(provider_id),
                 )
             ).all()
         )
@@ -743,7 +745,7 @@ def test_provider_operations_are_audited():
             for row in db.scalars(
                 select(AuditLogModel).where(
                     AuditLogModel.resource_type == "llm_provider",
-                    AuditLogModel.resource_id == provider_id,
+                    AuditLogModel.resource_id == str(provider_id),
                 )
             ).all()
         ]

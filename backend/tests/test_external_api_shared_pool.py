@@ -261,7 +261,7 @@ def test_direct_usage_recorder_writes_event_with_requesting_user():
         assert row.session_id
 
 
-def test_direct_usage_estimates_when_upstream_gives_no_usage():
+def test_direct_usage_estimates_when_upstream_gives_no_usage(user_id):
     """上游没回流 usage → 按字符估算并打 tokens_estimated 标记。"""
     from app.services.usage_recorder import record_direct_usage
 
@@ -271,7 +271,9 @@ def test_direct_usage_estimates_when_upstream_gives_no_usage():
     before = _usage_count()
     ok = _run_async(
         record_direct_usage(
-            user_id=4321,
+            # agent_usage_events.user_id 是外键（0047 起 CASCADE），
+            # 假 id 在 PG/MySQL 上会 ForeignKeyViolation。
+            user_id=user_id,
             gateway=_FakeGateway(),
             usage={},
             model_name="gpt-test",
@@ -284,7 +286,7 @@ def test_direct_usage_estimates_when_upstream_gives_no_usage():
     with create_db_session() as db:
         row = db.scalars(
             select(AgentUsageEventModel)
-            .where(AgentUsageEventModel.user_id == 4321)
+            .where(AgentUsageEventModel.user_id == user_id)
             .order_by(AgentUsageEventModel.id.desc())
             .limit(1)
         ).first()
