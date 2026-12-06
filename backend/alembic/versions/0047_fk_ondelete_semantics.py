@@ -164,13 +164,17 @@ def _apply(bind, table: str, column: str, parent: str, ondelete: str) -> None:
     existing = _existing_fk_names(bind, table).get(column)
     fk_name = f"fk_{table}_{column}_{parent}_ondelete"
 
+    # savepoint 隔离：PG 里一条 DDL 失败会把整个事务标记为 aborted，之后
+    # 连 alembic 更新 alembic_version 都会报 InFailedSqlTransaction。
+    # 只写 try/except 吞异常是不够的 —— 事务已经废了（0042 就踩过这个坑）。
     try:
-        with op.batch_alter_table(table, recreate="auto") as batch:
-            if existing:
-                batch.drop_constraint(existing, type_="foreignkey")
-            batch.create_foreign_key(
-                fk_name, parent, [column], ["id"], ondelete=ondelete
-            )
+        with bind.begin_nested():
+            with op.batch_alter_table(table, recreate="auto") as batch:
+                if existing:
+                    batch.drop_constraint(existing, type_="foreignkey")
+                batch.create_foreign_key(
+                    fk_name, parent, [column], ["id"], ondelete=ondelete
+                )
     except Exception as exc:  # noqa: BLE001
         # 生产存量库可能本就没这条外键，或方言不支持（SQLite 重建失败）。
         # 补不上不影响业务 —— 应用层的清理逻辑仍在，这里只记录。
@@ -197,10 +201,11 @@ def downgrade() -> None:
         if not existing:
             continue
         try:
-            with op.batch_alter_table(table, recreate="auto") as batch:
-                batch.drop_constraint(existing, type_="foreignkey")
-                batch.create_foreign_key(
-                    f"fk_{table}_{column}_{parent}", parent, [column], ["id"]
-                )
+            with bind.begin_nested():
+                with op.batch_alter_table(table, recreate="auto") as batch:
+                    batch.drop_constraint(existing, type_="foreignkey")
+                    batch.create_foreign_key(
+                        f"fk_{table}_{column}_{parent}", parent, [column], ["id"]
+                    )
         except Exception as exc:  # noqa: BLE001
             print(f"[0047] downgrade skip {table}.{column}: {exc}")

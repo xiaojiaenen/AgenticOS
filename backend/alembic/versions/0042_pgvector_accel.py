@@ -37,9 +37,16 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
-    # 扩展可能未安装：尝试创建，失败则跳过（保留应用侧余弦路径）
+    # 扩展可能未安装：尝试创建，失败则跳过（保留应用侧余弦路径）。
+    #
+    # **必须用 savepoint 隔离**：PG 里一条语句失败会把**整个事务**标记为
+    # aborted，之后任何语句（包括 alembic 自己更新 alembic_version）都报
+    # `InFailedSqlTransaction: current transaction is aborted`。此前只写
+    # `try/except` 吞掉异常 —— 异常是吞了，事务却已经废了，于是升级到这一步
+    # 就整体失败（CI 的 PG 矩阵实测卡在 0041→0042）。
     try:
-        bind.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+        with bind.begin_nested():
+            bind.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
     except Exception:  # noqa: BLE001 —— 扩展不可用是合法状态
         return
 
