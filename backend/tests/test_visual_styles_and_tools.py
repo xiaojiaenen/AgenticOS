@@ -93,12 +93,33 @@ class TestDesignCatalogInjection:
 
 
 class TestLatexValidation:
-    def test_valid_formula(self):
+    @staticmethod
+    def _katex_available() -> bool:
+        """node 存在 **且** 能 require('katex') 才算可校验。
+
+        只查 `which node` 不够：CI 装了 node 但没跑 `npm ci`，KaTeX 模块不存在，
+        测试会以 `katex_not_found` 失败 —— 那是环境缺失，不是代码缺陷。
+        """
         import shutil as _shutil
-        from app.services.ppt.latex_render import validate_latex
 
         if not _shutil.which("node"):
-            pytest.skip("node 不在 PATH，跳过需要 KaTeX 渲染的测试")
+            return False
+        import subprocess
+
+        try:
+            r = subprocess.run(
+                ["node", "-e", "require('katex');process.stdout.write('ok')"],
+                capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return r.returncode == 0 and "ok" in r.stdout
+
+    def test_valid_formula(self):
+        from app.services.ppt.latex_render import validate_latex
+
+        if not self._katex_available():
+            pytest.skip("node 或 katex 模块不可用，跳过需要 KaTeX 渲染的测试")
         ok, err = validate_latex(r"\frac{-b \pm \sqrt{b^2-4ac}}{2a}")
         assert ok, err
 

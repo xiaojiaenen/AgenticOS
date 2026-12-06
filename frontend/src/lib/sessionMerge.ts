@@ -5,6 +5,25 @@ import type { AgentSessionListItem } from '../services/agentService';
 export const MAX_SESSIONS = 24;
 
 /**
+ * 解析后端时间串。
+ *
+ * 后端（`AppDateTime`）返回的时间串**不带时区偏移**，如 `2024-01-15T08:30:00`。
+ * ES 规范对这种串按**运行环境的本地时区**解析 —— 于是同一个会话在 UTC 服务器
+ * 和 UTC+8 浏览器上会得到差 8 小时的时间戳（CI 跑在 UTC，本地跑在 +08:00，
+ * 同一个测试两种结果）。这里统一补上 `+08:00`（平台约定的业务时区，与后端
+ * `APP_TIMEZONE` 一致），让所有客户端看到同一个时间。
+ */
+const NAIVE_DATETIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
+
+export function parseBackendTime(value: string | null | undefined): number | null {
+  if (!value) return null;
+  // 无时区：按平台业务时区解析，而不是按浏览器本地时区
+  const normalized = NAIVE_DATETIME.test(value) ? `${value.replace(' ', 'T')}+08:00` : value;
+  const ms = new Date(normalized).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
  * 后端 session 列表项 → 前端 Session 纯转换。
  * messages 置空：消息在选中会话时按需加载（loadSessionMessages）。
  *
@@ -17,8 +36,8 @@ export function convertBackendSession(s: AgentSessionListItem): Session {
     id: s.session_id,
     title: s.title || s.summary || '新对话',
     messages: [],
-    createdAt: s.created_at ? new Date(s.created_at).getTime() : Date.now(),
-    updatedAt: s.updated_at ? new Date(s.updated_at).getTime() : Date.now(),
+    createdAt: parseBackendTime(s.created_at) ?? Date.now(),
+    updatedAt: parseBackendTime(s.updated_at) ?? Date.now(),
     summary: s.summary,
     messageCount: s.message_count,
     mode: (s.metadata?.response_mode as Session['mode']) || undefined,

@@ -58,7 +58,13 @@ if (checkMode) {
   const existing = existsSync(outFile) ? readFileSync(outFile, "utf8") : "";
   const generated = readFileSync(target, "utf8");
   unlinkSync(target);
-  if (existing !== generated) {
+  // 只比内容、不比行尾。Windows 的 `core.autocrlf=true` 会把工作区的
+  // api-schema.ts 检出成 CRLF，而 openapi-typescript 永远输出 LF ——
+  // 逐字符比在 Windows 上恒 FAIL，且 diff 长达整个文件（19083 行），
+  // 日志上完全分不清是真漂移还是行尾噪音。CI 跑 Linux（LF）不触发，
+  // 所以这个假阳性只坑本地开发者。
+  const normalize = (text) => text.replace(/\r\n/g, "\n");
+  if (normalize(existing) !== normalize(generated)) {
     console.error(
       "[gen-api-types] FAIL: src/types/api-schema.ts 与 OpenAPI 源不一致。\n" +
         `  数据源: ${source}\n` +
