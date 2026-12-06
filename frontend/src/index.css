@@ -1469,3 +1469,69 @@ html.dark .aos-pill-btn.active {
     animation: none !important;
   }
 }
+
+/* ======================================================================
+   演示 / 宣传模式（html[data-demo="1"]）
+   ----------------------------------------------------------------------
+   只覆盖设计 token 与少量修饰样式；所有组件、交互、数据是产品真实的。
+   目的：真实界面 + 宣传级视觉，用于录屏生成产品宣传片。
+   ====================================================================== */
+html[data-demo="1"] {
+  /* 品牌橙更聚焦：提饱和、加深，让 CTA 与关键状态在画面里读得出来 */
+  --ring: #E04E1C;
+  --ring-halo: rgba(224, 78, 28, 0.22);
+  --aos-brand-mark: #E04E1C;
+  --primary: #17171B;
+  --foreground: #0E0F12;
+  --muted-foreground: #5C6070;
+  --border: #DCDFE8;
+  --border-subtle: #E4E6ED;
+  --surface-0: #F7F8FC;
+  --surface-1: #FFFFFF;
+  /* 字阶与圆角微调：信息更稳、更"宣传片" */
+  --radius: 0.65rem;
+}
+html[data-demo="1"].dark,
+html[data-demo="1"] html.dark {
+  --ring: #FF7A47;
+  --ring-halo: rgba(255, 122, 71, 0.28);
+  --aos-brand-mark: #FF7A47;
+}
+
+/* 关键交互的发光强调——宣传片里"正在发生"的地方 */
+html[data-demo="1"] button:focus-visible,
+html[data-demo="1"] [role="button"]:focus-visible,
+html[data-demo="1"] textarea:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px var(--ring-halo);
+}
+
+/* 主 CTA / 品牌按钮带一层柔光，截帧里能看出来 */
+html[data-demo="1"] .bg-\[var\(--primary\)\],
+html[data-demo="1"] .bg-primary {
+  box-shadow: 0 8px 24px -10px rgba(224, 78, 28, 0.55), 0 0 0 1px rgba(224, 78, 28, 0.12) !important;
+}
+
+/* 隐藏与宣传无关/涉及隐私的界面碎片（仍是真实组件，只是不显示） */
+html[data-demo="1"] [data-demo-hide] { display: none !important; }
+
+/* 录屏时光标更明显：指针是"因果关系"的证据 */
+html[data-demo="1"] * { cursor: default; }
+html[data-demo="1"] button,
+html[data-demo="1"] [role="button"],
+html[data-demo="1"] a { cursor: pointer; }
+
+/* 演示态：隐藏右下反馈胶囊、⌘K 快捷跳转胶囊（与宣传叙事无关） */
+html[data-demo="1"] [aria-label="意见反馈"],
+html[data-demo="1"] button[title*="快捷跳转"] {
+  display: none !important;
+}
+
+/* 演示态：账号胶囊只留头像，不显示测试账号名与角色（避免宣传片里出现 fixture 身份） */
+html[data-demo="1"] button[aria-label="打开用户菜单"] > span:not(:first-child) {
+  display: none !important;
+}
+html[data-demo="1"] button[aria-label="打开用户菜单"] {
+  padding-right: 6px !important;
+}

@@ -9,6 +9,7 @@ import { Toaster } from '@/components/shadcn/sonner';
 import { ActivityHub } from '@/components/layout/ActivityHub';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { AppShell } from './components/layout/AppShell';
+import { DemoReelHost } from './components/layout/DemoReelHost';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -132,8 +133,17 @@ const AnimatedRoutes = () => {
 };
 
 function AppContent() {
+  const location = useLocation();
+  // 演示模式：?demo=1 在路由跳转间保持（Router 用 history API，不会重载 main.tsx）
+  useEffect(() => {
+    const demo = new URLSearchParams(location.search).get('demo');
+    if (demo === '1' || demo === 'true') {
+      document.documentElement.setAttribute('data-demo', '1');
+    }
+  }, [location.search]);
   return (
     <>
+      <DemoReelHost />
       <ActivityHub />
       <GlobalAnnouncementLayer />
       <ErrorBoundary>

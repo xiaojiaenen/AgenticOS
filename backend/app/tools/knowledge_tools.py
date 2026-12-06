@@ -99,7 +99,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
     @registry.tool(
         name="search_knowledge_base",
         display_name="搜索知识库",
-        description="搜索公司知识库中的 Wiki 页面。当用户的问题可能涉及公司制度、产品知识、技术方案等组织知识时，主动调用此工具检索。",
+        description="搜索公司知识库中的 Wiki 页面。当用户的问题可能涉及公司制度、产品知识、技术方案等组织知识时，主动调用此工具检索。检索结果的 source_titles 是来源文档名；引用知识库内容回答时必须在相关结论后标注「（来源：《文档名》）」，只引用检索到的内容，不要编造。",
     )
     async def search_knowledge_base(
         query: str,
@@ -182,6 +182,38 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
 
         results = await asyncio.to_thread(_run_search)
 
+        # 把内部来源引用 "kb_document:3" 解析为可读文档标题，供模型在回答中引用
+        _doc_ids: set[int] = set()
+        for _r in results:
+            for _s in (_r.sources or []):
+                if isinstance(_s, str) and _s.startswith("kb_document:"):
+                    try:
+                        _doc_ids.add(int(_s.split(":", 1)[1]))
+                    except (ValueError, TypeError):
+                        pass
+        _title_map: dict[int, str] = {}
+        if _doc_ids:
+            def _load_titles() -> None:
+                from app.db.models import KBDocumentModel
+                from app.db.session import SessionLocal
+                from sqlalchemy import select as _sel
+                with SessionLocal() as _db:
+                    for _d in _db.scalars(_sel(KBDocumentModel).where(KBDocumentModel.id.in_(_doc_ids))):
+                        _title_map[_d.id] = _d.title
+            await asyncio.to_thread(_load_titles)
+
+        def _titles_for(_srcs: list[str]) -> list[str]:
+            out: list[str] = []
+            for _s in (_srcs or []):
+                if isinstance(_s, str) and _s.startswith("kb_document:"):
+                    try:
+                        _t = _title_map.get(int(_s.split(":", 1)[1]))
+                        if _t:
+                            out.append(_t)
+                    except (ValueError, TypeError):
+                        pass
+            return out
+
         return {
             "results": [
                 {
@@ -194,6 +226,7 @@ def register_knowledge_tools(registry: ToolRegistry) -> None:
                     "page_type": r.page_type,
                     "score": round(r.score, 3),
                     "sources": r.sources,
+                    "source_titles": _titles_for(r.sources),
                     "authority_level": r.authority_level,
                     "matched_by": r.matched_by,
                 }

@@ -60,6 +60,8 @@ export interface SearchResult {
   /** 0~1 的相对相关度（BM25 归一化 0.6 + 向量余弦 0.4） */
   score: number;
   sources: string[];
+  /** 来源文档名（后端由 kb_document:ID 解析） */
+  source_titles?: string[];
   authority_level: string;
   /** 页内与查询最相关的一段 */
   snippet?: string;

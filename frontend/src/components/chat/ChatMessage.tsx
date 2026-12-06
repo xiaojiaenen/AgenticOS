@@ -194,6 +194,31 @@ function MessageMotionWrapper({
   );
 }
 
+/** 引用来源 chips：从 knowledge 工具结果的 source_titles 提取，展示在回答下方 */
+function CitationChips({ toolCalls }: { toolCalls?: { result?: string; name?: string }[] }) {
+  const titles = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const t of toolCalls || []) {
+      if (!t?.result) continue;
+      try {
+        const data = typeof t.result === 'string' ? JSON.parse(t.result) : t.result;
+        const results = Array.isArray((data as any)?.results) ? (data as any).results : [];
+        for (const r of results) for (const s of (r?.source_titles || [])) if (s) set.add(s);
+      } catch { /* 非 JSON 工具结果忽略 */ }
+    }
+    return [...set];
+  }, [toolCalls]);
+  if (!titles.length) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--muted-foreground)]">引用来源</span>
+      {titles.map((t) => (
+        <span key={t} className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--foreground)]">《{t}》</span>
+      ))}
+    </div>
+  );
+}
+
 export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLayout = false, isAdmin = false, onOpenArtifact, onA2uiAction, onA2uiDataChange, index = 0, searchQuery = "", activeMatchId, sessionId, artifactCount = 0, onViewArtifacts }: ChatMessageProps) => {
   const isUser = message?.role === 'user';
   // 按序渲染（新消息）：正文/工具/思考交错展示；历史消息回退旧式三桶
@@ -445,6 +470,8 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
             作为整体块淡入上移。曲线/位移全部来自 lib/motion.ts 共享 token。
             这是「流式生成式 UI 编排」的一部分：产物不是啪一下砸出来，
             而是按内容层级有序呈现 —— 文字先立住，图表逐张展开，入口按钮收尾。 */}
+        {!isUser && <CitationChips toolCalls={message?.toolCalls} />}
+
         {!isUser && message?.chartMessages?.length ? (
           <motion.div
             variants={staggerContainer}

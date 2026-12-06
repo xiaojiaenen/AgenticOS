@@ -28,6 +28,19 @@ if (fallbackMsg) {
   fallbackMsg.remove();
 }
 
+// 演示/宣传模式：?demo=1 给 <html> 打标记，CSS 作用域覆盖设计 token。
+// 真实组件、真实数据、真实交互全部保留，只把视觉调到适合录屏的状态。
+(function applyDemoMode() {
+  try {
+    const demo = new URLSearchParams(window.location.search).get('demo');
+    if (demo === '1' || demo === 'true') {
+      document.documentElement.setAttribute('data-demo', '1');
+    }
+  } catch {
+    // URL 解析失败时静默降级为普通模式
+  }
+})();
+
 // 全局错误捕获：React 渲染崩溃时显示友好提示而非白屏
 window.addEventListener('error', (event) => {
   console.error('[AgenticOS] Uncaught error:', event.error);

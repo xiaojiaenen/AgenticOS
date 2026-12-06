@@ -196,7 +196,8 @@ class AgentFactory:
         # 模型完全不知道有卡片工具，所以永远输出 Markdown 段落。
         # 这里按**运行时实际注册的工具**注入策略：工具被管理员关掉后
         # 策略里也不会提它（避免教模型调不存在的工具）。
-        registered_names = {getattr(t, "name", "") for t in tools}
+        # _build_tool_registry 返回 ToolRegistry，不是 list；用 list_tools() 取实际注册的工具
+        registered_names = {getattr(t, "name", "") for t in tools.list_tools()}
         a2ui_available = bool(
             registered_names & {"render_ui", "render_form", "render_components", "update_interface"}
         )

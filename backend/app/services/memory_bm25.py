@@ -51,6 +51,8 @@ def _detect_backend() -> str:
         return "sqlite_fts"
     if dialect == "mysql":
         return "mysql_match"
+    if dialect in ("postgresql", "postgres"):
+        return "postgres_like"
     return "sqlite_fts"
 
 
@@ -379,6 +381,84 @@ class MySQLMatchBackend(MemoryBM25Backend):
         pass
 
 
+class PostgresLikeBackend(MemoryBM25Backend):
+    """PostgreSQL：无 FTS 虚拟表，用 ILIKE 子串匹配（中文按 2 字滑窗拆词）。
+
+    SQLite FTS5 语法（MATCH/memories_fts）在 PG 上必然报错；这里走纯 SQL 子串
+    检索，保证记忆召回在 PG 下可用（召回优先，排序用 id 倒序）。
+    """
+
+    @staticmethod
+    def _terms(query: str) -> list[str]:
+        import re
+        q = (query or "").strip()
+        if not q:
+            return []
+        terms: list[str] = []
+        for part in re.split(r"\s+", q):
+            if not part:
+                continue
+            if re.search(r"[\u4e00-\u9fff]", part):
+                # 中文：2 字滑窗（单字查询则保留单字）
+                if len(part) <= 2:
+                    terms.append(part)
+                else:
+                    terms.extend(part[i:i + 2] for i in range(len(part) - 1))
+            else:
+                terms.append(part)
+        # 去重保序
+        seen: set[str] = set()
+        out: list[str] = []
+        for t in terms:
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+        return out[:10]
+
+    async def search(self, user_id: int, query: str, layers: tuple[str, ...], limit: int = 10) -> list[dict[str, Any]]:
+        terms = self._terms(query)
+        if not terms:
+            return []
+        layer_params = {f"layer_{i}": layer for i, layer in enumerate(layers)}
+        in_clause = ", ".join(f":layer_{i}" for i in range(len(layers)))
+        conds = []
+        params: dict[str, Any] = {"user_id": user_id, "limit": limit, **layer_params}
+        for i, t in enumerate(terms):
+            conds.append(f"content ILIKE :q{i}")
+            params[f"q{i}"] = f"%{t}%"
+        sql = text(f"""
+            SELECT id, content, memory_type, layer, scenario_id, 1.0 AS score
+            FROM memories
+            WHERE user_id = :user_id
+              AND layer IN ({in_clause})
+              AND deleted_at IS NULL
+              AND ({' OR '.join(conds)})
+            ORDER BY id DESC
+            LIMIT :limit
+        """)
+
+        def _run():
+            with create_db_session() as db:
+                return db.execute(sql, params).fetchall()
+
+        try:
+            rows = await asyncio.to_thread(_run)
+            return [{"id": r[0], "content": r[1], "memory_type": r[2], "layer": r[3],
+                     "scenario_id": r[4], "score": float(r[5])} for r in rows]
+        except Exception as e:
+            _logger.warning(f"PostgreSQL 记忆检索失败: {e}")
+            return []
+
+    async def rebuild_index(self) -> None:
+        pass  # 无索引可重建
+
+    async def index_document(self, memory_id: int, content: str) -> None:
+        pass  # 直接查表，无需维护索引
+
+    async def remove_document(self, memory_id: int, content: str | None = None) -> None:
+        pass
+
+
 _backend_singleton: MemoryBM25Backend | None = None
 
 
@@ -389,6 +469,8 @@ def get_bm25_backend() -> MemoryBM25Backend:
         kind = _detect_backend()
         if kind == "mysql_match":
             _backend_singleton = MySQLMatchBackend()
+        elif kind == "postgres_like":
+            _backend_singleton = PostgresLikeBackend()
         else:
             _backend_singleton = SQLiteFTSBackend()
     return _backend_singleton

@@ -472,6 +472,14 @@ export function KnowledgePage() {
                         <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-[var(--muted-foreground)]">
                           {result.snippet || result.content}
                         </p>
+                        {result.source_titles && result.source_titles.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--muted-foreground)]">来源</span>
+                            {result.source_titles.map((t) => (
+                              <span key={t} className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-0.5 text-[10.5px] text-[var(--foreground)]">《{t}》</span>
+                            ))}
+                          </div>
+                        )}
                         {result.matched_by && result.matched_by.length > 0 && (
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             {result.matched_by.map((ch) => (

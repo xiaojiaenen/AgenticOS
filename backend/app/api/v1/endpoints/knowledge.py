@@ -147,6 +147,7 @@ class WikiPageResponse(BaseModel):
     page_type: str
     content: str
     sources: list[str]
+    source_titles: list[str] = []
     authority_level: str
     created_at: datetime
     updated_at: datetime
@@ -166,6 +167,7 @@ class SearchResultItem(BaseModel):
     page_type: str
     score: float
     sources: list[str]
+    source_titles: list[str] = []
     authority_level: str
     # 命中片段：页内与查询最相关的一段（段落级向量命中的那一段）
     snippet: str = ""
@@ -1018,6 +1020,34 @@ def search_knowledge_base(
         is_admin=is_admin_like(current_user.role),
     )
 
+    # 解析内部来源引用 "kb_document:3" 为可读文档标题（前端展示「来源」）
+    _doc_ids: set[int] = set()
+    for _r in results:
+        for _s in (_r.sources or []):
+            if isinstance(_s, str) and _s.startswith("kb_document:"):
+                try:
+                    _doc_ids.add(int(_s.split(":", 1)[1]))
+                except (ValueError, TypeError):
+                    pass
+    _title_map: dict[int, str] = {}
+    if _doc_ids:
+        from app.db.models import KBDocumentModel
+        from sqlalchemy import select as _select
+        for _d in db.scalars(_select(KBDocumentModel).where(KBDocumentModel.id.in_(_doc_ids))):
+            _title_map[_d.id] = _d.title
+
+    def _source_titles(_srcs: list[str]) -> list[str]:
+        out: list[str] = []
+        for _s in (_srcs or []):
+            if isinstance(_s, str) and _s.startswith("kb_document:"):
+                try:
+                    _t = _title_map.get(int(_s.split(":", 1)[1]))
+                    if _t:
+                        out.append(_t)
+                except (ValueError, TypeError):
+                    pass
+        return out
+
     return [
         SearchResultItem(
             page_id=r.page_id,
@@ -1026,6 +1056,7 @@ def search_knowledge_base(
             page_type=r.page_type,
             score=r.score,
             sources=r.sources,
+            source_titles=_source_titles(r.sources),
             authority_level=r.authority_level,
             snippet=r.snippet or (
                 r.content[:500] + "..." if len(r.content) > 500 else r.content
