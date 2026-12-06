@@ -446,3 +446,75 @@ def _reset_global_singletons():
     except Exception:  # noqa: BLE001,S110
 
         pass
+
+    try:
+        _purge_orphan_user_references()
+    except Exception:  # noqa: BLE001,S110 —— 兜底清理失败不应让用例失败
+
+        pass
+
+
+def _purge_orphan_user_references() -> None:
+    """兜底：清掉所有指向**已不存在用户**的残留引用。
+
+    为什么需要：测试清理散落在 20+ 个文件里各写一份（``cleanup_test_users`` /
+    ``_cleanup`` / 内联 ``finally:``），改不完也拦不住新增。SQLite 不校验外键，
+    这些残留平时无害；一旦跑 PG/MySQL 矩阵，下一条用例删同一批用户时就撞
+    ``ForeignKeyViolation`` —— 表现为「单跑绿、CI 红」，而且报错位置与真正
+    漏清理的用例相隔很远，极难定位。
+
+    这里在每个用例结束后统一扫一遍：审计/历史表的引用置 NULL（保留记录），
+    其余表的孤儿行直接删掉。
+    """
+    from sqlalchemy import bindparam, text, update
+
+    from app.db.models import Base
+    from app.db.session import create_db_session
+
+    with create_db_session() as db:
+        live_ids = {
+            int(r[0]) for r in db.execute(text("SELECT id FROM users")).all()
+        }
+        columns = _user_referencing_columns()
+
+        # 快速短路：一条聚合查询统计「引用了不存在的用户」的行数。
+        # 绝大多数用例结果是 0（正常清理过的用例），直接返回，不做逐表扫描 ——
+        # 2152 条用例的全量跑对这点开销很敏感。
+        # 不能用 MAX(id) 判断：id 非连续（删了 id=5、留着 id=9 时判不出来）。
+        live_clause = f"NOT IN ({','.join(str(i) for i in live_ids)})" if live_ids else "IS NOT NULL"
+        orphan_count = db.execute(text(
+            "SELECT " + " + ".join(
+                f"(SELECT COUNT(*) FROM {tbl} WHERE {col} {live_clause})"
+                for tbl, col in columns
+            )
+        )).scalar()
+        if not orphan_count:
+            return
+
+        for table_name, column_name in columns:
+            table = Base.metadata.tables[table_name]
+            referenced = {
+                int(r[0]) for r in db.execute(
+                    text(
+                        f"SELECT DISTINCT {column_name} FROM {table_name} "
+                        f"WHERE {column_name} IS NOT NULL"
+                    )
+                ).all()
+            }
+            orphans = referenced - live_ids
+            if not orphans:
+                continue
+            if table_name in _USER_AUDIT_PRESERVE_TABLES:
+                db.execute(
+                    update(table).where(table.columns[column_name].in_(orphans)).values(
+                        {column_name: None}
+                    )
+                )
+            else:
+                db.execute(
+                    text(
+                        f"DELETE FROM {table_name} WHERE {column_name} IN :v"
+                    ).bindparams(bindparam("v", expanding=True)),
+                    {"v": list(orphans)},
+                )
+        db.commit()
