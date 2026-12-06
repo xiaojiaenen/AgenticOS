@@ -45,6 +45,35 @@ def build_fts5_query(query: str) -> str:
     return " OR ".join(terms)
 
 
+def build_like_terms(query: str) -> list[str]:
+    """把查询拆成适合 LIKE 子串检索的词：
+    - 中文按 2 字滑窗（"喜欢咖啡" → 喜欢/欢咖/咖啡），单字查询保留单字；
+    - 英文/数字按空白拆词；
+    - 去重保序，最多 10 个。
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+    terms: list[str] = []
+    for part in re.split(r"\s+", q):
+        if not part:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", part):
+            if len(part) <= 2:
+                terms.append(part)
+            else:
+                terms.extend(part[i:i + 2] for i in range(len(part) - 1))
+        else:
+            terms.append(part)
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in terms:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:10]
+
+
 def _detect_backend() -> str:
     dialect = engine.dialect.name
     if dialect == "sqlite":
@@ -284,6 +313,40 @@ class MySQLMatchBackend(MemoryBM25Backend):
             _logger.warning(f"MySQL FULLTEXT 索引创建失败: {e}")
             self._initialized = True
 
+    async def _like_search(
+        self, user_id: int, query: str, layers: tuple[str, ...], limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """FULLTEXT 不可用时的 LIKE 兜底（中文 2 字滑窗）。"""
+        terms = build_like_terms(query)
+        if not terms:
+            return []
+        layer_params = {f"layer_{i}": layer for i, layer in enumerate(layers)}
+        in_clause = ", ".join(f":layer_{i}" for i in range(len(layers)))
+        conds, params = [], {"user_id": user_id, "limit": limit, **layer_params}
+        for i, t in enumerate(terms):
+            conds.append(f"content LIKE :q{i}")
+            params[f"q{i}"] = f"%{t}%"
+        sql = text(f"""
+            SELECT id, content, memory_type, layer, scenario_id, 1.0 AS score
+            FROM memories
+            WHERE user_id = :user_id
+              AND layer IN ({in_clause})
+              AND deleted_at IS NULL
+              AND ({' OR '.join(conds)})
+            ORDER BY id DESC
+            LIMIT :limit
+        """)
+        def _run():
+            with create_db_session() as db:
+                return db.execute(sql, params).fetchall()
+        try:
+            rows = await asyncio.to_thread(_run)
+            return [{"id": r[0], "content": r[1], "memory_type": r[2], "layer": r[3],
+                     "scenario_id": r[4], "score": float(r[5])} for r in rows]
+        except Exception as e:
+            _logger.warning(f"MySQL LIKE 回退失败: {e}")
+            return []
+
     async def search(
         self,
         user_id: int,
@@ -305,8 +368,8 @@ class MySQLMatchBackend(MemoryBM25Backend):
         has_chinese = bool(re.search(r'[一-鿿]', query))
 
         if has_chinese:
-            # 中文查询：将查询拆分为单个词，使用 OR 连接
-            words = [w.strip() for w in query.split() if w.strip()]
+            # 中文查询：2 字滑窗拆词（整句 ILIKE 命中率太低）
+            words = build_like_terms(query)
             if not words:
                 return []
 
@@ -366,8 +429,8 @@ class MySQLMatchBackend(MemoryBM25Backend):
                 "score": float(r[5]),
             } for r in rows]
         except Exception as e:
-            _logger.warning(f"MySQL 查询失败: {e}")
-            return []
+            _logger.warning(f"MySQL FULLTEXT 查询失败，回退 LIKE: {e}")
+            return await self._like_search(user_id, query, layers, limit)
 
     async def rebuild_index(self) -> None:
         # MySQL FULLTEXT 自动维护，无需重建
@@ -388,35 +451,8 @@ class PostgresLikeBackend(MemoryBM25Backend):
     检索，保证记忆召回在 PG 下可用（召回优先，排序用 id 倒序）。
     """
 
-    @staticmethod
-    def _terms(query: str) -> list[str]:
-        import re
-        q = (query or "").strip()
-        if not q:
-            return []
-        terms: list[str] = []
-        for part in re.split(r"\s+", q):
-            if not part:
-                continue
-            if re.search(r"[\u4e00-\u9fff]", part):
-                # 中文：2 字滑窗（单字查询则保留单字）
-                if len(part) <= 2:
-                    terms.append(part)
-                else:
-                    terms.extend(part[i:i + 2] for i in range(len(part) - 1))
-            else:
-                terms.append(part)
-        # 去重保序
-        seen: set[str] = set()
-        out: list[str] = []
-        for t in terms:
-            if t not in seen:
-                seen.add(t)
-                out.append(t)
-        return out[:10]
-
     async def search(self, user_id: int, query: str, layers: tuple[str, ...], limit: int = 10) -> list[dict[str, Any]]:
-        terms = self._terms(query)
+        terms = build_like_terms(query)
         if not terms:
             return []
         layer_params = {f"layer_{i}": layer for i, layer in enumerate(layers)}
