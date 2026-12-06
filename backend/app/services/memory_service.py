@@ -131,8 +131,14 @@ class UserMemoryService:
                 )
                 if q:
                     stmt = stmt.where(MemoryModel.content.contains(q))
+                # 必须带 id 做 tie-breaker：同一秒内建的记忆 created_at 完全相同
+                # （MySQL 的 DATETIME 默认秒级精度），只按时间排序时数据库可以
+                # 任意排列 → 分页翻页会出现同一行既在 page1 又在 page2、另一行
+                # 谁都取不到。实测 MySQL 上 page1={4,6}、page2={3,4}。
                 return db.scalars(
-                    stmt.order_by(MemoryModel.created_at.desc())
+                    stmt.order_by(
+                        MemoryModel.created_at.desc(), MemoryModel.id.desc()
+                    )
                     .offset(offset)
                     .limit(limit)
                 ).all()
@@ -171,7 +177,11 @@ class UserMemoryService:
                 if q:
                     stmt = stmt.where(MemoryModel.content.contains(q))
                 return db.scalars(
-                    stmt.order_by(MemoryModel.user_id, MemoryModel.created_at.desc())
+                    stmt.order_by(
+                        MemoryModel.user_id,
+                        MemoryModel.created_at.desc(),
+                        MemoryModel.id.desc(),
+                    )
                     .offset(offset)
                     .limit(limit)
                 ).all()

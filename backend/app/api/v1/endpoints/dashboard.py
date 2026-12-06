@@ -469,7 +469,11 @@ def list_conversations(
 
     total = db.scalar(select(func.count()).select_from(statement.order_by(None).subquery())) or 0
     session_rows = db.execute(
-        statement.order_by(AgentSessionModel.updated_at.desc()).offset(offset).limit(limit)
+        statement.order_by(
+            AgentSessionModel.updated_at.desc(), AgentSessionModel.session_id.desc()
+        )
+        .offset(offset)
+        .limit(limit)
     ).all()
     session_ids = [str(row.session_id) for row in session_rows]
     if not session_ids:

@@ -92,7 +92,9 @@ async def list_traces(
     from sqlalchemy import func
 
     with create_db_session() as db:
-        stmt = select(AgentRunTraceModel).order_by(AgentRunTraceModel.started_at.desc())
+        stmt = select(AgentRunTraceModel).order_by(
+            AgentRunTraceModel.started_at.desc(), AgentRunTraceModel.id.desc()
+        )
         count_stmt = select(func.count(AgentRunTraceModel.id))
         if not _can_read_all_traces(db, current_user):
             stmt = stmt.where(AgentRunTraceModel.user_id == current_user.id)

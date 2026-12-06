@@ -190,3 +190,32 @@ def test_admin_cannot_read_others_memories_without_permission() -> None:
         assert all(i["content"] != "乙的私密记忆" for i in other["items"])
     finally:
         _cleanup([email_a, email_b])
+
+
+def test_pagination_covers_every_row_exactly_once() -> None:
+    """逐页翻完必须恰好覆盖全部行，不重不漏。
+
+    为什么单独锁这条：`created_at` 在 MySQL 上默认秒精度，同一秒内建的记录
+    时间戳完全相同。只按时间排序时数据库可以任意排列，于是分页出现
+    「page1={4,6}、page2={3,4}」这种同一行既重复出现、又有行谁都取不到的情况
+    （MySQL 矩阵实测）。排序必须带 id 做 tie-breaker。
+    """
+    user_id, email, headers = _register_and_login()
+    try:
+        total_expected = 7
+        for i in range(total_expected):
+            _create_memory(headers, f"分页稳定性验证 {i}")
+
+        seen: list[int] = []
+        page_size = 2
+        for offset in range(0, total_expected, page_size):
+            page = client.get(
+                f"/api/v1/memory?limit={page_size}&offset={offset}", headers=headers
+            ).json()
+            assert page["total"] == total_expected
+            seen.extend(m["id"] for m in page["items"])
+
+        assert len(seen) == total_expected, f"翻页取到 {len(seen)} 行，应为 {total_expected}"
+        assert len(set(seen)) == total_expected, "翻页出现重复行"
+    finally:
+        _cleanup([email])

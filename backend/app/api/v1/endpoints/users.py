@@ -81,7 +81,11 @@ def list_users(
         count_statement = count_statement.where(condition)
 
     total = db.scalar(count_statement) or 0
-    users = db.scalars(statement.order_by(UserModel.created_at.desc()).offset(offset).limit(limit)).all()
+    users = db.scalars(
+        statement.order_by(UserModel.created_at.desc(), UserModel.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
     return UserListResponse(items=[_to_item(user) for user in users], total=total)
 
 

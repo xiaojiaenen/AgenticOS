@@ -601,7 +601,10 @@ def browse_app_records(
         )
     ) or 0
     rows = db.scalars(
-        base.order_by(AppRecordModel.created_at.desc()).limit(limit).offset(offset)
+        # record_id 是复合主键的一部分，做同秒创建的 tie-breaker
+        base.order_by(AppRecordModel.created_at.desc(), AppRecordModel.record_id.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     items = [
         {

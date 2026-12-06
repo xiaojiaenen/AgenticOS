@@ -557,7 +557,13 @@ def list_documents(
     total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
     response.headers["X-Total-Count"] = str(total)
 
-    stmt = base.order_by(KBDocumentModel.created_at.desc()).offset(offset).limit(limit)
+    # 带 id 做 tie-breaker：同秒创建的文档 created_at 相同（MySQL DATETIME
+    # 默认秒精度），只按时间排序时翻页会出现重复/漏行。
+    stmt = (
+        base.order_by(KBDocumentModel.created_at.desc(), KBDocumentModel.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
 
     result = db.execute(stmt)
     documents = result.scalars().all()
@@ -878,7 +884,7 @@ def list_wiki_pages(
             KBWikiPageModel.updated_at,
         )
         .where(and_(*conditions))
-        .order_by(KBWikiPageModel.title)
+        .order_by(KBWikiPageModel.title, KBWikiPageModel.id)
         .offset(offset)
         .limit(limit)
     )
@@ -1120,7 +1126,13 @@ def list_review_items(
     if status_filter:
         conditions.append(KBReviewItemModel.status == status_filter)
 
-    stmt = select(KBReviewItemModel).where(and_(*conditions)).order_by(KBReviewItemModel.created_at.desc()).offset(offset).limit(limit)
+    stmt = (
+        select(KBReviewItemModel)
+        .where(and_(*conditions))
+        .order_by(KBReviewItemModel.created_at.desc(), KBReviewItemModel.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
     result = db.execute(stmt)
     items = result.scalars().all()
 
