@@ -10,7 +10,7 @@ dependencies = [
     "python-multipart>=0.0.20,<1.0.0",
     "pydantic-settings>=2.10.0,<3.0.0",
     "sqlalchemy>=2.0.44,<3.0.0",
-    "uvicorn[standard]>=0.35.0,<1.0.0",
+    "uvicorn[standard]>=0.55.0,<1.0.0",
     # （wuwei 框架已按迁移方案完全退役，见 docs/design/wuwei迁移LangChain方案.md）
     # 下面两个是**直接依赖**，必须显式声明，不能靠传递依赖侥幸拿到：
     # - httpx：app/ 下 14 个文件直接 import（外部系统、图像工具、鉴权代理等）。
