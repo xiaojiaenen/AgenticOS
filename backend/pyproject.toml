@@ -72,7 +72,7 @@ dependencies = [
     # 沿用现有 traces 展示；不接 Langfuse（外部系统）/ 不部署 collector。
     "opentelemetry-api>=1.29.0,<2.0.0",
     "opentelemetry-sdk>=1.29.0,<2.0.0",
-    "llama-index-core>=0.12.0,<0.13.0",
+    "llama-index-core>=0.14.26,<0.15.0",
     "llama-index-retrievers-bm25>=0.5.2",
     "deepagents==0.7.41",
 ]
