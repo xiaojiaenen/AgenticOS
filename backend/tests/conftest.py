@@ -144,17 +144,188 @@ def _isolated_test_env():
 # 3. 测试数据清理工具
 # ---------------------------------------------------------------------------
 
-# 这些表均以 user_id 关联，统一在删除 User 之前清理
-_USER_SCOPED_TABLES = (
-    "user_installed_agents",
-    "agent_usage_events",
-    "memories",
-    "memory_conversations",
-    "auth_sessions",
-    "agent_sessions",
-    "user_email_credentials",
-    "api_keys",
-)
+# 引用 users.id 的表/列由 _user_referencing_columns() 从 ORM 元数据现算
+# （历史上这里是手写白名单，漏了 audit_logs / user_roles 等 30 余张表，
+#   在 SQLite 上因为不校验外键而长期无感）。
+
+
+def _user_referencing_columns() -> list[tuple[str, str]]:
+    """从 ORM 元数据现算「哪些表/列引用 users.id」。
+
+    为什么不维护手写表名列表：``models.py`` 里 **39 处** ``ForeignKey("users.id")``
+    全都没写 ``ondelete``。SQLite 默认不启用外键（见 [[sqlite-foreign-keys-not-enabled]]），
+    所以本地永远不报错；PG/MySQL 会 —— CI 的 PG 矩阵因此长期红在 teardown：
+    ``audit_logs_actor_id_fkey`` / ``llm_providers_created_by_fkey`` 等一路挡住
+    ``DELETE FROM users``。手写列表会随 schema 漂移腐坏，从 metadata 现算才不会漏。
+    """
+    from app.db.models import Base
+
+    users = Base.metadata.tables["users"]
+    columns: list[tuple[str, str]] = []
+    for table in Base.metadata.sorted_tables:
+        if table is users:
+            continue
+        for fk in table.foreign_keys:
+            if fk.column.table is users:
+                columns.append((table.name, fk.parent.name))
+    return columns
+
+
+def _child_tables_of(table_name: str) -> list[tuple[str, str, bool]]:
+    """列出直接引用 ``table_name`` 的表，按依赖深度排序（最深的先删）。
+
+    返回 ``(子表名, 外键列名, 该列是否可空)``。用 metadata 现算而不是手写：
+    ``models.py`` 里几乎所有外键都没写 ``ondelete``，SQLite 不校验外键所以
+    本地无感，PG/MySQL 会以 ForeignKeyViolation 挡住父表删除。
+    """
+    from app.db.models import Base
+
+    parent = Base.metadata.tables[table_name]
+    children: list[tuple[str, str, bool]] = []
+    # sorted_tables 已按依赖顺序排列（父在前），反向遍历即"子先于父"
+    for table in reversed(Base.metadata.sorted_tables):
+        if table is parent:
+            continue
+        for fk in table.foreign_keys:
+            if fk.column.table is parent:
+                children.append(
+                    (table.name, fk.parent.name, fk.parent.nullable)
+                )
+    return children
+
+
+def safe_delete(table_name: str, *, where_column: str, values: list) -> None:
+    """删除 ``table_name`` 中 ``where_column IN values`` 的行，并先清掉所有子表引用。
+
+    为什么需要它：测试清理里到处是裸 ``delete(KBParentModel).where(...)``，
+    在 SQLite 上永远成功（不校验外键），到 PG/MySQL 就炸。逐个手写子表清理
+    既啰嗦又会随 schema 漂移腐坏，所以统一走这个函数。
+    """
+    from sqlalchemy import bindparam, text
+
+    from app.db.models import Base
+    from app.db.session import create_db_session
+
+    if not values:
+        return
+
+    table = Base.metadata.tables[table_name]
+    with create_db_session() as db:
+        ids = [row[0] for row in db.execute(
+            text(f"SELECT {where_column} FROM {table_name} WHERE {where_column} IN :v").bindparams(
+                bindparam("v", expanding=True)
+            ),
+            {"v": values},
+        ).all()]
+        if not ids:
+            return
+        _purge_children(db, table_name, ids)
+        db.execute(
+            text(f"DELETE FROM {table_name} WHERE {where_column} IN :v").bindparams(
+                bindparam("v", expanding=True)
+            ),
+            {"v": ids},
+        )
+        db.commit()
+
+
+def _purge_children(db, parent_name: str, parent_ids: list, _depth: int = 0) -> None:
+    """递归清理引用 ``parent_ids`` 的子表行（先清孙表再清子表）。
+
+    可空外键列置 NULL（保留记录，如 ``audit_logs.actor_id``），非空外键列删行。
+    """
+    from sqlalchemy import bindparam, text, update
+
+    from app.db.models import Base
+
+    if _depth > 10:  # 防御环状外键
+        return
+
+    for child_name, fk_col, nullable in _child_tables_of(parent_name):
+        child = Base.metadata.tables[child_name]
+        if nullable:
+            db.execute(
+                update(child)
+                .where(child.columns[fk_col].in_(parent_ids))
+                .values({fk_col: None})
+            )
+            continue
+        # 非空：删行前先递归清它的子表
+        child_pks = [c.name for c in child.primary_key.columns]
+        if len(child_pks) == 1:
+            child_ids = [r[0] for r in db.execute(
+                text(
+                    f"SELECT {child_pks[0]} FROM {child_name} WHERE {fk_col} IN :v"
+                ).bindparams(bindparam("v", expanding=True)),
+                {"v": parent_ids},
+            ).all()]
+            if child_ids:
+                _purge_children(db, child_name, child_ids, _depth + 1)
+        db.execute(
+            text(f"DELETE FROM {child_name} WHERE {fk_col} IN :v").bindparams(
+                bindparam("v", expanding=True)
+            ),
+            {"v": parent_ids},
+        )
+
+
+# 这些表是**审计/历史**性质：删用户时行必须保留（记录不能因删人而消失），
+# 只把指向用户的列置 NULL 断开外键。其余表都是「用户自己的数据」，一律删行 ——
+# 留着孤儿行会污染后续用例的统计断言（实测：agent_usage_events 残留会让
+# dashboard 的活跃用户数多算，4 个用例在批量跑时失败、单跑却通过）。
+_USER_AUDIT_PRESERVE_TABLES = frozenset({
+    "audit_logs",
+    "website_deploys",       # approved_by / requested_by 是审批留痕
+    "published_items",       # approved_by / requested_by 同上
+    "kb_review_items",       # resolved_by 是审核留痕
+    "feedback_issues",       # resolved_by
+})
+
+
+def _delete_users_by_ids(db, ids: list[int]) -> None:
+    """删除给定 id 的用户行，按外键关系先清掉所有引用它们的行/列。
+
+    引用 ``users.id`` 的列**全部**要先处理，否则 PG/MySQL 会以
+    ForeignKeyViolation 打断 teardown（SQLite 不校验外键，本地看不出问题）：
+    - 审计/历史表（见 ``_USER_AUDIT_PRESERVE_TABLES``）→ 置 NULL 保留行。
+    - 其余表 → 删行；删行前递归清掉它们自己的子表（``knowledge_bases``
+      被 ``kb_wiki_pages`` 引用，后者又被 ``kb_chunks`` 引用）。
+    """
+    from sqlalchemy import bindparam, delete, text, update
+
+    from app.db.models import AuthSessionModel, UserModel
+
+    for table_name, column_name in _user_referencing_columns():
+        if table_name == "auth_sessions":
+            continue  # 下面用 ORM delete 统一处理
+        table = UserModel.metadata.tables[table_name]
+        if table_name in _USER_AUDIT_PRESERVE_TABLES:
+            db.execute(
+                update(table).where(table.columns[column_name].in_(ids)).values(
+                    {column_name: None}
+                )
+            )
+            continue
+        # 先拿到要删的行 id，递归清它们的子表，再删行
+        pk = [c.name for c in table.primary_key.columns]
+        if len(pk) == 1:
+            row_ids = [r[0] for r in db.execute(
+                text(f"SELECT {pk[0]} FROM {table_name} WHERE {column_name} IN :u").bindparams(
+                    bindparam("u", expanding=True)
+                ),
+                {"u": ids},
+            ).all()]
+            if row_ids:
+                _purge_children(db, table_name, row_ids)
+        db.execute(
+            text(f"DELETE FROM {table_name} WHERE {column_name} IN :u").bindparams(
+                bindparam("u", expanding=True)
+            ),
+            {"u": ids},
+        )
+
+    db.execute(delete(AuthSessionModel).where(AuthSessionModel.user_id.in_(ids)))
+    db.execute(delete(UserModel).where(UserModel.id.in_(ids)))
 
 
 def safe_delete_users(*emails: str) -> None:
@@ -163,9 +334,9 @@ def safe_delete_users(*emails: str) -> None:
     与历史实现的差异：不再吞掉异常。原先的 ``except Exception: pass`` 会把
     "表结构不匹配" 这类真实问题一并隐藏，排查时只能看到"清理似乎没生效"。
     """
-    from sqlalchemy import bindparam, delete, select, text, update
+    from sqlalchemy import or_, select
 
-    from app.db.models import AgentProfileModel, AuthSessionModel, SkillModel, UserModel
+    from app.db.models import UserModel
     from app.db.session import create_db_session
 
     if not emails:
@@ -174,8 +345,6 @@ def safe_delete_users(*emails: str) -> None:
     with create_db_session() as db:
         # 软删用户的 email 被 scramble 成 "email-deleted-<id>"，清理时一并匹配；
         # 且必须 include_deleted 才能查到软删行（全局过滤默认隐藏）。
-        from sqlalchemy import or_
-
         conditions = [UserModel.email.in_(emails)]
         conditions.extend(UserModel.email.like(f"{e}-deleted-%") for e in emails)
         ids = list(db.scalars(
@@ -183,26 +352,19 @@ def safe_delete_users(*emails: str) -> None:
         ).all())
         if not ids:
             return
+        _delete_users_by_ids(db, ids)
+        db.commit()
 
-        db.execute(
-            update(AgentProfileModel)
-            .where(AgentProfileModel.created_by.in_(ids))
-            .values(created_by=None)
-        )
-        db.execute(
-            update(SkillModel).where(SkillModel.created_by.in_(ids)).values(created_by=None)
-        )
 
-        for table in _USER_SCOPED_TABLES:
-            db.execute(
-                text(f"DELETE FROM {table} WHERE user_id IN :uids").bindparams(
-                    bindparam("uids", expanding=True)
-                ),
-                {"uids": ids},
-            )
+def safe_delete_user_ids(*user_ids: int) -> None:
+    """按 id 删除测试用户（``safe_delete_users`` 的 id 版，共用同一内核）。"""
+    from app.db.session import create_db_session
 
-        db.execute(delete(AuthSessionModel).where(AuthSessionModel.user_id.in_(ids)))
-        db.execute(delete(UserModel).where(UserModel.id.in_(ids)))
+    ids = [int(i) for i in user_ids if i]
+    if not ids:
+        return
+    with create_db_session() as db:
+        _delete_users_by_ids(db, ids)
         db.commit()
 
 

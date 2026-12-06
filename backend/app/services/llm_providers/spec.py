@@ -26,7 +26,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.encryption import decrypt_safe, encrypt
-from app.db.models import LlmProviderCredentialModel, LlmProviderModel
+from app.db.models import (
+    LlmModelCatalogModel,
+    LlmProviderCredentialModel,
+    LlmProviderModel,
+)
 from app.db.session import create_db_session
 
 logger = logging.getLogger("agenticos.llm.providers")
@@ -570,6 +574,13 @@ def set_default_provider(db: Session, provider_id: int) -> LlmProviderModel:
 
 
 def delete_provider(db: Session, row: LlmProviderModel) -> None:
+    """删除提供商及其全部子行。
+
+    ``llm_provider_chat_models.provider_id`` 也是外键（无 ondelete），
+    不先清掉的话 PG/MySQL 会以 ForeignKeyViolation 直接 500 —— 此前只处理了
+    credential，模型目录一被「发现」过就再也删不掉提供商。SQLite 不校验外键，
+    所以本地看不出问题（CI 的 PG 矩阵实测 80 failed）。
+    """
     credential = db.scalar(
         select(LlmProviderCredentialModel).where(
             LlmProviderCredentialModel.provider_id == row.id
@@ -579,6 +590,11 @@ def delete_provider(db: Session, row: LlmProviderModel) -> None:
         # 先删凭据：MySQL 会校验外键，SQLite 之外都不允许留下悬挂引用
         db.delete(credential)
         db.flush()
+    db.execute(
+        LlmModelCatalogModel.__table__.delete().where(
+            LlmModelCatalogModel.provider_id == row.id
+        )
+    )
     db.delete(row)
     db.flush()
     invalidate_cache()

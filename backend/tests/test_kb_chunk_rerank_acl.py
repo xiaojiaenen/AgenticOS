@@ -258,10 +258,11 @@ def kb_env():
                 KBAccessControlModel.knowledge_base_id == ids["kb_id"]
             )
         )
-        db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.knowledge_base_id == ids["kb_id"]))
-        db.execute(delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == ids["kb_id"]))
-        db.execute(delete(UserModel).where(UserModel.id.in_([ids["owner_id"], ids["outsider_id"]])))
         db.commit()
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("knowledge_bases", where_column="id", values=[ids["kb_id"]])
+    safe_delete_user_ids(ids["owner_id"], ids["outsider_id"])
     retrieval_mod.invalidate_knowledge_cache()
 
 

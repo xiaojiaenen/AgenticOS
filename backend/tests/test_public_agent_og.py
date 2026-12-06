@@ -14,7 +14,6 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
 
 from app.db.models import AgentProfileModel, UserModel
 from app.db.session import create_db_session
@@ -53,10 +52,12 @@ def _mk_published(suffix: str, config: str) -> tuple[int, int]:
 
 
 def _cleanup(profile_id: int, owner_id: int) -> None:
-    with create_db_session() as db:
-        db.execute(delete(AgentProfileModel).where(AgentProfileModel.id == profile_id))
-        db.execute(delete(UserModel).where(UserModel.id == owner_id))
-        db.commit()
+    # agent_profile_tools / agent_profile_skills / audiences 等子表外键无
+    # ondelete，裸删父表在 PG/MySQL 上 ForeignKeyViolation（SQLite 不校验）。
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("agent_profiles", where_column="id", values=[profile_id])
+    safe_delete_user_ids(owner_id)
 
 
 def test_info_exposes_og_fields(client):

@@ -1918,7 +1918,13 @@ def test_batch_health_check_endpoint_ok_and_pool_stats(monkeypatch):
         assert by_id[fail_id]["ok"] is False
         assert "connection refused" in by_id[fail_id]["message"]
     finally:
+        # 先删子表再删父表：llm_provider_chat_models / _credentials 的 provider_id
+        # 外键都没有 ondelete，PG/MySQL 会 ForeignKeyViolation（SQLite 不校验）。
         with create_db_session() as db:
+            from app.db.models import LlmModelCatalogModel
+
+            db.execute(delete(LlmModelCatalogModel).where(
+                LlmModelCatalogModel.provider_id.in_([ok_id, fail_id])))
             db.execute(delete(LlmProviderCredentialModel).where(
                 LlmProviderCredentialModel.provider_id.in_([ok_id, fail_id])))
             db.execute(delete(LlmProviderModel).where(LlmProviderModel.id.in_([ok_id, fail_id])))

@@ -17,7 +17,7 @@ from __future__ import annotations
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.db.models import SystemSettingModel, UserModel
 from app.db.session import create_db_session
@@ -261,10 +261,11 @@ class TestSaveGuard:
                     )
                 )
                 if row is not None:
-                    db.execute(
-                        delete(AgentProfileModel).where(AgentProfileModel.id == row.id)
-                    )
+                    rid = row.id
                     db.commit()
+                    from tests.conftest import safe_delete
+
+                    safe_delete("agent_profiles", where_column="id", values=[rid])
             self._cleanup(email)
 
     def test_admin_can_enable_restricted_tool(self, restricted_policy):
@@ -292,8 +293,14 @@ class TestSaveGuard:
             from app.db.models import AgentProfileModel
 
             with create_db_session() as db:
-                db.execute(delete(AgentProfileModel).where(AgentProfileModel.slug == slug))
+                pids = list(db.scalars(
+                    select(AgentProfileModel.id).where(AgentProfileModel.slug == slug)
+                ).all())
                 db.commit()
+            if pids:
+                from tests.conftest import safe_delete
+
+                safe_delete("agent_profiles", where_column="id", values=pids)
             self._cleanup(email)
 
 

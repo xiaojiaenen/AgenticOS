@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.core.config import get_settings
 from app.core.encryption import decrypt
@@ -51,17 +51,25 @@ def admin_and_user():
     au, ah = _user("admin")
     uu, uh = _user("user")
     yield au, ah, uu, uh
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    # 只删本测试建的 profile —— 无 where 的 delete 会连内置 general
+    # 一起删掉，污染后续依赖内置 profile 的测试。
+    # 走 safe_delete 是因为 agent_profile_tools / agent_profile_external_systems
+    # 等子表外键没有 ondelete，裸删在 PG/MySQL 上会 ForeignKeyViolation。
+    with create_db_session() as db:
+        pids = list(db.scalars(
+            select(AgentProfileModel.id).where(AgentProfileModel.slug.like("myagent-%"))
+        ).all())
+        db.commit()
+    if pids:
+        safe_delete("agent_profiles", where_column="id", values=pids)
     with create_db_session() as db:
         db.execute(delete(ExternalApiParamModel))
         db.execute(delete(ExternalApiModel))
         db.execute(delete(ExternalSystemModel))
-        # 只删本测试建的 profile —— 无 where 的 delete 会连内置 general
-        # 一起删掉，污染后续依赖内置 profile 的测试
-        db.execute(delete(AgentProfileModel).where(AgentProfileModel.slug.like("myagent-%")))
-        for uid in (au, uu):
-            u = db.get(UserModel, uid)
-            if u: db.delete(u)
         db.commit()
+    safe_delete_user_ids(au, uu)
 
 
 def test_admin_secret_fields_encrypted_and_not_echoed(admin_and_user) -> None:
@@ -125,9 +133,13 @@ def test_profile_systems_binding_and_permissions(admin_and_user) -> None:
         # 不存在的 profile 404
         assert client.get("/api/v1/external-systems/profiles/999999/systems", headers=ah).status_code in (404, 200)
     finally:
+        # agent_profile_external_systems 引用 external_systems / agent_profiles，
+        # 外键无 ondelete —— 先清 profile 再删 external_system（PG/MySQL 会校验）。
+        from tests.conftest import safe_delete
+
+        safe_delete("agent_profiles", where_column="id", values=[pid])
         with create_db_session() as db:
             db.execute(delete(ExternalSystemModel).where(ExternalSystemModel.id == sid))
-            db.execute(delete(AgentProfileModel).where(AgentProfileModel.id == pid))
 
 
 def test_plain_user_denied_all_admin_endpoints(admin_and_user) -> None:

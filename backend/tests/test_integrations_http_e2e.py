@@ -64,6 +64,9 @@ def admins():
         return _auth(uid, email, role)
     yield make
     with create_db_session() as db:
+        from app.db.models import AgentProfileExternalSystemModel
+
+        db.execute(delete(AgentProfileExternalSystemModel))
         db.execute(delete(ExternalApiParamModel))
         db.execute(delete(ExternalApiModel))
         db.execute(delete(ExternalUserCredentialModel))

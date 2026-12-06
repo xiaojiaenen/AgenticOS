@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from sqlalchemy import delete
 
 from app.db.models import KBWikiPageModel, KnowledgeBaseModel, UserModel
 from app.db.session import create_db_session
@@ -105,11 +104,13 @@ def kb_fixture():
 
     retrieval_mod.invalidate_knowledge_cache()
     yield kb_id
-    with create_db_session() as db:
-        db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.knowledge_base_id == kb_id))
-        db.execute(delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
-        db.execute(delete(UserModel).where(UserModel.id == user_id))
-        db.commit()
+    # 走 safe_delete / safe_delete_user_ids：kb_chunks、kb_page_sources 等子表的
+    # 外键都没写 ondelete，裸删父表在 PG/MySQL 上 ForeignKeyViolation（SQLite
+    # 不校验外键，所以本地永远看不出问题）。
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("knowledge_bases", where_column="id", values=[kb_id])
+    safe_delete_user_ids(user_id)
     retrieval_mod.invalidate_knowledge_cache()
 
 

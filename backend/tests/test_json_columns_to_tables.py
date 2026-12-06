@@ -20,7 +20,6 @@ from uuid import uuid4
 from sqlalchemy import inspect
 
 from app.db.models import (
-    KBPageSourceModel,
     KnowledgeBaseModel,
     UserModel,
 )
@@ -86,16 +85,12 @@ def _mk_kb_with_page() -> tuple[int, int, int]:
 
 
 def _cleanup(kb_id: int, page_id: int, owner_id: int) -> None:
-    from sqlalchemy import delete
+    # kb_chunks / kb_page_sources 引用 page，外键无 ondelete —— 走 safe_delete
+    # 递归清子表（SQLite 不校验外键，PG/MySQL 会 ForeignKeyViolation）。
+    from tests.conftest import safe_delete, safe_delete_user_ids
 
-    from app.db.models import KBWikiPageModel
-
-    with create_db_session() as db:
-        db.execute(delete(KBPageSourceModel).where(KBPageSourceModel.page_id == page_id))
-        db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.id == page_id))
-        db.execute(delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
-        db.execute(delete(UserModel).where(UserModel.id == owner_id))
-        db.commit()
+    safe_delete("knowledge_bases", where_column="id", values=[kb_id])
+    safe_delete_user_ids(owner_id)
 
 
 def test_replace_and_load_sources():

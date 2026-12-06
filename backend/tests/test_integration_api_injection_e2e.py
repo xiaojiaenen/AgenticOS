@@ -46,6 +46,11 @@ def admin_headers():
     )
     yield {"Authorization": f"Bearer {token}"}, uid
     with create_db_session() as db:
+        # agent_profile_external_systems 引用 external_systems，外键无 ondelete，
+        # 不先清掉会在 PG/MySQL 上 ForeignKeyViolation。
+        from app.db.models import AgentProfileExternalSystemModel
+
+        db.execute(delete(AgentProfileExternalSystemModel))
         db.execute(delete(ExternalApiParamModel))
         db.execute(delete(ExternalApiModel))
         db.execute(delete(ExternalSystemModel))

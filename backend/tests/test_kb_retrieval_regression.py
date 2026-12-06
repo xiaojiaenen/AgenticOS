@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import delete
 
 from app.db.models import KBWikiPageModel, KnowledgeBaseModel, UserModel
 from app.db.session import create_db_session
@@ -141,17 +140,11 @@ def _insert_corpus():
 
 
 def _remove_corpus(kb_id: int, user_id: int):
-    with create_db_session() as db:
-        db.execute(
-            delete(KBWikiPageModel).where(
-                KBWikiPageModel.knowledge_base_id == kb_id
-            )
-        )
-        db.execute(
-            delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
-        )
-        db.execute(delete(UserModel).where(UserModel.id == user_id))
-        db.commit()
+    # 见 test_kb_hybrid_retrieval 的同款说明：子表外键无 ondelete，必须走 safe_delete。
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("knowledge_bases", where_column="id", values=[kb_id])
+    safe_delete_user_ids(user_id)
 
 
 @pytest.fixture(scope="module")

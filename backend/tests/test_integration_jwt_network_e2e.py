@@ -54,6 +54,9 @@ def jwt_env(monkeypatch):
         ids = (int(u.id), int(s.id), int(c.id))
     yield ids
     with create_db_session() as db:
+        from app.db.models import AgentProfileExternalSystemModel
+
+        db.execute(delete(AgentProfileExternalSystemModel))
         db.execute(delete(ExternalUserCredentialModel))
         db.execute(delete(ExternalSystemModel))
         u = db.get(UserModel, ids[0])

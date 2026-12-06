@@ -1,7 +1,6 @@
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
 
 from app.core.config import get_settings
 from app.core.security import create_access_token, hash_password
@@ -14,9 +13,12 @@ client = TestClient(app)
 
 
 def cleanup_test_users(*emails: str) -> None:
-    with create_db_session() as db:
-        db.execute(delete(UserModel).where(UserModel.email.in_(emails)))
-        db.commit()
+    # 统一走 conftest 的 safe_delete_users：它会按 ORM 元数据清掉所有引用
+    # users.id 的子表/列。裸 DELETE 在 SQLite 上永远成功（不校验外键），
+    # 到 PG/MySQL 会以 ForeignKeyViolation 打断 teardown。
+    from tests.conftest import safe_delete_users
+
+    safe_delete_users(*emails)
 
 
 def create_admin_token(email: str) -> str:

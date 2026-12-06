@@ -14,7 +14,6 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
 
 from app.core.config import get_settings
 from app.core.security import create_access_token, hash_password
@@ -75,15 +74,12 @@ def kb_env():
                                target_page_id=p2.id, link_type="related"))
         db.commit()
     yield kb_id, oh, other_id, other_h
-    with create_db_session() as db:
-        db.execute(delete(KBWikiLinkModel).where(KBWikiLinkModel.source_page_id.in_([p.id for p in db.query(KBWikiPageModel).filter(KBWikiPageModel.knowledge_base_id==kb_id).all()])))
-        db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.knowledge_base_id == kb_id))
-        kb = db.get(KnowledgeBaseModel, kb_id)
-        if kb: db.delete(kb)
-        for uid in (owner_id, other_id):
-            u = db.get(UserModel, uid)
-            if u: db.delete(u)
-        db.commit()
+    # kb_chunks / kb_wiki_links / kb_page_sources 等子表外键无 ondelete，
+    # 统一走 safe_delete（SQLite 不校验外键，PG/MySQL 会 ForeignKeyViolation）。
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("knowledge_bases", where_column="id", values=[kb_id])
+    safe_delete_user_ids(owner_id, other_id)
 
 
 def test_kb_crud_and_visibility(kb_env) -> None:

@@ -141,10 +141,11 @@ def scan_env():
                 KBReviewItemLinkModel.review_item_id.in_(item_ids)
             ))
         db.execute(delete(KBReviewItemModel).where(KBReviewItemModel.knowledge_base_id == env["kb_id"]))
-        db.execute(delete(KBWikiPageModel).where(KBWikiPageModel.knowledge_base_id == env["kb_id"]))
-        db.execute(delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == env["kb_id"]))
-        db.execute(delete(UserModel).where(UserModel.id == env["owner_id"]))
         db.commit()
+    from tests.conftest import safe_delete, safe_delete_user_ids
+
+    safe_delete("knowledge_bases", where_column="id", values=[env["kb_id"]])
+    safe_delete_user_ids(env["owner_id"])
 
 
 def _pending_conflicts(db, kb_id: int) -> list[KBReviewItemModel]:
