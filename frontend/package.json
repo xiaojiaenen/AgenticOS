@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "@a2ui/react": "^0.14.0",
-    "@a2ui/web_core": "^0.14.0",
+    "@a2ui/web_core": "^0.17.0",
     "@dagrejs/dagre": "^3.1.4",
     "@foresightjs/react": "^1.0.0",
     "@hookform/resolvers": "^5.9.1",
