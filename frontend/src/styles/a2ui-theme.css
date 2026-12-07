@@ -226,3 +226,78 @@
   flex: 0 0 auto;
   scroll-snap-align: start;
 }
+
+/**
+ * 对比度兜底（2026-12-07 用户报「看不清」）。
+ *
+ * 症状：A2UI 卡片里的标题、正文、字段名全是浅灰压在近白底上，几乎读不出来。
+ * 根因：`--a2ui-*` 变量定义在 `:root`，但 A2UI 的 Lit 组件树是在
+ * `.a2ui-surface` 内注入的 —— 一旦某个祖先创建了新的自定义属性作用域
+ * （或组件自身声明了同名变量），`var(--foreground)` 就解析不到，回退成
+ * 组件内置的默认浅色。
+ *
+ * 修法：在 `.a2ui-surface` / `.a2ui-container` 这一层**重新声明**关键变量，
+ * 用具体色值而不是 token 引用，保证任何嵌套深度都能取到高对比度颜色。
+ */
+.a2ui-surface,
+.a2ui-container {
+  --a2ui-color-on-surface: #18181b;
+  --a2ui-color-surface: #ffffff;
+  --a2ui-card-background: #ffffff;
+  --a2ui-color-border: #e4e4e7;
+  --a2ui-border: #e4e4e7;
+  --a2ui-color-input: #ffffff;
+  --a2ui-color-on-input: #18181b;
+  --a2ui-textfield-color: #18181b;
+  --a2ui-color-on-secondary: #18181b;
+  --a2ui-color-primary: #18181b;
+  --a2ui-color-on-primary: #fafafa;
+  color: #18181b;
+}
+
+.dark .a2ui-surface,
+.dark .a2ui-container {
+  --a2ui-color-on-surface: #f4f4f6;
+  --a2ui-color-surface: #141419;
+  --a2ui-card-background: #141419;
+  --a2ui-color-border: #2e2e3a;
+  --a2ui-border: #2e2e3a;
+  --a2ui-color-input: #1d1d24;
+  --a2ui-color-on-input: #f4f4f6;
+  --a2ui-textfield-color: #f4f4f6;
+  --a2ui-color-on-secondary: #f4f4f6;
+  --a2ui-color-primary: #fafafa;
+  --a2ui-color-on-primary: #141416;
+  color: #f4f4f6;
+}
+
+/* 文本节点显式吃 on-surface 色，防止 Lit 内部规则把它覆盖成低对比灰 */
+.a2ui-surface .a2ui-text,
+.a2ui-surface .a2ui-text *,
+.a2ui-container .a2ui-text,
+.a2ui-container .a2ui-text * {
+  color: var(--a2ui-color-on-surface);
+}
+
+/* 标题层级加粗加大，弱化"看不清"的观感。
+   A2UI 的 Text 组件把 variant 渲染成**原生 h1~h4 标签**（不是 data-variant），
+   这里按标签选择。 */
+.a2ui-surface .a2ui-text h1,
+.a2ui-container .a2ui-text h1 { font-size: 1.25rem; font-weight: 700; color: #18181b; }
+.a2ui-surface .a2ui-text h2,
+.a2ui-container .a2ui-text h2 { font-size: 1.0625rem; font-weight: 650; color: #18181b; }
+.a2ui-surface .a2ui-text h3,
+.a2ui-container .a2ui-text h3 { font-size: 0.9375rem; font-weight: 600; color: #18181b; }
+.a2ui-surface .a2ui-text h4,
+.a2ui-container .a2ui-text h4 { font-size: 0.875rem; font-weight: 600; color: #18181b; }
+.dark .a2ui-surface .a2ui-text h1, .dark .a2ui-container .a2ui-text h1,
+.dark .a2ui-surface .a2ui-text h2, .dark .a2ui-container .a2ui-text h2,
+.dark .a2ui-surface .a2ui-text h3, .dark .a2ui-container .a2ui-text h3,
+.dark .a2ui-surface .a2ui-text h4, .dark .a2ui-container .a2ui-text h4 { color: #f4f4f6; }
+
+/* 卡片边框清晰可见（此前 6% 黑几乎看不出分栏） */
+.a2ui-surface .a2ui-card,
+.a2ui-container .a2ui-card {
+  border: 1px solid var(--a2ui-color-border);
+  background: var(--a2ui-card-background);
+}

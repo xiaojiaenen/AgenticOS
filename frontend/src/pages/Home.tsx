@@ -12,9 +12,11 @@ import {
   Paperclip,
   Plus,
   Presentation,
+  Play,
   RefreshCcw,
   Search,
   Table2,
+  X,
 } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { AgentSelector } from '../components/ui/AgentSelector';
@@ -145,6 +147,8 @@ export const Home = () => {
   const [galFilter, setGalFilter] = useState<string>('all');
   const [galSearch, setGalSearch] = useState<string>('');
   const [showBottomBar, setShowBottomBar] = useState(false);
+  /** 宣传片浮层：点封面才挂载 <video>（4MB，不占首屏） */
+  const [showPromo, setShowPromo] = useState(false);
 
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -439,8 +443,47 @@ export const Home = () => {
                     <span className="text-[10.5px] text-[var(--muted-foreground)]">{item.tag}</span>
                   </button>
                 ))}
+                {/* 宣传片：并进「试一试」这一行末尾，不单独占一行；点击才挂载视频 */}
+                <button
+                  type="button"
+                  onClick={() => setShowPromo(true)}
+                  className="aos-pill-btn !py-1.5 !text-xs text-[var(--muted-foreground)] opacity-70 transition-opacity hover:opacity-100"
+                  aria-label="播放 AgenticOS 产品宣传片"
+                  title="产品宣传片（60 秒）"
+                >
+                  <Play size={11} fill="currentColor" />
+                  <span>宣传片</span>
+                </button>
               </div>
             </section>
+
+            {showPromo && (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+                role="dialog"
+                aria-modal="true"
+                onClick={() => setShowPromo(false)}
+              >
+                <div className="relative w-full max-w-5xl" onClick={(e) => e.stopPropagation()}>
+                  <video
+                    src="/media/agenticos-promo.mp4"
+                    poster="/media/agenticos-promo-poster.jpg"
+                    controls
+                    autoPlay
+                    playsInline
+                    className="w-full rounded-xl bg-black shadow-2xl"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPromo(false)}
+                    aria-label="关闭"
+                    className="absolute -right-2 -top-10 rounded-full bg-white/15 p-2 text-white transition-colors hover:bg-white/25"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Section 1: 精选智能体与场景套件（1:1 复刻原版摄影视觉卡） */}
             <section className="mt-3">
