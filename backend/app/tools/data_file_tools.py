@@ -20,7 +20,7 @@ from app.core.data_path import enforce_session_workspace
 from app.services.agent.native.tool_registry import ToolRegistry
 
 _MAX_ROWS = 5000
-_MAX_CHARS = 200_000
+_MAX_CHARS = 14_000  # 引擎工具输出上限 20k，留余量避免被静默截断
 
 
 def _safe_path(path: str, workspace: str = ".") -> Path:
@@ -124,14 +124,40 @@ def register_data_file_tools(registry: ToolRegistry) -> None:
                 return f"读取失败：不支持的数据格式 {ext}（支持 xlsx/xlsm/csv/json；其它文档请用 file_to_md）"
 
             body, count = _rows_to_result(rows, fmt if fmt in ("json", "csv") else "json")
+            total_rows = count
+            clipped = False
+            # 引擎会把工具输出截断到 20k 字符（且**不会告诉模型**）——
+            # 直接返回全量会让模型误以为只读到一部分、甚至判断"环境缺 Excel
+            # 加载器"（线上实测：1000 行被截到 164 行）。这里主动控制长度并
+            # 明确告知截断，同时给出拿全量的正确做法。
+            if len(body) > _MAX_CHARS:
+                body = body[:_MAX_CHARS]
+                clipped = True
+                # 尽力在最后一个完整记录处收尾，避免半条 JSON 让解析失败
+                cut = max(body.rfind("}, {"), body.rfind("\n"))
+                if cut > _MAX_CHARS * 0.5:
+                    body = body[: cut + (1 if body[cut] == "\n" else 1)]
+                shown = body.count('"}, {') + 1 if fmt == "json" else max(1, body.count("\n") - 1)
+            else:
+                shown = total_rows
             meta = {
                 "path": path,
                 "format": fmt,
-                "rows": count,
+                "rows": total_rows,
                 "columns": len(rows[0]) if rows else 0,
                 "sheet": sheet_info,
-                "truncated": count >= _MAX_ROWS,
+                "truncated": clipped or total_rows >= _MAX_ROWS,
+                "rows_in_payload": shown,
             }
-            return json.dumps({"meta": meta, "data": body}, ensure_ascii=False)[:_MAX_CHARS + 2000]
+            payload: dict[str, Any] = {"meta": meta, "data": body}
+            if clipped:
+                payload["how_to_get_all"] = (
+                    f"文件共 {total_rows} 行，本次只返回了约 {shown} 行（工具输出有长度上限，"
+                    "不是环境缺加载器）。要分析全量：把 data 留空、改用 "
+                    "analyze_with_pandas 并把文件路径作为 data 传入也可以，"
+                    "或先用 analyze_data 做聚合统计（它接受同样的数据但输出更短）。"
+                    "需要逐行明细时请分批读取（sheet 参数指定工作表，或按业务维度先聚合）。"
+                )
+            return json.dumps(payload, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001
             return f"读取失败：{exc}"

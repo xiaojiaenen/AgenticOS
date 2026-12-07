@@ -591,6 +591,10 @@ class AgentFactory:
 
         _register_data_analysis(registry)
 
+        from app.tools.data_file_tools import register_data_file_tools as _register_data_file
+
+        _register_data_file(registry)
+
         from app.tools.dataframe_tools import register_dataframe_tools as _register_dataframe
 
         _register_dataframe(registry)

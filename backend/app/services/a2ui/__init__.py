@@ -128,7 +128,11 @@ def register_a2ui_tools(registry: ToolRegistry) -> None:
 
         参数:
           title: 界面标题（一句话）
-          body: 正文内容，支持简单 Markdown（不含 HTML/图片/链接）
+          body: 正文内容。**必须用换行分段**，不要压成一整行——支持的结构：
+                `## 小标题`、`- 列表项`、`1. 有序项`、`| 列A | 列B |` 表格行。
+                Markdown 会被拆成界面上的独立文本块；整段挤成一行时所有
+                标记都会原样显示（用户看到满屏 `**` 和 `|`）。
+                不支持 HTML/图片/链接。
           style: 展示样式，可选 simple（默认）
           display: 展示容器，可选 inline（默认，消息内嵌）/ carousel（横向滑动卡片流，
               适合 4–8 项并列候选）/ fullscreen（占满侧栏）/ pip（右下角悬浮）

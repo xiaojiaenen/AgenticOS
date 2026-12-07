@@ -141,6 +141,76 @@ def _text(cid: str, text: Any, *, variant: str | None = None) -> dict[str, Any]:
     return comp
 
 
+def _markdown_to_components(body: str, *, prefix: str = "b") -> list[dict[str, Any]]:
+    """把 Markdown 正文拆成多个 A2UI Text 组件。
+
+    为什么不能整块塞进一个 Text：Text 组件不解析 Markdown，整段传进去用户
+    看到的是 `**加粗** | 表格 | ---` 这种原始符号（线上实测：模型把整篇分析
+    压成一行喂给 render_ui，界面上全是星号和竖线）。
+
+    这里做**最小结构还原**，够读就行：
+    - `## 标题` → Text(variant=h3)
+    - `- 项` / `1. 项` → 逐条 Text（带项目符号），避免挤成一坨
+    - `| a | b |` 连续行 → 每行一条 Text，用「 · 」分隔（A2UI 无表格组件）
+    - 其余非空行 → Text(body)
+    - 行内 `**x**` / `` `x` `` 去掉标记只留文字（Text 不支持富文本）
+    """
+    import re as _re
+
+    def strip_inline(text: str) -> str:
+        text = _re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        text = _re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", text)
+        text = _re.sub(r"`([^`]+)`", r"\1", text)
+        return text.strip()
+
+    comps: list[dict[str, Any]] = []
+    idx = 0
+    lines = (body or "").split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        # 标题
+        m = _re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if m:
+            level = len(m.group(1))
+            variant = "h2" if level <= 2 else "h3" if level == 3 else "h4"
+            comps.append(_text(f"{prefix}{idx}", strip_inline(m.group(2)), variant=variant))
+            idx += 1
+            i += 1
+            continue
+        # 表格块：连续以 | 开头的行
+        if stripped.startswith("|"):
+            rows: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                row = lines[i].strip()
+                # 丢掉 |---|:--:| 分隔行
+                if not _re.fullmatch(r"\|[\s:|-]+\|?", row):
+                    cells = [c.strip() for c in row.strip("|").split("|")]
+                    rows.append(" · ".join(c for c in cells if c))
+                i += 1
+            for row in rows:
+                if row:
+                    comps.append(_text(f"{prefix}{idx}", strip_inline(row)))
+                    idx += 1
+            continue
+        # 列表项
+        m = _re.match(r"^(?:[-*+]|\d+\.)\s+(.*)$", stripped)
+        if m:
+            comps.append(_text(f"{prefix}{idx}", f"• {strip_inline(m.group(1))}"))
+            idx += 1
+            i += 1
+            continue
+        # 普通段落
+        comps.append(_text(f"{prefix}{idx}", strip_inline(stripped)))
+        idx += 1
+        i += 1
+    return comps
+
+
 def simple_page(
     title: str,
     body: Any,
@@ -154,16 +224,17 @@ def simple_page(
     ``display`` 见 `DISPLAY_MODES`。
     """
     sid = surface_id or new_surface_id("page")
+    # 正文按 Markdown 结构拆成多个 Text 组件（Text 不解析 Markdown，
+    # 整块塞进去会把 `**` / `|` 原样显示给用户）
+    body_comps = _markdown_to_components(body if isinstance(body, str) else str(body))
+    components: list[dict[str, Any]] = [
+        {"id": "root", "component": "Column", "children": ["title", *[c["id"] for c in body_comps]]},
+        _text("title", title, variant="h2"),
+        *body_comps,
+    ]
     return [
         create_surface(sid, display=display),
-        update_components(
-            sid,
-            [
-                {"id": "root", "component": "Column", "children": ["title", "body"]},
-                _text("title", title, variant="h2"),
-                _text("body", body),
-            ],
-        ),
+        update_components(sid, components),
     ]
 
 

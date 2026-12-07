@@ -261,6 +261,44 @@ def _capture_exports(ns: dict[str, Any]) -> dict[str, Any]:
     return exports
 
 
+def _dataframe_from_file(path: str, *, sheet: str = "") -> Any:
+    """按路径读工作区内的数据文件成 DataFrame（服务端受控读取，不经模型上下文）。
+
+    为什么需要：内联 data 走模型上下文，受工具输出长度限制（引擎 20k 字符），
+    1000 行表格只能读到一百多行，模型会误判「环境缺 Excel 加载器」。
+    直接读文件能拿全量，且不占上下文。
+    """
+    from pathlib import Path
+
+    from app.core.data_path import current_workspace_dir
+
+    ws = current_workspace_dir(create=False)
+    if ws is None:
+        raise ValueError("当前没有会话工作区，无法读取文件")
+    target = (ws / path).resolve()
+    root = ws.resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"路径必须位于会话工作区内：{path}")
+    if not target.is_file():
+        raise ValueError(f"文件不存在：{path}")
+
+    import pandas as pd
+
+    ext = target.suffix.lower()
+    if ext in (".xlsx", ".xlsm", ".xls"):
+        return pd.read_excel(target, sheet_name=sheet or 0)
+    if ext == ".csv":
+        for enc in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                return pd.read_csv(target, encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        return pd.read_csv(target, encoding="utf-8", errors="replace")
+    if ext == ".json":
+        return pd.read_json(target)
+    raise ValueError(f"不支持的数据文件类型 {ext}（支持 xlsx/xls/csv/json）")
+
+
 def _data_to_dataframe(data: str | list | dict) -> Any:
     """把模型传进来的 data 解析成 DataFrame。"""
     import pandas as pd
@@ -328,6 +366,8 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
     def analyze_with_pandas(
         code: str,
         data: str = "",
+        data_file: str = "",
+        sheet: str = "",
         export: str = "",
         filename: str = "analysis",
     ) -> dict[str, Any]:
@@ -340,10 +380,12 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
         **不可 import 其他库，不可读写文件/网络/系统命令**（安全沙箱限制）。
 
         用法约定：
-        - data：要分析的数据，JSON 数组字符串（如 '[{"部门":"销售","金额":100}]'）
-          或 CSV 文本。上传的 Excel/CSV 文件**先用 load_data_file(path=...) 读取**
-          再传入（保留数值精度；不要走 file_to_md）；会在执行前解析为 DataFrame
-          并注入为变量 `df`，数字列自动推断为数值类型。
+        - data_file：**分析上传的表格时优先用这个**——直接传工作区里的文件路径
+          （如 "uploads/xxx.xlsx" 或 "outputs/报表.xlsx"），服务端会读成完整
+          DataFrame 注入为 `df`，**不受工具输出长度限制，能分析全量行**。
+          xlsx/xls/csv/json 都支持；xlsx 可用 sheet 参数指定工作表。
+        - data：没有文件时用的内联数据（JSON 数组字符串或 CSV 文本）。
+          注意内联数据受工具输出长度限制，行数多时会被截断——有文件就用 data_file。
         - code：Python 代码，可直接用 df / pd / np / math 等；用 print() 输出结果。
         - export（可选）：要把结果导出成文件时，设为 'csv' / 'excel' / 'json'。
           导出对象取代码中名为 `result` 的 DataFrame/Series（没有则用 df）。
@@ -381,13 +423,20 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
 
         # 2) 准备数据并注入命名空间
         ns = _safe_globals()
+        df = None
         try:
-            df = _data_to_dataframe(data) if data else None
+            if data_file:
+                # 直接读工作区文件：不受工具输出长度限制，能拿到全量行。
+                # 这是分析上传表格的**推荐路径**（内联 data 会被截断）。
+                df = _dataframe_from_file(data_file, sheet=sheet)
+            elif data:
+                df = _data_to_dataframe(data)
         except Exception as exc:  # noqa: BLE001
-            result["error"] = {"type": "DataError", "message": f"解析 data 失败：{exc}"}
+            result["error"] = {"type": "DataError", "message": f"读取数据失败：{exc}"}
             return result
         if df is not None:
             ns["df"] = df
+            result["data_shape"] = {"rows": int(df.shape[0]), "columns": int(df.shape[1])}
 
         # 3) 捕获 stdout
         buf = io.StringIO()
