@@ -26,12 +26,27 @@ import type { Message } from '../types';
 type WorkspaceResponse = { entries?: WorkspaceEntry[]; root_exists?: boolean };
 
 async function fetchWorkspaceOutputs(sessionId: string): Promise<WorkspaceEntry[]> {
-  const data = await apiFetch<WorkspaceResponse>(
-    `/api/v1/files/workspace?session_id=${encodeURIComponent(sessionId)}&path=`,
-    {},
-    '加载会话产物失败',
-  );
-  return collectDisplayableOutputs(data.entries ?? []);
+  const sid = encodeURIComponent(sessionId);
+  // 工作区根目录只有 outputs/ 和 uploads/ 两个目录条目——文件都在里面。
+  // 此前只拉根目录，collectDisplayableOutputs 把所有目录过滤掉 → 产物库
+  // 永远是空的（用户报的「生成的文件不算产物」）。这里把 outputs/ 目录
+  // 也拉出来合并；uploads/ 是用户上传的附件，不算 Agent 产物，不收集。
+  const [root, outputs] = await Promise.all([
+    apiFetch<WorkspaceResponse>(
+      `/api/v1/files/workspace?session_id=${sid}&path=`,
+      {},
+      '加载会话产物失败',
+    ),
+    apiFetch<WorkspaceResponse>(
+      `/api/v1/files/workspace?session_id=${sid}&path=outputs`,
+      {},
+      '加载会话产物失败',
+    ).catch(() => null),
+  ]);
+  // 根目录里可能有模型直接写的文件（index.html 等），outputs/ 里是工具导出。
+  // 根目录的 entries 是 dir（outputs/uploads）时会被 collectDisplayableOutputs
+  // 过滤掉，所以合并是安全的。
+  return collectDisplayableOutputs([...(root.entries ?? []), ...(outputs?.entries ?? [])]);
 }
 
 /**
