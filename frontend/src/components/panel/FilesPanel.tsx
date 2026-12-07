@@ -37,13 +37,11 @@ export const FilesPanel: React.FC<SessionPanelProps> = ({ sessionId }) => {
   const downloadFile = React.useCallback(
     async (entry: Entry) => {
       if (!sessionId) return;
-      // /files/workspace 返回相对工作区的路径（如 outputs/data.csv）；
-      // 下载端点只认 outputs/ 下的文件名，取最后一段即可。
-      const filename = entry.path.split('/').pop() ?? entry.name;
+      // 统一读取端点：保留完整相对路径（outputs/ 和 uploads/ 都能读）。
       setDownloading(entry.path);
       try {
         const blob = await apiFetch<Blob>(
-          `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/outputs/${encodeURIComponent(filename)}`,
+          `/api/v1/files/workspace/read?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(entry.path)}`,
           { responseType: 'blob' },
           '下载文件失败',
         );

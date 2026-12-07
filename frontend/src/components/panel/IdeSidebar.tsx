@@ -397,6 +397,23 @@ const WebsiteTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = 
  * allow-same-origin，模型生成的脚本拿不到父页面），图片 → objectURL，
  * 其余数据类型 → 文本预览 + 下载按钮。
  */
+/** iframe 不支持自定义鉴权头：先带 token fetch HTML，再 srcDoc 内联渲染。 */
+const PreviewIframe: React.FC<{ url: string; title: string }> = ({ url, title }) => {
+  const [html, setHtml] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let cancelled = false;
+    setHtml(null); setError(null);
+    apiFetch<string>(url, { responseType: 'text' }, '加载预览失败')
+      .then((data) => { if (!cancelled) setHtml(data); })
+      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : '加载预览失败'); });
+    return () => { cancelled = true; };
+  }, [url]);
+  if (error) return <div className="flex h-full items-center justify-center text-xs text-rose-500">{error}</div>;
+  if (html == null) return <div className="flex h-full items-center justify-center text-xs text-[var(--muted-foreground)]">正在加载预览…</div>;
+  return <iframe title={title} srcDoc={html} sandbox="allow-same-origin" className="min-h-0 w-full flex-1 border-0 bg-[var(--surface-1)]" />;
+};
+
 const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = ({ tab, sessionId }) => {
   const url = tab.url ?? '';
   const kind = tab.outputKind;
@@ -505,14 +522,14 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
   const ext = (tab.title.split('.').pop() ?? '').toLowerCase();
   // xlsx / docx 是二进制：用服务端 preview 端点渲染成 HTML，iframe 内联展示。
   if (sessionId && ['xlsx', 'xls', 'docx'].includes(ext)) {
-    const previewUrl = `${url}/preview`;
+    const previewUrl = `/api/v1/files/workspace/read?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(tab.path || tab.title)}&preview=1`;
     return (
       <div className="flex h-full flex-col">
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
           <span className="truncate text-[11px] text-[var(--muted-foreground)]">{tab.title}</span>
           <button type="button" onClick={downloadWithAuth} className="inline-flex items-center gap-1 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"><Download size={12} />下载</button>
         </div>
-        <iframe title={tab.title} src={previewUrl} className="min-h-0 w-full flex-1 border-0 bg-[var(--surface-1)]" />
+        <PreviewIframe url={previewUrl} title={tab.title} />
       </div>
     );
   }

@@ -133,6 +133,64 @@ async def probe_upload(
     }
 
 
+@router.get("/workspace/read", summary="读取会话工作区内的文件（带鉴权，支持 outputs/uploads）")
+async def read_workspace_file(
+    session_id: str,
+    path: str,
+    current_user: UserModel = Depends(get_current_user),
+    preview: bool = False,
+):
+    """读工作区内任意文件，供侧栏文件预览/下载统一使用。
+
+    此前前端把 uploads/ 下的上传附件当 outputs/ 去读 → 「文件不存在」；
+    xlsx 预览用 iframe src 直连端点 → 不带鉴权头 → 「缺少登录凭证」。
+    这里提供**单一入口**：按会话归属鉴权 + 路径穿越校验，返回文件内容；
+    preview=true 时对受支持格式返回服务端渲染的 HTML（srcDoc 内联，带鉴权）。
+
+    ``path`` 是相对会话工作区的路径（如 ``uploads/foo.xlsx`` / ``outputs/a.csv``）。
+    """
+    from fastapi.responses import HTMLResponse, Response
+
+    from app.core.data_path import workspace_dir
+    from app.services.preview_render import PREVIEW_CSS, render_file_preview_html
+
+    root = workspace_dir(current_user.id, session_id, create=False).resolve()
+    if not root.is_dir():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    normalized = path.replace("\\", "/") if path else path
+    target = (root / normalized).resolve()
+    if target != root and root not in target.parents:
+        raise HTTPException(status_code=400, detail="非法的路径")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    ext = target.suffix.lower()
+    if preview and ext in (".xlsx", ".xls", ".docx", ".csv", ".md", ".txt", ".json", ".log", ".py", ".js", ".css", ".xml", ".yaml", ".yml"):
+        body = render_file_preview_html(target, title=target.name)
+        if body:
+            page = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{target.name}</title>
+<style>body{{margin:0;background:#fafafa;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;}}
+.wrap{{max-width:1200px;margin:0 auto;}}{PREVIEW_CSS}</style></head>
+<body><main class="wrap">{body}</main></body></html>"""
+            return HTMLResponse(page, headers={"Cache-Control": "private, max-age=300"})
+
+    import mimetypes
+
+    media, _ = mimetypes.guess_type(str(target))
+    media = media or "application/octet-stream"
+    raw = target.read_bytes()
+    return Response(
+        content=raw,
+        media_type=media,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get("/workspace", summary="列出会话工作区的文件树")
 async def list_workspace(
     session_id: str,

@@ -170,8 +170,9 @@ export function collectOutputTabs(entries: WorkspaceEntry[], _sessionId: string)
 
 /** 与 `outputDownloadUrl` 同源，但 tabs.ts 不依赖 services，避免测试拉进 fetch 栈。 */
 function outputUrl(sessionId: string, entry: WorkspaceEntry): string {
-  const filename = entry.path.split('/').pop() ?? entry.name;
-  return `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/outputs/${encodeURIComponent(filename)}`;
+  // 统一走带鉴权的工作区读取端点，保留完整相对路径 —— uploads/ 下的
+  // 上传附件此前被当 outputs/ 读，导致「文件不存在」。
+  return `/api/v1/files/workspace/read?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(entry.path)}`;
 }
 
 /** 消息产物 + 工作区产物，去重后按消息产物在前的顺序返回。 */

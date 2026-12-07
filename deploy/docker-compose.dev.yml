@@ -1,0 +1,33 @@
+# 开发模式 override：代码从宿主机挂载，改代码后无需重建镜像。
+#
+# 用法（在 deploy/ 目录）：
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --force-recreate backend worker frontend
+#
+# 生效规则：
+#   - Python 代码（backend/app/**）：uvicorn --reload 自动重载，连重启都不用
+#   - office-runtime/server.mjs：Node 启动脚本读挂载文件，重启 worker 生效
+#   - 前端 dist：静态挂载，npm run build 后刷新浏览器即可
+#   - 依赖（pyproject.toml / uv.lock / package.json）变更：仍需重建镜像 + 去掉本 override
+#
+# 注意：read_only=true 与挂载源码只读兼容（appuser 只读即可运行）。
+# 挂载的文件属主需对 uid 10001 可读（源码默认 644 即可）。
+
+services:
+  backend:
+    command: ["python", "-m", "uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/backend/app"]
+    volumes:
+      - ../backend/app:/app/backend/app:ro
+      - ../backend/office-runtime/server.mjs:/app/backend/office-runtime/server.mjs:ro
+
+  worker:
+    volumes:
+      - ../backend/app:/app/backend/app:ro
+      - ../backend/office-runtime/server.mjs:/app/backend/office-runtime/server.mjs:ro
+
+  scheduler:
+    volumes:
+      - ../backend/app:/app/backend/app:ro
+
+  frontend:
+    volumes:
+      - ../frontend/dist:/usr/share/nginx/html:ro

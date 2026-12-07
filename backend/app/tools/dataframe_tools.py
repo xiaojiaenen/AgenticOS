@@ -398,10 +398,14 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
         # 4) 导出（用户选择支持）
         export = (export or "").strip().lower().lstrip(".")
         if export:
+            # 模型常写 xlsx / spreadsheet / table 等别名，统一归一避免白跑一轮
+            export_alias = {"xlsx": "excel", "xls": "excel", "spreadsheet": "excel",
+                            "table": "csv", "tsv": "csv", "excel": "excel", "csv": "csv", "json": "json"}
+            export = export_alias.get(export, export)
             if export not in ("csv", "excel", "json"):
                 result["error"] = {
                     "type": "ExportError",
-                    "message": "export 只支持 csv / excel / json",
+                    "message": "export 只支持 csv / excel / json（xlsx 会用 excel）",
                 }
                 return result
             try:

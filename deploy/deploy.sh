@@ -50,7 +50,9 @@ SERVICES=""
 for t in "${TARGETS[@]}"; do
   if [ "$t" = "backend" ]; then SERVICES="$SERVICES backend worker"; else SERVICES="$SERVICES $t"; fi
 done
-ssh -o BatchMode=yes "$HOST" "cd $REMOTE_DIR/deploy && docker compose build ${TARGETS[*]} && docker compose up -d --force-recreate $SERVICES"
+# 开发模式（有 docker-compose.dev.yml 时）：挂载源码 + uvicorn --reload，
+# 只传代码不重建镜像，秒级生效；依赖变更才需要去掉 -f docker-compose.dev.yml 全量 build。
+ssh -o BatchMode=yes "$HOST" "cd $REMOTE_DIR/deploy && if [ -f docker-compose.dev.yml ]; then docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --force-recreate $SERVICES; else docker compose build ${TARGETS[*]} && docker compose up -d --force-recreate $SERVICES; fi"
 
 # 等待健康检查
 for i in $(seq 1 30); do
