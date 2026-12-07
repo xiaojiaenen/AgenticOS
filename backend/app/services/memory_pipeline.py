@@ -177,7 +177,10 @@ class MemoryPipeline:
         """
         from app.services.agent.native.types import SystemMessage, HumanMessage
 
-        conversation = f"用户: {user_msg}\nAI: {assistant_msg[:1500]}"
+        # 只把用户消息作为事实来源：AI 回复仅提供上下文（帮助理解代词/指代），
+        # 但其生成的示例、虚构内容绝不能被提炼成用户记忆（曾把演示产品
+        # "Forma" 记成用户资产）。提炼指令里明确禁止从 AI 内容提取。
+        conversation = f"用户: {user_msg}\n（AI 上一条回复仅供理解上下文，不可从中提取事实）"
 
         # Phase 1: 取既有记忆做对照。进程内余弦检索（embed 全量缓存）——
         # Redis FT.SEARCH 在线上实测 KNN 恒返回 0 结果（RediSearch 2.10.20

@@ -304,6 +304,86 @@ def _compute_dashboard_stats(*, days: int, db: Session) -> DashboardStatsRespons
     )
 
 
+def _tool_calls_from_json(raw: str | None) -> list[ConversationToolCall]:
+    """解析结构化列 tool_calls_json（列表）。"""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    calls: list[ConversationToolCall] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") if isinstance(item.get("function"), dict) else {}
+        name = function.get("name") or item.get("name") or item.get("tool_name") or "工具调用"
+        arguments = function.get("arguments") or item.get("arguments") or item.get("args")
+        calls.append(
+            ConversationToolCall(
+                id=item.get("id") or item.get("tool_call_id"),
+                name=str(name),
+                arguments=arguments if isinstance(arguments, dict) else None,
+            )
+        )
+    return calls
+
+
+def _build_detail_message(message: Any) -> ConversationDetailMessage:
+    """优先读结构化列（content_text / role / tool_calls_json），旧 message_json 仅兜底。
+
+    历史 bug：详情只看 message_json，而新写入的消息正文在 content_text，
+    于是后台会话详情全是「该消息没有可展示的文本内容」。
+    """
+    payload = _message_payload(message.message_json)
+    role = message.role or _message_role(payload)
+    text = (message.content_text or _message_text(payload) or "").strip()
+    reasoning = message.reasoning_text or _message_reasoning_text(payload)
+    tool_calls = _tool_calls_from_json(message.tool_calls_json) or _message_tool_calls(payload)
+    tool_results = _message_tool_results(payload)
+    if role == "tool" and text and not tool_results:
+        tool_results = [
+            ConversationToolResult(
+                tool_call_id=message.tool_call_id,
+                name=message.name or "工具返回结果",
+                status="success",
+                result=text,
+            )
+        ]
+    return ConversationDetailMessage(
+        id=message.id,
+        role=role,
+        text=text,
+        reasoning_text=reasoning,
+        is_injected=_message_is_injected({"role": role, "content": text}),
+        tool_calls=tool_calls,
+        tool_results=tool_results,
+        created_at=message.created_at,
+    )
+
+
+_INJECTED_MARKERS = (
+    "## 用户记忆",
+    "## 技能",
+    "## 系统提示",
+    "用户记忆（来自历史对话",
+    "自动蒸馏",
+    "技能系统",
+    "以下是从历史对话中蒸馏",
+)
+
+
+def _message_is_injected(payload: dict[str, Any]) -> bool:
+    """识别自动注入的消息（系统提示 / 记忆 / 技能），供前端折叠成胶囊。"""
+    role = str(payload.get("role") or "").lower()
+    if role == "system":
+        return True
+    content = _message_text(json.dumps(payload, ensure_ascii=False))
+    return any(marker in content for marker in _INJECTED_MARKERS)
+
+
 def _message_text(message_json: str) -> str:
     payload = load_json(message_json, {})
     if not isinstance(payload, dict):
@@ -692,19 +772,7 @@ def get_conversation_detail(
         updated_at=session.updated_at,
         messages_offset=messages_offset,
         messages_limit=messages_limit,
-        messages=[
-            ConversationDetailMessage(
-                id=message.id,
-                role=_message_role(message.message_json),
-                text=_message_text(message.message_json),
-                reasoning_text=_message_reasoning_text(payload),
-                tool_calls=_message_tool_calls(payload),
-                tool_results=_message_tool_results(payload),
-                created_at=message.created_at,
-            )
-            for message in messages
-            for payload in [_message_payload(message.message_json)]
-        ],
+        messages=[_build_detail_message(message) for message in messages],
     )
 
 

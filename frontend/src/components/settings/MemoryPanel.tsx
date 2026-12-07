@@ -248,7 +248,9 @@ export const MemoryPanel: React.FC = () => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   /** 管理员：按用户筛选（'all' = 全部用户） */
-  const [userFilter, setUserFilter] = useState<string>('all');
+  // 默认只看「我的记忆」：管理员账号也能一眼确认这些是不是自己的；
+  // 需要审计别人时再切「全部用户」。
+  const [userFilter, setUserFilter] = useState<string>(() => String(getStoredUser()?.id ?? 'all'));
   const [deleting, setDeleting] = useState<number | null>(null);
 
   // Create form
@@ -496,6 +498,7 @@ export const MemoryPanel: React.FC = () => {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">全部用户</SelectItem>
+              <SelectItem value={String(getStoredUser()?.id ?? '')}>我的记忆</SelectItem>
               {(usersQuery.data?.items ?? []).map((u: AdminUser) => (
                 <SelectItem key={u.id} value={String(u.id)}>
                   {u.name} (#{u.id})

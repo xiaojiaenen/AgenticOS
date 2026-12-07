@@ -12,6 +12,7 @@ import remarkGfm from 'remark-gfm';
 import {
   BrainCircuit,
   Eye,
+  Lock,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -324,13 +325,22 @@ function ConversationDetailDialog({
                         {formatApiDateTime(message.created_at)}
                       </span>
                     </div>
-                    {message.text ? (
+                    {message.is_injected ? (
+                      <button
+                        type="button"
+                        onClick={() => setInjectedPreview(message)}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-1 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+                      >
+                        <Lock size={12} />
+                        自动注入内容 · 点击查看
+                      </button>
+                    ) : message.text ? (
                       <AdminMarkdown text={message.text} />
-                    ) : message.tool_results && message.tool_results.length > 0 ? null : (
-                      <p className="mt-3 text-sm font-medium leading-6 text-[var(--muted-foreground)]">
-                        该消息没有可展示的文本内容。
+                    ) : message.tool_calls && message.tool_calls.length > 0 ? (
+                      <p className="mt-3 text-xs font-medium text-[var(--muted-foreground)]">
+                        调用工具：{message.tool_calls.map((tool) => tool.name).join('、')}
                       </p>
-                    )}
+                    ) : null}
                     <ToolCallBlock message={message} />
                   </div>
                 ))}
@@ -357,6 +367,31 @@ function ConversationDetailDialog({
               </div>
             )}
           </div>
+
+          {injectedPreview ? (
+            <div
+              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-6"
+              onClick={() => setInjectedPreview(null)}
+            >
+              <div
+                className="max-h-[70vh] w-full max-w-[760px] overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 shadow-2xl"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-sm font-semibold text-[var(--foreground)]">
+                    <Lock size={14} />
+                    自动注入内容（只读）
+                  </span>
+                  <Button type="button" variant="outline" size="sm" onClick={() => setInjectedPreview(null)}>
+                    关闭
+                  </Button>
+                </div>
+                <pre className="whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3 text-xs leading-5 text-[var(--muted-foreground)]">
+                  {injectedPreview.text || '（无内容）'}
+                </pre>
+              </div>
+            </div>
+          ) : null}
         </div>
       </DialogContent>
     </Dialog>
@@ -378,6 +413,7 @@ export const ChatHistory = () => {
   const [timeRange, setTimeRange] = React.useState(14);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
   const [detailSessionId, setDetailSessionId] = React.useState<string | null>(null);
+  const [injectedPreview, setInjectedPreview] = React.useState<AdminConversationDetailMessage | null>(null);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {

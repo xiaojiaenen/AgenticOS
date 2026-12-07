@@ -36,6 +36,8 @@ export type AdminConversationDetailMessage = {
   role?: string | null;
   text: string;
   reasoning_text?: string | null;
+  /** 自动注入（系统提示 / 记忆 / 技能）——前端折叠为胶囊 */
+  is_injected?: boolean;
   tool_calls?: Array<{
     id?: string | null;
     name: string;

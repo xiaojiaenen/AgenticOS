@@ -53,6 +53,8 @@ class ConversationDetailMessage(AppBaseModel):
     role: str | None = None
     text: str = ""
     reasoning_text: str | None = None
+    #: 自动注入的消息（系统提示 / 记忆注入 / 技能注入）——前端折叠为胶囊
+    is_injected: bool = False
     tool_calls: list[ConversationToolCall] = []
     tool_results: list[ConversationToolResult] = []
     created_at: datetime | None = None
