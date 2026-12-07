@@ -118,11 +118,20 @@ def register_image_gen_tools(registry: ToolRegistry) -> None:
         if stem.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
             stem = stem.rsplit(".", 1)[0]
 
+        _sf = "siliconflow" in (endpoint.base_url or "")
+        # SiliconFlow 的 image_size 只接受小尺寸档；把 DALL·E 大尺寸折算过去。
+        _size_value = size_value
+        if _sf:
+            _size_value = {
+                "1024x1024": "1024x1024",
+                "1792x1024": "1024x768",
+                "1024x1792": "768x1024",
+            }.get(size_value, "1024x1024")
         payload = {
             "model": endpoint.model,
             "prompt": prompt,
             "n": 1,
-            "size": size_value,
+            ("image_size" if _sf else "size"): _size_value,
             "response_format": "b64_json",
         }
 

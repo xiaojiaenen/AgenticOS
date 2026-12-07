@@ -129,11 +129,15 @@ async def canvas_generate(
             detail="未配置生图模型：请管理员到「AI 提供商」绑定「文生图」角色",
         )
 
-    size_map = {
-        "square": "1024x1024",
-        "landscape": "1792x1024",
-        "portrait": "1024x1792",
-    }
+    # 尺寸/字段按上游协议分支：SiliconFlow 用 image_size + 小尺寸；
+    # OpenAI(DALL·E) 用 size + 大尺寸。发错字段/尺寸会被上游 400。
+    _sf = "siliconflow" in (endpoint.base_url or "")
+    if _sf:
+        size_map = {"square": "1024x1024", "landscape": "1024x768", "portrait": "768x1024"}
+        _size_key = "image_size"
+    else:
+        size_map = {"square": "1024x1024", "landscape": "1792x1024", "portrait": "1024x1792"}
+        _size_key = "size"
     size_value = size_map.get(size, size_map["landscape"])
 
     ref_b64 = ""
@@ -147,7 +151,7 @@ async def canvas_generate(
         "model": endpoint.model,
         "prompt": prompt,
         "n": 1,
-        "size": size_value,
+        _size_key: size_value,
         "response_format": "b64_json",
     }
     if ref_b64:
