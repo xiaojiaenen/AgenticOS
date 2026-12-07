@@ -505,12 +505,15 @@ class ArtifactFactory:
             file_list = "\n".join(
                 f"  read_slide({f.stem.replace('slide_', '')})" for f in svg_files
             ) if svg_files else "  （无已保存文件）"
+            from app.services.agent.prompts import PPT_EDIT_HINT_MARKER
+
             return (
-                f"\n\n---\n"
+                f"\n{PPT_EDIT_HINT_MARKER}\n"
                 f"## 注意：当前对话已有 PPT「{title}」（{slide_count} 页）\n"
                 f"用户可能要修改它。用 read_slide(N) 读取后，save_slide 覆盖修改的页：\n"
                 f"{file_list}\n"
                 f"如果是新建 PPT 要求，忽略此提示。\n"
+                f"{PPT_EDIT_HINT_MARKER}"
             )
         except Exception:
             _logger.warning("_get_edit_hint failed for session=%s", session_id, exc_info=True)

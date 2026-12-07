@@ -373,9 +373,9 @@ def _clean_session_title(raw: str) -> str:
     text = (raw or "").strip()
     if text:
         try:
-            from app.services.agent.prompts import strip_injected_catalog
+            from app.services.agent.prompts import strip_all_injections
 
-            text = strip_injected_catalog(text).strip()
+            text = strip_all_injections(text)
         except Exception:  # noqa: BLE001 —— 剥离失败按原样截断
             pass
     return text[:40]
@@ -403,9 +403,9 @@ def _first_user_text(message_json: str | None) -> str | None:
     text = text.strip()
     if text:
         try:
-            from app.services.agent.prompts import strip_injected_catalog
+            from app.services.agent.prompts import strip_all_injections
 
-            text = strip_injected_catalog(text).strip()
+            text = strip_all_injections(text)
         except Exception:  # noqa: BLE001 —— 剥离失败按原样截断
             pass
     return text or None

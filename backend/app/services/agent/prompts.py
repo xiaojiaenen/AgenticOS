@@ -228,6 +228,46 @@ _LEGACY_CATALOG_HEADS: tuple[str, ...] = (
 )
 
 
+# PPT 编辑提示（artifacts._get_edit_hint）——拼进用户消息的模型上下文，回显需剥掉。
+PPT_EDIT_HINT_MARKER = "<!-- agentic-ppt-edit-hint -->"
+_PPT_EDIT_HINT_HEAD = "## 注意：当前对话已有 PPT"
+
+
+def strip_ppt_edit_hint(text: str) -> str:
+    """剥掉注入的 PPT 编辑提示段（新旧格式都处理）。"""
+    if not text:
+        return text
+    start = text.find(PPT_EDIT_HINT_MARKER)
+    if start >= 0:
+        end = text.find(PPT_EDIT_HINT_MARKER, start + len(PPT_EDIT_HINT_MARKER))
+        return (text[:start] + (text[end + len(PPT_EDIT_HINT_MARKER):] if end >= 0 else "")).lstrip("\n")
+    idx = text.find(_PPT_EDIT_HINT_HEAD)
+    if idx < 0:
+        return text
+    before = text[:idx].rstrip()
+    # 旧格式：以 "\n\n---\n## 注意" 开头，向下找结尾「忽略此提示。」
+    end_marker = "忽略此提示。"
+    end = text.find(end_marker, idx)
+    if end >= 0:
+        end += len(end_marker)
+        return before.rstrip()
+    return text
+
+
+def strip_all_injections(text: str) -> str:
+    """剥掉所有拼进用户消息的模型上下文（回显/标题/搜索统一入口）。
+
+    顺序：catalog → 记忆 → 上传文件指引 → PPT 编辑提示。
+    """
+    if not text:
+        return text
+    text = strip_injected_catalog(text)
+    text = strip_memory_context(text)
+    text = strip_uploaded_files_hint(text)
+    text = strip_ppt_edit_hint(text)
+    return text.strip()
+
+
 _MEMORY_START = "## 用户记忆（来自历史对话，自动蒸馏）"
 _MEMORY_END = "（以上记忆自动注入，回答时自然参考即可，不必显式引用）"
 

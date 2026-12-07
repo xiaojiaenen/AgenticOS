@@ -181,23 +181,49 @@ export function mapArtifactMetadata(raw: unknown): {
  * 后端 GET /messages 已剥离，但 localStorage 历史缓存、以及旧数据可能仍带，
  * 这里兜底，避免用户气泡里泄露「用 file_to_md(path=...) 读取内容」工具指引。
  */
-export function stripUploadedFilesHint(text: string): string {
+export function stripAllInjections(text: string): string {
   if (!text) return text;
-  const marker = '<!-- agentic-uploaded-files -->';
-  const start = text.indexOf(marker);
-  if (start >= 0) {
-    const end = text.indexOf(marker, start + marker.length);
-    return (end >= 0 ? text.slice(0, start) + text.slice(end + marker.length) : text.slice(0, start)).replace(/^\n+/, '');
+  let out = text;
+  // 1) marker 包裹的注入段（上传文件 / PPT 编辑提示）：整段删除
+  for (const marker of ['<!-- agentic-uploaded-files -->', '<!-- agentic-ppt-edit-hint -->']) {
+    let start = out.indexOf(marker);
+    while (start >= 0) {
+      const end = out.indexOf(marker, start + marker.length);
+      out = end >= 0
+        ? out.slice(0, start) + out.slice(end + marker.length)
+        : out.slice(0, start);
+      out = out.replace(/^\n+/, '');
+      start = out.indexOf(marker);
+    }
   }
-  // 历史数据（无 marker）：开头是「## 📎 用户上传了以下文件」，截到 --- 后的原始输入
-  const head = '## 📎 用户上传了以下文件';
-  const idx = text.indexOf(head);
-  if (idx < 0) return text;
-  const before = text.slice(0, idx).trimEnd();
-  const rest = text.slice(idx);
-  const sep = rest.indexOf('\n---\n');
-  if (sep < 0) return text;
-  return (before + '\n' + rest.slice(sep + 5)).trim();
+  // 2) 上传文件指引旧格式（无 marker）
+  const uploadHead = '## 📎 用户上传了以下文件';
+  const ui = out.indexOf(uploadHead);
+  if (ui >= 0) {
+    const before = out.slice(0, ui).trimEnd();
+    const rest = out.slice(ui);
+    const sep = rest.indexOf('\n---\n');
+    if (sep >= 0) out = (before + '\n' + rest.slice(sep + 5)).trim();
+  }
+  // 3) PPT 编辑提示旧格式（无 marker）
+  const pptHead = '## 注意：当前对话已有 PPT';
+  const pi = out.indexOf(pptHead);
+  if (pi >= 0) {
+    const end = out.indexOf('忽略此提示。', pi);
+    if (end >= 0) out = out.slice(0, pi).trimEnd() + '\n' + out.slice(end + '忽略此提示。'.length).trim();
+  }
+  // 4) 记忆注入段（以固定头开头，到固定尾结束）
+  const memStart = '## 用户记忆（来自历史对话，自动蒸馏）';
+  if (out.startsWith(memStart)) {
+    const memEnd = '（以上记忆自动注入，回答时自然参考即可，不必显式引用）';
+    const end = out.indexOf(memEnd);
+    if (end >= 0) {
+      let rest = out.slice(end + memEnd.length).replace(/^\n+/, '');
+      if (rest.startsWith('---')) rest = rest.slice(3).replace(/^\n+/, '');
+      out = rest;
+    }
+  }
+  return out.trim();
 }
 
 export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const messages: Message[] = [];
@@ -235,7 +261,7 @@ export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const me
         createdAt: msg.created_at || undefined,
         // 剥离上传文件指引注入（后端已剥，localStorage 旧缓存兜底）
         text: msg.role === 'user' && typeof msg.content === 'string'
-          ? stripUploadedFilesHint(msg.content)
+          ? stripAllInjections(msg.content)
           : msg.content || '',
       });
     } else if (msg.role === 'assistant') {
