@@ -569,15 +569,33 @@ class PublishedItemService:
             if not sheet:
                 continue
             ws = wb.create_sheet(title=(sheet.get("name") or sheet_id)[:31])
-            for row_idx, row in enumerate(sheet.get("cellData") or [], start=1):
-                if not isinstance(row, list):
+            # Univer 的 cellData 是**稀疏二维字典**：{"行号": {"列号": {"v": 值, "f": 公式, "t": 类型}}}，
+            # 不是二维数组。按数组遍历会直接产出空表（作品库表格「只有 Sheet1 没数据」）。
+            cell_data = sheet.get("cellData") or {}
+            if isinstance(cell_data, list):
+                # 兼容早期的数组形态
+                cell_data = {
+                    str(r): {str(c): cell for c, cell in enumerate(row) if isinstance(cell, dict)}
+                    for r, row in enumerate(cell_data) if isinstance(row, list)
+                }
+            for row_key, row_cells in (cell_data.items() if isinstance(cell_data, dict) else []):
+                if not isinstance(row_cells, dict):
                     continue
-                for col_idx, cell in enumerate(row, start=1):
+                try:
+                    row_idx = int(row_key) + 1
+                except (TypeError, ValueError):
+                    continue
+                for col_key, cell in row_cells.items():
                     if not isinstance(cell, dict):
                         continue
-                    content = cell.get("content") or {}
+                    try:
+                        col_idx = int(col_key) + 1
+                    except (TypeError, ValueError):
+                        continue
+                    # 单元格本身可能就是内容（{"v":..}），也可能包在 content 里
+                    content = cell.get("content") if isinstance(cell.get("content"), dict) else cell
                     value = content.get("v")
-                    formula = (content.get("f") or "").strip()
+                    formula = str(content.get("f") or "").strip()
                     if formula:
                         ws.cell(row=row_idx, column=col_idx, value=f"={formula}")
                     elif value is not None:
@@ -597,21 +615,30 @@ class PublishedItemService:
         stream = body.get("dataStream") or ""
         paragraphs = body.get("paragraphs") or []
 
-        # 段落级样式（标题层级）从 paragraphs 的 style 推断：
-        # Univer 用 namedStyleType 标标题（4=h1 5=h2 6=h3 7=h4）。
-        style_by_index = {}
-        for idx, para in enumerate(paragraphs):
-            style = ((para.get("style") or {}) or {}).get("namedStyleType")
-            if style in (4, 5, 6, 7):
-                style_by_index[idx] = f"h{style - 3}"
-
-        lines = (stream.split("\r") if "\r" in stream else stream.split("\n"))
-        html_parts: list[str] = []
-        for idx, line in enumerate(lines):
-            text = line.strip("\n")
-            if not text.strip():
+        # 段落结构：Univer 的 paragraphs[].startIndex 是**段落结束位置**（含
+        # 结尾的 \r），段落的实际起点 = 上一段 startIndex（首段从 0 开始）。
+        # 标题层级在 paragraphStyle.namedStyleType（4=h1 5=h2 6=h3 7=h4），
+        # 不在 style 里 —— 读错字段会让整篇退化成 <p>，导出页面「没有样式」。
+        ranges: list[tuple[int, int, str]] = []
+        prev_end = 0
+        for para in paragraphs:
+            end = para.get("startIndex")
+            if not isinstance(end, int):
                 continue
-            tag = style_by_index.get(idx, "p")
+            style = ((para.get("paragraphStyle") or {}) or {}).get("namedStyleType")
+            tag = f"h{style - 3}" if style in (4, 5, 6, 7) else "p"
+            ranges.append((prev_end, end, tag))
+            prev_end = end
+        if ranges and prev_end < len(stream):
+            ranges.append((prev_end, len(stream), "p"))
+
+        html_parts: list[str] = []
+        for start, end, tag in ranges:
+            text = stream[start:end].replace("\r", "").replace("\n", "").strip()
+            if not text:
+                continue
+            # 表格/列表等结构化块在 textRuns 里有独立渲染，这里只出段落文本；
+            # 编号列表的行首保留原始符号即可（导出件是阅读态，不还原编辑器交互）。
             html_parts.append(f"<{tag}>{_escape(text)}</{tag}>")
 
         html = f"""<!DOCTYPE html>
@@ -620,15 +647,38 @@ class PublishedItemService:
 <title>{_escape(title)}</title>
 <style>
   :root {{ color-scheme: light; }}
-  body {{ margin:0; padding:48px 24px; background:#fff; color:#18181b;
-         font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",
-         "Hiragino Sans GB","Microsoft YaHei",sans-serif; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; padding:56px 24px 96px; background:#fff; color:#18181b;
+         font:16px/1.8 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",
+         "Hiragino Sans GB","Microsoft YaHei",sans-serif;
+         -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility; }}
   .doc {{ max-width:760px; margin:0 auto; }}
-  h1 {{ font-size:28px; font-weight:700; margin:32px 0 12px; }}
-  h2 {{ font-size:22px; font-weight:650; margin:28px 0 10px; }}
-  h3 {{ font-size:18px; font-weight:600; margin:24px 0 8px; }}
-  h4 {{ font-size:16px; font-weight:600; margin:20px 0 6px; }}
-  p  {{ margin:0 0 14px; }}
+  .doc > :first-child {{ margin-top:0; }}
+  h1 {{ font-size:30px; font-weight:700; line-height:1.35; letter-spacing:-0.01em;
+        margin:40px 0 16px; padding-bottom:10px; border-bottom:1px solid #e4e4e7; }}
+  h2 {{ font-size:23px; font-weight:650; line-height:1.4; margin:36px 0 14px; }}
+  h3 {{ font-size:18.5px; font-weight:600; line-height:1.45; margin:28px 0 10px; }}
+  h4 {{ font-size:16.5px; font-weight:600; line-height:1.5; margin:22px 0 8px; }}
+  p  {{ margin:0 0 15px; text-align:justify; }}
+  ul, ol {{ margin:0 0 15px; padding-left:1.6em; }}
+  li {{ margin:0 0 7px; }}
+  table {{ border-collapse:collapse; width:100%; margin:18px 0; font-size:14.5px; }}
+  th, td {{ border:1px solid #e4e4e7; padding:8px 12px; text-align:left; }}
+  th {{ background:#fafafa; font-weight:600; }}
+  code {{ background:#f4f4f5; border-radius:4px; padding:2px 5px;
+          font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.9em; }}
+  blockquote {{ margin:16px 0; padding:2px 0 2px 16px; border-left:3px solid #e4e4e7; color:#52525b; }}
+  hr {{ border:0; border-top:1px solid #e4e4e7; margin:32px 0; }}
+  img {{ max-width:100%; height:auto; border-radius:8px; }}
+  @media (max-width:640px) {{
+    body {{ padding:28px 16px 64px; font-size:15.5px; }}
+    h1 {{ font-size:25px; }} h2 {{ font-size:20px; }}
+  }}
+  @media print {{
+    body {{ padding:0; }}
+    h1, h2, h3 {{ break-after:avoid; }}
+    p, li {{ orphans:3; widows:3; }}
+  }}
 </style></head>
 <body><div class="doc">
 {''.join(html_parts)}

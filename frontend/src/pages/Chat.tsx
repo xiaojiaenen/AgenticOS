@@ -89,6 +89,7 @@ export const Chat = () => {
     loadEarlierMessages,
     hasEarlierMessages,
     deleteSession: deleteSessionBackend,
+    refreshSessions,
   } = useChatSessions();
 
   // ── 搜索 ──
@@ -297,10 +298,20 @@ export const Chat = () => {
   }, [currentSessionId, currentSession?.mode, currentSession?.agentProfileId]);
 
   // 会话切换时：从后端加载消息（仅依赖 sessionId，避免流式增长重复触发）
+  // 只订阅「当前会话是否已在本地列表里」这个布尔量：直接用 sessions 做依赖
+  // 会因流式每帧换引用导致本 effect 疯狂重跑（重复回源 + 竞态清面板）。
+  const currentSessionCached = sessions.some((s) => s.id === currentSessionId);
+
   useEffect(() => {
     if (!currentSessionId) return;
     const session = sessions.find(s => s.id === currentSessionId);
-    if (!session) return;
+    if (!session) {
+      // 会话不在本地缓存里（作品库/分享链接直接跳进来、换设备打开历史会话）：
+      // 旧实现直接 return，用户看到的是一条空对话。这里先回源拉会话列表，
+      // 列表合并后本 effect 会因 sessions 变化重跑并正常加载消息。
+      void refreshSessions();
+      return;
+    }
     // 切换会话时总是回源一次：loadSessionMessages 内部会并行请求消息与产物，
     // 缓存已有消息时走短路，不会重复拉消息，但产物必须查——
     // 否则"生成过但缓存里没有 artifact 痕迹"的会话永远打不开预览。
@@ -311,7 +322,7 @@ export const Chat = () => {
       setArtifactRefreshToken((n) => n + 1);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSessionId]);
+  }, [currentSessionId, currentSessionCached]);
 
   // 恢复 artifact 面板。
   //
