@@ -492,7 +492,7 @@ _IMAGE_OUTPUT_RE = re.compile(
     # 前端预览会经本端点把资源抓回内联进 srcDoc，所以必须放行这些扩展名。
     # 中文文件名（「Q4营收统计表.xlsx」等）必须放行 —— 此前只允许 ASCII，
     # 中文产物在下载/预览时被判「非法文件名」。
-    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .()（）-]*\.(?:csv|xlsx|xls|docx|doc|pptx|pdf|json|txt|md|html?|png|jpe?g|webp|gif|svg|css|js|mjs|woff2?|ttf|eot|ico|zip)$",
+    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .()（）_\-]*\.(?:csv|xlsx|xls|docx|doc|pptx|ppt|pdf|json|jsonl|txt|md|markdown|html?|png|jpe?g|webp|gif|svg|bmp|css|js|jsx|ts|tsx|mjs|py|java|go|rs|c|cpp|sh|sql|yaml|yml|xml|log|ini|toml|woff2?|ttf|eot|ico|zip)$",
     re.I,
 )
 
@@ -532,6 +532,15 @@ _OUTPUT_MEDIA_TYPES = {
     "ttf": "font/ttf",
     "eot": "application/vnd.ms-fontobject",
     "ico": "image/x-icon",
+    "jsonl": "application/json",
+    "markdown": "text/markdown",
+    "yaml": "application/yaml",
+    "yml": "application/yaml",
+    "log": "text/plain",
+    "py": "text/x-python",
+    "sh": "text/x-shellscript",
+    "sql": "text/plain",
+    "zip": "application/zip",
 }
 
 

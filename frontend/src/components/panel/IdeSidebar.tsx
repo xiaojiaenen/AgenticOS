@@ -23,6 +23,8 @@ import { useChatStore } from '../../stores/chatStore';
 import { issueWebsitePreviewUrl } from '../../services/websiteService';
 import { apiFetch } from '../../services/apiClient';
 import { Download } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { PptArtifactPanel } from '../ppt/PptArtifactPanel';
 import { WebsiteArtifactPanel } from '../website/WebsiteArtifactPanel';
 import { SlideLivePreview } from '../ppt/SlideLivePreview';
@@ -84,6 +86,8 @@ export const IdeSidebar: React.FC<SidebarHostProps> = ({ sessionId, messages, is
   const setActiveTab = useChatStore((s) => s.setActiveSidebarTab);
   const closeTab = useChatStore((s) => s.closeSidebarTab);
   const closeAll = useChatStore((s) => s.closeSidebar);
+  const setArtifact = useChatStore((s) => s.setArtifact);
+  const setSidebarOpen = useChatStore((s) => s.setSidebarOpen);
 
   // 侧栏打开但没有任何标签时，给一个"可打开项"列表（等价于旧产物库，
   // 但从「浏览」降级为「空状态提示」，不占标签位）
@@ -198,7 +202,14 @@ export const IdeSidebar: React.FC<SidebarHostProps> = ({ sessionId, messages, is
                       <li key={t.id}>
                         <button
                           type="button"
-                          onClick={() => openTab(t)}
+                          onClick={() => {
+                            if ((t.kind === 'document' || t.kind === 'sheet') && t.artifact) {
+                              setArtifact({ ...t.artifact, sessionId: t.artifact.sessionId ?? sessionId ?? undefined });
+                              setSidebarOpen(false);
+                              return;
+                            }
+                            openTab(t);
+                          }}
                           className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--surface-2)] hover:text-[var(--foreground)]"
                         >
                           <Icon size={13} className="shrink-0" />
@@ -236,7 +247,16 @@ export const IdeSidebar: React.FC<SidebarHostProps> = ({ sessionId, messages, is
                   role="tab"
                   aria-selected={isActive}
                   type="button"
-                  onClick={() => setActiveTab(t.id)}
+                  onClick={() => {
+                    // 文档/表格编辑器放不进侧栏：点击产物直接在主区域打开，
+                    // 不再先显示「需要更大空间」的占位页。
+                    if ((t.kind === 'document' || t.kind === 'sheet') && t.artifact) {
+                      setArtifact({ ...t.artifact, sessionId: t.artifact.sessionId ?? sessionId ?? undefined });
+                      setSidebarOpen(false);
+                      return;
+                    }
+                    setActiveTab(t.id);
+                  }}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   title={t.title}
                 >
@@ -482,13 +502,66 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
     );
   }
 
-  // csv / json / txt / md / css / js：文本预览；xlsx 只提供下载。
   const ext = (tab.title.split('.').pop() ?? '').toLowerCase();
-  const canPreview = ['csv', 'json', 'txt', 'md', 'css', 'js'].includes(ext);
-  // 代码类文件用语法高亮（与聊天代码块同一套 Prism + vscDarkPlus）；
-  // txt/csv 走纯文本，避免误高亮 + 保留换行可读性。
+  // xlsx / docx 是二进制：用服务端 preview 端点渲染成 HTML，iframe 内联展示。
+  if (sessionId && ['xlsx', 'xls', 'docx'].includes(ext)) {
+    const previewUrl = `${url}/preview`;
+    return (
+      <div className="flex h-full flex-col">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
+          <span className="truncate text-[11px] text-[var(--muted-foreground)]">{tab.title}</span>
+          <button type="button" onClick={downloadWithAuth} className="inline-flex items-center gap-1 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"><Download size={12} />下载</button>
+        </div>
+        <iframe title={tab.title} src={previewUrl} className="min-h-0 w-full flex-1 border-0 bg-[var(--surface-1)]" />
+      </div>
+    );
+  }
+
+  // csv：解析成表格渲染（含表头），比纯文本可读得多。
+  if (ext === 'csv' && text != null) {
+    const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((line) => line.trim());
+    const parse = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = '', inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') { if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; } else inQuotes = !inQuotes; }
+        else if (ch === ',' && !inQuotes) { cells.push(cur); cur = ''; }
+        else cur += ch;
+      }
+      cells.push(cur);
+      return cells;
+    };
+    const rows = lines.map(parse);
+    const header = rows[0] ?? [];
+    return (
+      <div className="flex h-full flex-col">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
+          <span className="truncate text-[11px] text-[var(--muted-foreground)]">{tab.title} · {rows.length - 1} 行</span>
+          <button type="button" onClick={downloadWithAuth} className="inline-flex items-center gap-1 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"><Download size={12} />下载</button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto p-3">
+          <table className="w-full border-collapse text-[11px]">
+            <thead><tr>{header.map((h, i) => <th key={i} className="sticky top-0 border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-1.5 text-left font-semibold">{h}</th>)}</tr></thead>
+            <tbody>{rows.slice(1).map((row, ri) => (
+              <tr key={ri}>{header.map((_, ci) => <td key={ci} className="border border-[var(--border-subtle)] px-2 py-1.5">{row[ci] ?? ''}</td>)}</tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  // 常见格式全部可预览；代码/配置类用语法高亮，md 渲染成 Markdown，其余纯文本。
+  const textExts = ['csv', 'json', 'jsonl', 'txt', 'md', 'markdown', 'css', 'js', 'jsx', 'ts', 'tsx', 'mjs',
+    'py', 'java', 'go', 'rs', 'c', 'cpp', 'sh', 'sql', 'yaml', 'yml', 'xml', 'log', 'ini', 'toml', 'html', 'htm', 'svg'];
+  const canPreview = textExts.includes(ext);
+  // 代码类文件用语法高亮（与聊天代码块同一套 Prism + vscDarkPlus）。
   const highlightLanguage: Record<string, string> = {
-    css: 'css', js: 'javascript', json: 'json', md: 'markdown', html: 'html', htm: 'html', svg: 'xml',
+    css: 'css', js: 'javascript', jsx: 'jsx', ts: 'typescript', tsx: 'tsx', mjs: 'javascript',
+    json: 'json', jsonl: 'json', md: 'markdown', markdown: 'markdown', html: 'html', htm: 'html', svg: 'xml',
+    py: 'python', java: 'java', go: 'go', rs: 'rust', c: 'c', cpp: 'cpp', sh: 'bash',
+    sql: 'sql', yaml: 'yaml', yml: 'yaml', xml: 'xml', ini: 'ini', toml: 'toml',
   };
   const language = highlightLanguage[ext];
   return (
@@ -500,6 +573,10 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
       {canPreview ? (
         text == null ? (
           <p className="p-4 text-xs text-[var(--muted-foreground)]">正在加载…</p>
+        ) : ext === 'md' || ext === 'markdown' ? (
+          <div className="min-h-0 flex-1 overflow-auto p-5 prose prose-sm dark:prose-invert max-w-none text-[var(--foreground)]">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{text ?? ''}</ReactMarkdown>
+          </div>
         ) : language ? (
           <div className="min-h-0 flex-1 overflow-auto bg-[#0d0d0c]">
             <SyntaxHighlighter
