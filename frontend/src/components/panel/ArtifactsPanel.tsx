@@ -95,6 +95,7 @@ const KIND_ICON: Record<Entry['kind'], typeof Globe> = {
 export const ArtifactsPanel: React.FC<SessionPanelProps> = ({ messages, sessionId, workspaceOutputs = [] }) => {
   const [filter, setFilter] = React.useState<Kind>('all');
   const setArtifact = useChatStore((s) => s.setArtifact);
+  const setSidebarOpen = useChatStore((s) => s.setSidebarOpen);
   const openTab = useChatStore((s) => s.openSidebarTab);
   const entries = React.useMemo(() => {
     const base = collect(messages, sessionId);
@@ -175,10 +176,12 @@ export const ArtifactsPanel: React.FC<SessionPanelProps> = ({ messages, sessionI
                           stack: a.stack,
                           artifact: a,
                         });
-                      } else if (a.language === 'document') {
-                        openTab({ id: `document:${artifactId}`, kind: 'document', title: e.title });
-                      } else if (a.language === 'spreadsheet') {
-                        openTab({ id: `sheet:${artifactId}`, kind: 'sheet', title: e.title });
+                      } else if (a.language === 'document' || a.language === 'spreadsheet') {
+                        // 文档/表格编辑器放不进侧栏。直接设置主区域产物并关掉侧栏，
+                        // 用户点产物条目即可看到编辑器（不再落到「需要更大空间」
+                        // 占位页后再点一次「在主区域打开」）。
+                        setArtifact(a);
+                        setSidebarOpen(false);
                       } else {
                         setArtifact(a);
                       }
