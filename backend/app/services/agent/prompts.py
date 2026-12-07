@@ -152,6 +152,35 @@ async def inject_website_catalog(message: str) -> str:
     return f"{message}{WEBSITE_CATALOG_MARKER}\n{body}\n{WEBSITE_CATALOG_MARKER}"
 
 
+# 上传文件指引注入段（orchestrator._build_user_message）——同样是模型上下文，
+# 不是用户说的话；落库/回显前必须剥掉，否则用户会看到「## 📎 用户上传了以下文件
+# → 路径 … → 用 file_to_md 读取内容」这段工具指引泄露在聊天气泡里。
+UPLOADED_FILES_MARKER = "<!-- agentic-uploaded-files -->"
+
+
+def strip_uploaded_files_hint(text: str) -> str:
+    """剥掉注入的上传文件指引段，只留用户原始输入（落库/回显用）。"""
+    if not text:
+        return text
+    start = text.find(UPLOADED_FILES_MARKER)
+    if start < 0:
+        # 历史数据（无 marker）：按固定开头识别并截断到 --- 分隔符
+        head = "## 📎 用户上传了以下文件"
+        idx = text.find(head)
+        if idx >= 0:
+            before = text[:idx].rstrip()
+            rest = text[idx:]
+            sep = rest.find("\n---\n")
+            if sep >= 0:
+                return _trim_trailing_sep(before + "\n" + rest[sep + 5:]).lstrip("\n")
+        return text
+    # 新格式：marker 包住整段（含结尾 ---），整段删除
+    end = text.find(UPLOADED_FILES_MARKER, start + len(UPLOADED_FILES_MARKER))
+    if end >= 0:
+        return (text[:start] + text[end + len(UPLOADED_FILES_MARKER):]).lstrip("\n")
+    return text[:start].rstrip()
+
+
 def strip_injected_catalog(text: str) -> str:
     """剥掉注入的目录文档段，只留用户原始输入（落库/回显用）。
 

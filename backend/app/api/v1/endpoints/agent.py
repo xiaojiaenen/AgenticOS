@@ -318,10 +318,15 @@ def _serialize_messages(messages, message_times: list[str | None]) -> list[dict[
         #    用户刷新会话会看到自己"发了一大段资源速查文档"。
         if role == "user":
             try:
-                from app.services.agent.prompts import strip_injected_catalog, strip_memory_context
+                from app.services.agent.prompts import (
+                    strip_injected_catalog,
+                    strip_memory_context,
+                    strip_uploaded_files_hint,
+                )
 
                 content = strip_injected_catalog(content)
                 content = strip_memory_context(content)
+                content = strip_uploaded_files_hint(content)
             except Exception:  # noqa: BLE001 -- 剥离失败按原样返回
                 pass
 

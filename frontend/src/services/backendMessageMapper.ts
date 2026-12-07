@@ -176,6 +176,30 @@ export function mapArtifactMetadata(raw: unknown): {
   return out;
 }
 
+/**
+ * 剥掉上传文件指引注入段（模型上下文，不是用户说的话）。
+ * 后端 GET /messages 已剥离，但 localStorage 历史缓存、以及旧数据可能仍带，
+ * 这里兜底，避免用户气泡里泄露「用 file_to_md(path=...) 读取内容」工具指引。
+ */
+export function stripUploadedFilesHint(text: string): string {
+  if (!text) return text;
+  const marker = '<!-- agentic-uploaded-files -->';
+  const start = text.indexOf(marker);
+  if (start >= 0) {
+    const end = text.indexOf(marker, start + marker.length);
+    return (end >= 0 ? text.slice(0, start) + text.slice(end + marker.length) : text.slice(0, start)).replace(/^\n+/, '');
+  }
+  // 历史数据（无 marker）：开头是「## 📎 用户上传了以下文件」，截到 --- 后的原始输入
+  const head = '## 📎 用户上传了以下文件';
+  const idx = text.indexOf(head);
+  if (idx < 0) return text;
+  const before = text.slice(0, idx).trimEnd();
+  const rest = text.slice(idx);
+  const sep = rest.indexOf('\n---\n');
+  if (sep < 0) return text;
+  return (before + '\n' + rest.slice(sep + 5)).trim();
+}
+
 export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const messages: Message[] = [];
   // 按 tool_call_id 分组 tool 消息
   const toolResultsMap = new Map<string, BackendMessage[]>();
@@ -209,7 +233,10 @@ export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const me
         id: `backend-${messages.length}`,
         role: 'user',
         createdAt: msg.created_at || undefined,
-        text: msg.content || '',
+        // 剥离上传文件指引注入（后端已剥，localStorage 旧缓存兜底）
+        text: msg.role === 'user' && typeof msg.content === 'string'
+          ? stripUploadedFilesHint(msg.content)
+          : msg.content || '',
       });
     } else if (msg.role === 'assistant') {
       const toolCalls: import('../types').ToolCall[] | undefined = msg.tool_calls?.map((tc, i) => {

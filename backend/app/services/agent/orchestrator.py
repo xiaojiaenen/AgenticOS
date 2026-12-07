@@ -526,10 +526,16 @@ class StreamOrchestrator:
         if not file_descriptions:
             return request.message
 
+        # 注入段用 marker 包住：这是给模型看的上下文，不是用户说的话。
+        # GET /messages 回显时用 strip_uploaded_files_hint 整段剥掉，
+        # 否则用户刷新会话会看到工具指引（用 file_to_md 读取内容…）泄露在气泡里。
+        from app.services.agent.prompts import UPLOADED_FILES_MARKER
+
         return (
+            f"{UPLOADED_FILES_MARKER}\n"
             "## 📎 用户上传了以下文件\n\n"
             + "\n".join(file_descriptions)
-            + f"\n\n---\n\n{request.message}"
+            + f"\n{UPLOADED_FILES_MARKER}\n\n{request.message}"
         )
 
     async def _build_user_input(self, message: str, request: AgentStreamRequest) -> "str | Any":
