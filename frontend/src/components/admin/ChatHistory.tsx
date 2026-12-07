@@ -206,6 +206,8 @@ function ConversationDetailDialog({
   sessionId: string;
   onClose: () => void;
 }) {
+  const [injectedPreview, setInjectedPreview] = React.useState<AdminConversationDetailMessage | null>(null);
+
   const detailQuery = useInfiniteQuery({
     queryKey: ['admin', 'conversation', sessionId],
     queryFn: ({ pageParam }) =>
@@ -413,7 +415,6 @@ export const ChatHistory = () => {
   const [timeRange, setTimeRange] = React.useState(14);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
   const [detailSessionId, setDetailSessionId] = React.useState<string | null>(null);
-  const [injectedPreview, setInjectedPreview] = React.useState<AdminConversationDetailMessage | null>(null);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
