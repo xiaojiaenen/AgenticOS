@@ -1,6 +1,5 @@
 import React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
   Copy,
@@ -72,19 +71,11 @@ const GalleryCard = ({
       : item.deploy_url;
 
   const [previewLoaded, setPreviewLoaded] = React.useState(false);
-  const navigate = useNavigate();
 
   const openPreview = () => {
-    // 文档/表格：站内打开 Univer 编辑器（和对话右侧同一套预览），
-    // 不再跳短链页。session_id 由后端作品列表提供。
-    if (itemType === 'document' || itemType === 'sheet') {
-      if (item.session_id) {
-        navigate('/chat', {
-          state: { openSessionId: item.session_id, openArtifactKind: itemType },
-        });
-        return;
-      }
-    }
+    // 作品库的作品都是**公开发布**的，点开就是访问者视角的分享页：
+    // 一律新标签页打开短链（/s/<code>/），不跳站内会话 —— 站内会话要求
+    // 登录且属于原作者，访问者点进去只会看到空对话。
     if (openUrl) window.open(openUrl, '_blank', 'noopener,noreferrer');
   };
 
