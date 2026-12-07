@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -41,6 +42,97 @@ from app.services.llm_providers import spec as provider_spec
 logger = logging.getLogger("agenticos.llm_providers.api")
 
 router = APIRouter(prefix="/settings/llm-providers", tags=["AI Providers"])
+
+# ── 模型用途配置（三 tab：LLM / 生图 / 嵌入）────────────────────────────
+# 存储仍复用 provider.extra_json["roles"]（与现有用途绑定同一份数据），
+# 不改 enterprise_cookie 的任何运行时逻辑；这里只是按模型类型重新组织读写。
+
+class ModelRoleConfigSet(BaseModel):
+    role: str = Field(..., pattern="^(chat|fast|image|image_edit|embedding)$")
+    provider_id: int
+    model: str = Field(..., min_length=1, max_length=128)
+
+
+def _model_config_snapshot(db: Session) -> dict:
+    from app.services.llm_providers import spec as _spec
+
+    tabs = {"llm": {}, "image": {}, "embedding": {}}
+    labels = {"chat": "主对话", "fast": "轻量任务", "image": "文生图",
+              "image_edit": "图生图 / 编辑", "embedding": "向量化"}
+    rows = list(
+        db.scalars(
+            select(LlmProviderModel).order_by(
+                LlmProviderModel.is_default.desc(), LlmProviderModel.id.asc()
+            )
+        ).all()
+    )
+    for row in rows:
+        extra = _spec.parse_extra(row.extra_json)
+        roles = extra.get("roles") if isinstance(extra.get("roles"), dict) else {}
+        for role, model in roles.items():
+            model = str(model or "").strip()
+            if not model:
+                continue
+            if role in ("chat", "fast"):
+                tab = "llm"
+            elif role in ("image", "image_edit"):
+                tab = "image"
+            elif role == "embedding":
+                tab = "embedding"
+            else:
+                continue
+            if role in tabs[tab]:
+                continue  # 同一角色只展示首个（默认提供商优先）
+            tabs[tab][role] = {
+                "role": role,
+                "label": labels.get(role, role),
+                "provider_id": row.id,
+                "provider_name": row.name,
+                "provider_type": row.provider_type,
+                "provider_type_label": _spec.PROVIDER_TYPE_LABELS.get(row.provider_type, row.provider_type),
+                "model": model,
+                "base_url": row.base_url,
+            }
+    return tabs
+
+
+@router.get("/model-config", summary="按用途读取模型配置（LLM / 生图 / 嵌入）")
+def get_model_config(
+    admin: UserModel = Depends(require_perm("provider:manage")),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _model_config_snapshot(db)
+
+
+@router.put("/model-config", summary="设置某个用途的模型（写入该提供商的 roles）")
+def set_model_config(
+    body: ModelRoleConfigSet,
+    admin: UserModel = Depends(require_perm("provider:manage")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.services.llm_providers import spec as _spec
+
+    row = db.get(LlmProviderModel, body.provider_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="提供商不存在")
+    # 同一用途只允许一个生效绑定：先清掉其它 provider 上的同角色
+    for other in db.scalars(select(LlmProviderModel)).all():
+        if other.id == row.id:
+            continue
+        oe = _spec.parse_extra(other.extra_json)
+        oroles = oe.get("roles") if isinstance(oe.get("roles"), dict) else {}
+        if oroles.get(body.role):
+            oroles.pop(body.role, None)
+            oe["roles"] = oroles
+            other.extra_json = json.dumps(oe, ensure_ascii=False)
+    extra = _spec.parse_extra(row.extra_json)
+    roles = extra.get("roles") if isinstance(extra.get("roles"), dict) else {}
+    roles[body.role] = body.model.strip()
+    extra["roles"] = roles
+    row.extra_json = json.dumps(extra, ensure_ascii=False)
+    db.commit()
+    return _model_config_snapshot(db)
+
 
 _ENTERPRISE = provider_spec.PROVIDER_TYPE_ENTERPRISE_COOKIE
 

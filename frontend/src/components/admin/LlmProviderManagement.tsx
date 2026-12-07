@@ -51,6 +51,7 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { ListSkeleton } from '@/components/ui/Skeletons';
 import { LlmProviderDialog } from './LlmProviderDialog';
 import { LlmProviderDetailDialog, type ProviderDetailTab } from './LlmProviderDetailDialog';
+import { ModelConfigPanel } from './ModelConfigPanel';
 import {
   deleteLlmProvider,
   importLlmProviderFromEnv,
@@ -252,6 +253,8 @@ export function LlmProviderManagement() {
         title="AI 提供商"
         description="全站共用的大模型后端。切换默认提供商后，所有智能体与提示词优化都改用它。"
       />
+
+      <ModelConfigPanel />
 
       {/* 当前生效来源：一条紧凑的状态带，不占整张卡片 */}
       {active ? (

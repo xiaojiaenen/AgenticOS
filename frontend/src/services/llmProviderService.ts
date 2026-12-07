@@ -551,3 +551,37 @@ export async function saveManualCookie(
     '保存 Cookie 失败',
   );
 }
+
+// ── 模型用途配置（LLM / 生图 / 嵌入 三 tab）──────────────────────────
+export interface ModelConfigItem {
+  role: string;
+  label: string;
+  provider_id: number;
+  provider_name: string;
+  provider_type: string;
+  provider_type_label: string;
+  model: string;
+  base_url: string;
+}
+
+export type ModelConfigTabs = {
+  llm: Record<string, ModelConfigItem>;
+  image: Record<string, ModelConfigItem>;
+  embedding: Record<string, ModelConfigItem>;
+};
+
+export async function getModelConfig(): Promise<ModelConfigTabs> {
+  return apiFetch<ModelConfigTabs>(`${ENDPOINT}/model-config`, {}, '加载模型配置失败');
+}
+
+export async function setModelConfig(input: {
+  role: string;
+  provider_id: number;
+  model: string;
+}): Promise<ModelConfigTabs> {
+  return apiFetch<ModelConfigTabs>(
+    `${ENDPOINT}/model-config`,
+    { method: 'PUT', body: JSON.stringify(input) },
+    '保存模型配置失败',
+  );
+}
