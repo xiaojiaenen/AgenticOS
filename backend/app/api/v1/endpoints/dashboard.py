@@ -585,6 +585,7 @@ def list_conversations(
         for row in db.execute(
             select(
                 AgentMessageModel.id,
+                AgentMessageModel.role,
                 AgentMessageModel.content_text,
                 AgentMessageModel.message_json,
             ).where(AgentMessageModel.id.in_(message_ids))
