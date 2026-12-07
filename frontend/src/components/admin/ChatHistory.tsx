@@ -63,6 +63,13 @@ function formatNumber(value: number): string {
   return Intl.NumberFormat('zh-CN', { notation: value >= 10000 ? 'compact' : 'standard' }).format(value);
 }
 
+function formatBytes(value: number): string {
+  if (!value) return '0 B';
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
 function formatLatency(value: number): string {
   if (!value) return '0ms';
   return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${value}ms`;
@@ -291,11 +298,48 @@ function ConversationDetailDialog({
                     <p>模型：{detail.model_names.length > 0 ? detail.model_names.join(' / ') : '-'}</p>
                   </div>
                 </div>
+
+                {detail.artifacts && detail.artifacts.length > 0 && (
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 shadow-sm">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">
+                      会话产物（{detail.artifacts.length}）
+                    </p>
+                    <div className="mt-2.5 space-y-1.5">
+                      {detail.artifacts.map((artifact) => (
+                        <a
+                          key={artifact.name}
+                          href={artifact.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-2 text-xs transition-colors hover:bg-[var(--surface-3)]"
+                        >
+                          <span className="rounded bg-[var(--surface-1)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--muted-foreground)]">
+                            {artifact.kind}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--foreground)]">{artifact.name}</span>
+                          <span className="text-[10px] text-[var(--muted-foreground)]">{formatBytes(artifact.size)}</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>
 
-          <div className="overflow-y-auto p-4">
+          <div
+            className="overflow-y-auto p-4"
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              if (
+                el.scrollHeight - el.scrollTop - el.clientHeight < 160 &&
+                detailQuery.hasNextPage &&
+                !detailQuery.isFetchingNextPage
+              ) {
+                void detailQuery.fetchNextPage();
+              }
+            }}
+          >
             <div className="mb-4 flex items-center justify-between">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--foreground)]">消息时间线</p>

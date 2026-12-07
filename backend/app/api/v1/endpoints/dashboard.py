@@ -24,6 +24,7 @@ from app.schemas.admin_stats import (
     DashboardUserUsage,
 )
 from app.schemas.conversations import (
+    ConversationArtifact,
     ConversationDetailMessage,
     ConversationDetailResponse,
     ConversationToolCall,
@@ -672,12 +673,10 @@ def list_conversations(
                 summary=_compact_text(row.summary),
                 # 优先用结构化正文列；老库（0031 前）该列为空时回退 blob
                 first_message=_compact_text(
-                    (first_message.content_text or _message_text(first_message.message_json))
-                    if first_message else None
+                    _summarize_message(first_message) if first_message else None
                 ),
                 last_message=_compact_text(
-                    (last_message.content_text or _message_text(last_message.message_json))
-                    if last_message else None
+                    _summarize_message(last_message) if last_message else None
                 ),
                 message_count=int(message_meta.message_count) if message_meta else 0,
                 model_names=model_names_by_session.get(session_id, []),
@@ -694,6 +693,64 @@ def list_conversations(
         )
 
     return ConversationListResponse(items=items, total=int(total))
+
+
+def _summarize_message(message: Any) -> str | None:
+    """会话列表摘要：自动注入消息只显示占位，不展开原文。"""
+    text = (message.content_text or _message_text(message.message_json) or "").strip()
+    if not text:
+        return None
+    if _message_is_injected({"role": message.role, "content": text}):
+        return "（自动注入内容）"
+    return text
+
+
+def _list_session_artifacts(session_id: str, user_id: int | None) -> list[ConversationArtifact]:
+    """扫描会话工作区，列出用户可下载的产物文件。"""
+    if not user_id:
+        return []
+    from app.core.data_path import workspace_dir
+
+    try:
+        ws = workspace_dir(int(user_id), session_id)
+    except Exception:  # noqa: BLE001
+        return []
+    kinds = {
+        ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".gif": "image",
+        ".xlsx": "table", ".csv": "table", ".docx": "doc", ".md": "doc", ".txt": "doc",
+        ".pptx": "ppt", ".html": "website", ".json": "file", ".zip": "file", ".pdf": "doc",
+    }
+    found: list[ConversationArtifact] = []
+    seen: set[str] = set()
+    for base in (ws / "outputs", ws):
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if not path.is_file() or path.name in seen:
+                continue
+            ext = path.suffix.lower()
+            if ext not in kinds:
+                continue
+            seen.add(path.name)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            found.append(
+                ConversationArtifact(
+                    name=path.name,
+                    kind=kinds[ext],
+                    size=size,
+                    url=f"/api/v1/agent/sessions/{session_id}/outputs/{path.name}",
+                )
+            )
+    found.sort(key=lambda a: a.name)
+    return found
+
 
 
 @router.get("/conversations/{session_id}", response_model=ConversationDetailResponse)
@@ -773,6 +830,7 @@ def get_conversation_detail(
         messages_offset=messages_offset,
         messages_limit=messages_limit,
         messages=[_build_detail_message(message) for message in messages],
+        artifacts=_list_session_artifacts(session.session_id, session.user_id),
     )
 
 

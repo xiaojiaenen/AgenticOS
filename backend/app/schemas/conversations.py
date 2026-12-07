@@ -60,6 +60,15 @@ class ConversationDetailMessage(AppBaseModel):
     created_at: datetime | None = None
 
 
+class ConversationArtifact(AppBaseModel):
+    """会话产物（输出文件）：图片 / 表格 / 文档 / PPT / 网站 / 其它。"""
+
+    name: str
+    kind: str
+    size: int
+    url: str
+
+
 class ConversationDetailResponse(AppBaseModel):
     session_id: str
     user_id: int | None = None
@@ -80,3 +89,4 @@ class ConversationDetailResponse(AppBaseModel):
     messages_offset: int = 0
     messages_limit: int = 20
     messages: list[ConversationDetailMessage]
+    artifacts: list[ConversationArtifact] = []

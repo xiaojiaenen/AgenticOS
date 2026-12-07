@@ -72,6 +72,7 @@ export type AdminConversationDetail = {
   messages_offset: number;
   messages_limit: number;
   messages: AdminConversationDetailMessage[];
+  artifacts?: Array<{ name: string; kind: string; size: number; url: string }>;
 };
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
