@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# AgenticOS 一键部署：本地代码同步 → 镜像构建 → 容器重启 → 自动清理旧镜像。
+#
+# 用法（在项目根目录执行）：
+#   bash deploy/deploy.sh                       # 全量部署（代码 + 前端 dist）
+#   bash deploy/deploy.sh backend               # 只部署后端代码
+#   bash deploy/deploy.sh frontend              # 只部署前端 dist
+#   bash deploy/deploy.sh backend frontend path/to/file.py path/to/file.tsx
+#
+# 环境变量：
+#   DEPLOY_HOST        默认 root@8.140.238.226
+#   DEPLOY_DIR         默认 /opt/agenticos
+#   DEPLOY_AUTO_PRUNE  默认 1；设为 0 关闭构建后自动清理
+#
+# 为什么自动 prune：多次构建后旧镜像层累积（实测一周 27GB）会把磁盘撑满，
+# PostgreSQL checkpoint 写盘失败 → PANIC → 全站 500。每次构建后清悬空镜像，
+# 磁盘稳定在 3GB 左右。
+set -euo pipefail
+
+HOST="${DEPLOY_HOST:-root@8.140.238.226}"
+REMOTE_DIR="${DEPLOY_DIR:-/opt/agenticos}"
+AUTO_PRUNE="${DEPLOY_AUTO_PRUNE:-1}"
+
+# 解析参数：backend/frontend 是构建目标，其余是相对项目根的文件路径
+TARGETS=()
+FILES=()
+for arg in "$@"; do
+  case "$arg" in
+    backend|frontend) TARGETS+=("$arg") ;;
+    *) FILES+=("$arg") ;;
+  esac
+done
+if [ "${#TARGETS[@]}" -eq 0 ]; then TARGETS=(backend frontend); fi
+
+# 没显式给文件时，按目标自动打包
+if [ "${#FILES[@]}" -eq 0 ]; then
+  if [[ " ${TARGETS[*]} " == *" backend "* ]]; then FILES+=(backend/app backend/services backend/tools backend/pyproject.toml backend/uv.lock); fi
+  if [[ " ${TARGETS[*]} " == *" frontend "* ]]; then
+    echo "构建前端 dist…"
+    (cd frontend && npm run build)
+    FILES+=(frontend/dist)
+  fi
+fi
+
+echo "同步 ${#FILES[@]} 个路径到 $HOST:$REMOTE_DIR …"
+tar -czf - "${FILES[@]}" 2>/dev/null | ssh -o BatchMode=yes "$HOST" "tar -xzf - -C $REMOTE_DIR"
+
+echo "构建并重启：${TARGETS[*]} …"
+SERVICES=""
+for t in "${TARGETS[@]}"; do
+  if [ "$t" = "backend" ]; then SERVICES="$SERVICES backend worker"; else SERVICES="$SERVICES $t"; fi
+done
+ssh -o BatchMode=yes "$HOST" "cd $REMOTE_DIR/deploy && docker compose build ${TARGETS[*]} && docker compose up -d --force-recreate $SERVICES"
+
+# 等待健康检查
+for i in $(seq 1 30); do
+  if ssh -o BatchMode=yes "$HOST" 'curl -sf -o /dev/null http://127.0.0.1:10007/api/v1/health/'; then
+    echo "健康检查通过"
+    break
+  fi
+  sleep 2
+done
+
+if [ "$AUTO_PRUNE" = "1" ]; then
+  echo "清理旧镜像与构建缓存…"
+  ssh -o BatchMode=yes "$HOST" 'docker image prune -af >/dev/null 2>&1; docker builder prune -af >/dev/null 2>&1; df -h / | tail -1'
+fi
