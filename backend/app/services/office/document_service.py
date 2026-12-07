@@ -113,6 +113,7 @@ async def create_document(
         "dir": directory,
         "unit_id": unit_id,
         "title": title,
+        "blocks": blocks,
         "last_used": time.monotonic(),
     }
     logger.info("文档已创建: %s (%s)", unit_id, title)
@@ -144,6 +145,14 @@ async def build_document(session_id: str) -> dict[str, Any]:
         shutil.rmtree(directory, ignore_errors=True)
         raise
 
+    # 额外导出真正的 .docx：Univer 快照把 table 降级成文本行，但 python-docx
+    # 能按原始 blocks 生成带真列表/真表格的 Word —— 用户下载得到的是排版正确的文档。
+    docx_name = ""
+    try:
+        docx_name = _write_docx(directory / "document.docx", meta.get("title") or "", meta.get("blocks") or [])
+    except Exception:  # noqa: BLE001 —— docx 导出失败不影响在线快照
+        logger.warning("文档 docx 导出失败", exc_info=True)
+
     body = snapshot.get("body") or {}
     # 段落符 \r 与收尾的 \n 都不是正文字数
     text = (body.get("dataStream") or "").replace("\r", "").replace("\n", "")
@@ -153,10 +162,52 @@ async def build_document(session_id: str) -> dict[str, Any]:
         "directory": directory.name,
         "snapshot": serialized,
         "char_count": len(text),
+        "docx_file": docx_name,
     }
 
 
 # ── 磁盘快照读取（供产物重建用）──────────────────────────────────────────
+
+
+def _write_docx(path: Path, title: str, blocks: list[dict[str, Any]]) -> str:
+    """按原始 blocks 生成真正的 Word（真列表 / 真表格）。"""
+    from docx import Document
+    from docx.shared import Pt
+
+    doc = Document()
+    if title:
+        doc.add_heading(title, level=0)
+    for block in blocks:
+        btype = str(block.get("type") or "paragraph")
+        if btype in ("h1", "h2", "h3", "h4"):
+            doc.add_heading(str(block.get("text") or ""), level=int(btype[1]))
+        elif btype in ("bullets", "list", "ul"):
+            for item in block.get("items") or []:
+                doc.add_paragraph(str(item), style="List Bullet")
+        elif btype in ("ordered", "ol"):
+            for item in block.get("items") or []:
+                doc.add_paragraph(str(item), style="List Number")
+        elif btype == "quote":
+            para = doc.add_paragraph(str(block.get("text") or ""))
+            if para.runs:
+                para.runs[0].italic = True
+        elif btype == "table":
+            header = [str(x) for x in (block.get("header") or [])]
+            rows = [[str(c) for c in row] for row in (block.get("rows") or [])]
+            cols = max([len(header)] + [len(r) for r in rows] + [1])
+            table = doc.add_table(rows=1 + len(rows), cols=cols)
+            table.style = "Table Grid"
+            for j, value in enumerate(header):
+                table.rows[0].cells[j].text = value
+                for run in table.rows[0].cells[j].paragraphs[0].runs:
+                    run.bold = True
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    table.rows[1 + i].cells[j].text = value
+        else:
+            doc.add_paragraph(str(block.get("text") or ""))
+    doc.save(str(path))
+    return path.name
 
 
 def list_document_dirs(user_id: int, session_id: str) -> list[Path]:

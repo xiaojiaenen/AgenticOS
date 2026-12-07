@@ -616,6 +616,10 @@ const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: M
           type="button"
           className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[11px] hover:bg-[var(--surface-2)]"
           onClick={() => {
+            if (tab.artifact) {
+              setArtifact({ ...tab.artifact, sessionId: tab.artifact.sessionId ?? sessionId ?? undefined });
+              return;
+            }
             const d = m?.documentArtifact, s = m?.sheetArtifact;
             if (d?.artifactId) setArtifact({ language: 'document', artifactId: d.artifactId, title: d.title ?? '', snapshot: {} as Record<string, unknown>, charCount: d.charCount ?? 0, sessionId: sessionId ?? undefined });
             else if (s?.artifactId) setArtifact({ language: 'spreadsheet', artifactId: s.artifactId, title: s.title ?? '', snapshot: {} as Record<string, unknown>, sheetNames: s.sheetNames ?? [], sheetCount: s.sheetCount ?? 0, sessionId: sessionId ?? undefined });

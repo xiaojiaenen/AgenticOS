@@ -116,6 +116,23 @@ function parseRange(a1) {
  * `NamedStyleType` 枚举，而枚举里 1~3 是 NORMAL_TEXT/TITLE/SUBTITLE，
  * HEADING_1 起步就是 4。
  */
+const LIST_PRESETS = {
+  BULLET_LIST: {
+    listType: 'BULLET_LIST',
+    nestingLevel: [
+      { glyphFormat: ' %1', glyphSymbol: '●', bulletAlignment: 1, startNumber: 0,
+        paragraphProperties: { hanging: { v: 21 }, indentStart: { v: 21 } } },
+    ],
+  },
+  ORDER_LIST: {
+    listType: 'ORDER_LIST',
+    nestingLevel: [
+      { glyphFormat: ' %1.', glyphType: 2, bulletAlignment: 1, startNumber: 1,
+        paragraphProperties: { hanging: { v: 21 }, indentStart: { v: 21 } } },
+    ],
+  },
+}
+
 const NAMED_STYLE_TYPE = {
   h1: 4, // HEADING_1
   h2: 5, // HEADING_2
@@ -138,6 +155,8 @@ const HEADING_TEXT_STYLE = {
   h2: { fs: 24, bl: 1 },
   h3: { fs: 18, bl: 1 },
   h4: { fs: 16, bl: 1 },
+  // 表格头行加粗：真表格结构留给后续，至少让降级文本有表头视觉层次
+  tableHeader: { bl: 1 },
 }
 
 /**
@@ -168,16 +187,20 @@ function blockToLines(block) {
 
   if (type === 'bullets' || type === 'list' || type === 'ul') {
     const items = Array.isArray(block.items) ? block.items : []
+    // 真列表：文本不带 "•" 前缀，由 Univer 的 list 渲染器画项目符号
     return items.map((item) => ({
-      text: `• ${Array.isArray(item) ? item.join(' ') : clean(item)}`,
+      text: Array.isArray(item) ? item.join(' ') : clean(item),
       type: 'bullet',
+      listType: 'BULLET_LIST',
     }))
   }
   if (type === 'ordered' || type === 'ol') {
     const items = Array.isArray(block.items) ? block.items : []
     return items.map((item, i) => ({
-      text: `${i + 1}. ${Array.isArray(item) ? item.join(' ') : clean(item)}`,
+      text: Array.isArray(item) ? item.join(' ') : clean(item),
       type: 'bullet',
+      listType: 'ORDER_LIST',
+      startNumber: i + 1,
     }))
   }
   if (type === 'table') {
@@ -201,6 +224,7 @@ function composeBlocks(blocks) {
   const chunks = []
   const paragraphs = []
   const textRuns = []
+  const lists = {}
   let offset = 0
   // 结构化块会展开成多行，逐行产段落
   const lines = []
@@ -213,6 +237,11 @@ function composeBlocks(blocks) {
     const para = { startIndex: offset + text.length }
     const namedStyleType = NAMED_STYLE_TYPE[line.type]
     if (namedStyleType) para.paragraphStyle = { namedStyleType }
+    if (line.listType) {
+      para.bullet = { listType: line.listType, listId: line.listType, nestingLevel: 0 }
+      if (line.startNumber) para.bullet.startNumber = line.startNumber
+      if (!lists[line.listType] && LIST_PRESETS[line.listType]) lists[line.listType] = LIST_PRESETS[line.listType]
+    }
     paragraphs.push(para)
     const textStyle = HEADING_TEXT_STYLE[line.type]
     // 空标题不必占一个空区间：normalizeTextRuns 会把 st === ed 的直接丢掉
@@ -225,7 +254,7 @@ function composeBlocks(blocks) {
   // Univer 的 dataStream 约定：`\r` 结束一个段落，末尾还必须跟一个 `\n` 收尾。
   // 只写到 `\r` 时模型照样装载、状态栏字数也对，但渲染器判定这份文档是空的
   // ——正文页只剩「请输入文字」占位提示，一个字都不画。这个 `\n` 省不得。
-  return { dataStream: `${chunks.join('')}\n`, paragraphs, textRuns, endIndex: offset }
+  return { dataStream: `${chunks.join('')}\n`, paragraphs, textRuns, endIndex: offset, lists }
 }
 
 let docIdCounter = 0
@@ -241,7 +270,7 @@ function normalizedDocumentTemplate() {
 }
 
 function blocksToDocumentData({ id, title, blocks }) {
-  const { dataStream, paragraphs, textRuns, endIndex } = composeBlocks(blocks)
+  const { dataStream, paragraphs, textRuns, endIndex, lists } = composeBlocks(blocks)
   const data = normalizedDocumentTemplate()
 
   data.id = id
@@ -254,6 +283,7 @@ function blocksToDocumentData({ id, title, blocks }) {
   }))
   // 字素级样式：标题的字号/粗细只能靠它，段落级样式渲染器不读
   data.body.textRuns = textRuns
+  if (lists && Object.keys(lists).length) data.body.lists = lists
   data.body.sectionBreaks = (data.body.sectionBreaks ?? [{}]).map((section, index) => ({
     ...section,
     sectionId: `${id}_section_${index}`,
@@ -278,22 +308,34 @@ function documentDataToBlocks(snapshot) {
   // 「上一个 \r 之后到第 i 个 \r 之前」。startIndex 指 \r（现行规范）还是
   // 指文本起点（历史快照）都能正确读回。
   let textStart = 0
-  return paragraphs
-    .map((para) => {
-      const end = stream.indexOf('\r', textStart)
-      const text = end === -1
-        // 缺 \r 的末段：别把收尾 \n 读进正文
-        ? stream.slice(textStart).replace(/\n$/, '')
-        : stream.slice(textStart, end)
-      textStart = end === -1 ? stream.length : end + 1
-      // 读回时 paragraphStyle 可能被模型规范化成 null，别直接解构
-      const style = para.paragraphStyle ?? {}
-      const named = style.namedStyleType
-      // 兼容两种来源：新版写 namedStyleType，历史快照仍是 headingLevel
-      const type = NAMED_STYLE_TO_BLOCK[named] ?? (style.headingLevel ? `h${style.headingLevel}` : 'paragraph')
-      return { type, text }
-    })
-    .filter((block) => block.text.length > 0)
+  const blocks = []
+  for (const para of paragraphs) {
+    const end = stream.indexOf('\r', textStart)
+    const text = end === -1
+      // 缺 \r 的末段：别把收尾 \n 读进正文
+      ? stream.slice(textStart).replace(/\n$/, '')
+      : stream.slice(textStart, end)
+    textStart = end === -1 ? stream.length : end + 1
+    if (!text.length) continue
+    const bulletListType = para.bullet?.listType
+    if (bulletListType) {
+      const blockType = String(bulletListType).includes('ORDER') ? 'ordered' : 'bullets'
+      const last = blocks[blocks.length - 1]
+      if (last && last.type === blockType && last._group) {
+        last.items.push(text)
+      } else {
+        blocks.push({ type: blockType, items: [text], _group: true })
+      }
+      continue
+    }
+    // 读回时 paragraphStyle 可能被模型规范化成 null，别直接解构
+    const style = para.paragraphStyle ?? {}
+    const named = style.namedStyleType
+    // 兼容两种来源：新版写 namedStyleType，历史快照仍是 headingLevel
+    const type = NAMED_STYLE_TO_BLOCK[named] ?? (style.headingLevel ? `h${style.headingLevel}` : 'paragraph')
+    blocks.push({ type, text })
+  }
+  return blocks.map(({ _group, ...rest }) => rest)
 }
 
 // ── 操作实现 ─────────────────────────────────────────────────────────────

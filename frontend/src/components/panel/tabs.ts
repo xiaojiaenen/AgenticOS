@@ -104,10 +104,35 @@ export function collectMessageTabs(messages: Message[], sessionId: string): Side
       });
     }
     if (m.documentArtifact?.status === 'ready') {
-      push({ id: `document:${m.documentArtifact.artifactId ?? i}`, kind: 'document', title: m.documentArtifact.title || '文档' });
+      push({
+        id: `document:${m.documentArtifact.artifactId ?? i}`,
+        kind: 'document',
+        title: m.documentArtifact.title || '文档',
+        // 直接把产物快照带进 tab：历史会话重新打开侧栏时 messages 里
+        // 可能没有 documentArtifact（只有实时事件有），否则「在主区域打开」无数据可跳。
+        artifact: {
+          language: 'document',
+          artifactId: m.documentArtifact.artifactId ?? '',
+          title: m.documentArtifact.title ?? '',
+          snapshot: {},
+          charCount: m.documentArtifact.charCount ?? 0,
+        },
+      });
     }
     if (m.sheetArtifact?.status === 'ready') {
-      push({ id: `sheet:${m.sheetArtifact.artifactId ?? i}`, kind: 'sheet', title: m.sheetArtifact.title || '表格' });
+      push({
+        id: `sheet:${m.sheetArtifact.artifactId ?? i}`,
+        kind: 'sheet',
+        title: m.sheetArtifact.title || '表格',
+        artifact: {
+          language: 'spreadsheet',
+          artifactId: m.sheetArtifact.artifactId ?? '',
+          title: m.sheetArtifact.title ?? '',
+          snapshot: {},
+          sheetNames: m.sheetArtifact.sheetNames ?? [],
+          sheetCount: m.sheetArtifact.sheetCount ?? 0,
+        },
+      });
     }
     m.attachments?.forEach((a, j) => {
       if (a.type?.startsWith('image/')) {
