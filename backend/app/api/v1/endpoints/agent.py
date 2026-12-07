@@ -488,7 +488,9 @@ async def get_session_messages(
 _IMAGE_OUTPUT_RE = re.compile(
     # css/js/svg/字体：html 产物用相对路径引用同目录资源（<link href="style.css">），
     # 前端预览会经本端点把资源抓回内联进 srcDoc，所以必须放行这些扩展名。
-    r"^[A-Za-z0-9._-]+\.(?:csv|xlsx|json|txt|md|html?|png|jpe?g|webp|gif|svg|css|js|mjs|woff2?|ttf|eot|ico)$",
+    # 中文文件名（「Q4营收统计表.xlsx」等）必须放行 —— 此前只允许 ASCII，
+    # 中文产物在下载/预览时被判「非法文件名」。
+    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .()（）-]*\.(?:csv|xlsx|json|txt|md|html?|png|jpe?g|webp|gif|svg|css|js|mjs|woff2?|ttf|eot|ico)$",
     re.I,
 )
 
@@ -580,6 +582,68 @@ async def get_session_output_image(
             "Content-Disposition": disposition,
         },
     )
+
+
+@router.get(
+    "/sessions/{session_id}/outputs/{filename}/preview",
+    summary="产物在线预览页（xlsx/docx/csv/md/txt）",
+)
+async def preview_session_output(
+    session_id: str,
+    filename: str,
+    current_user: UserModel = Depends(require_perm("artifact:download")),
+    agent_service: AgentService = Depends(get_agent_service),
+):
+    """把会话产物渲染成 HTML 预览页：表格/文档/文本直接可读，无需下载。"""
+    from fastapi.responses import HTMLResponse
+
+    from app.core.data_path import workspace_dir
+    from app.services.preview_render import PREVIEW_CSS, render_file_preview_html
+
+    try:
+        await agent_service.ensure_session_access(
+            AgentStreamRequest(message="preview_output_file", session_id=session_id), current_user
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if not _IMAGE_OUTPUT_RE.match(filename or ""):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    ws_root = workspace_dir(current_user.id, session_id).resolve()
+    out_dir = (ws_root / "outputs").resolve()
+    candidate = (out_dir / filename).resolve()
+    try:
+        candidate.relative_to(out_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法文件名") from None
+    if not candidate.is_file():
+        root_candidate = (ws_root / filename).resolve()
+        try:
+            root_candidate.relative_to(ws_root)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="非法文件名") from None
+        if not root_candidate.is_file():
+            raise HTTPException(status_code=404, detail="文件不存在")
+        candidate = root_candidate
+
+    body = render_file_preview_html(candidate, title=filename)
+    if not body:
+        raise HTTPException(status_code=415, detail="该文件类型暂不支持在线预览，请下载查看")
+
+    from html import escape as _escape
+
+    page = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_escape(filename)}</title>
+<style>
+  body {{ margin:0; background:#fafafa; padding:28px 20px; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }}
+  .wrap {{ max-width:1200px; margin:0 auto; }}
+  {PREVIEW_CSS}
+</style></head>
+<body><main class="wrap">{body}</main></body></html>"""
+    return HTMLResponse(page)
 
 
 @router.get(

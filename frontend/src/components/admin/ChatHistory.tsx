@@ -308,11 +308,14 @@ function ConversationDetailDialog({
                       {detail.artifacts.map((artifact) => (
                         <a
                           key={artifact.name}
-                          href={artifact.url}
+                          href={artifact.kind === 'image' ? artifact.url : `${artifact.url}/preview`}
                           target="_blank"
                           rel="noreferrer"
                           className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-2 text-xs transition-colors hover:bg-[var(--surface-3)]"
                         >
+                          {artifact.kind === 'image' && (
+                            <img src={artifact.url} alt="" className="h-9 w-9 rounded object-cover" loading="lazy" />
+                          )}
                           <span className="rounded bg-[var(--surface-1)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--muted-foreground)]">
                             {artifact.kind}
                           </span>

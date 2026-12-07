@@ -114,7 +114,7 @@ def _render_preview_page(
     """
     from html import escape
 
-    from app.services.published_item_service import KIND_DOCUMENT, KIND_LABELS, KIND_PPT
+    from app.services.published_item_service import KIND_DOCUMENT, KIND_LABELS, KIND_PPT, KIND_SHEET
 
     kind = row.kind
     label = KIND_LABELS.get(kind, kind)
@@ -122,12 +122,41 @@ def _render_preview_page(
     download_url = f"/api/v1/published-items/{row.id}/download?download=1"
     inline_url = f"/api/v1/published-items/{row.id}/download"
     svgs = svgs or []
+    sheet_css = ""
 
     # 文档是 HTML：直接铺满视口渲染，体验最接近"打开就是内容"
     if kind == KIND_DOCUMENT:
         body = f"""
     <iframe src="{inline_url}" title="{title}" style="position:fixed;inset:0;width:100%;height:100%;border:0;background:#fff"></iframe>
     <a class="fab" href="{download_url}" download>下载原文件</a>"""
+    elif kind == KIND_SHEET:
+        from app.services.published_item_service import PUBLISHED_ITEMS_DIR
+        from app.services.preview_render import PREVIEW_CSS, render_file_preview_html
+
+        sheet_body = ""
+        if row.file_path:
+            try:
+                sheet_body = render_file_preview_html(
+                    PUBLISHED_ITEMS_DIR / row.file_path, title=row.title
+                )
+            except Exception:  # noqa: BLE001 —— 预览失败回退下载卡片
+                sheet_body = ""
+        if sheet_body:
+            body = f"""
+    <main class="sheet-page">{sheet_body}
+      <a class="fab" href="{download_url}" download>下载 {escape(label)}</a>
+    </main>"""
+            sheet_css = PREVIEW_CSS
+        else:
+            hint = "表格暂无可用预览（快照缺失或格式不支持），请下载后用本地应用打开。"
+            body = f"""
+    <main class="card">
+      <div class="badge">{escape(label)}</div>
+      <h1>{title}</h1>
+      <p class="hint">{hint}</p>
+      <a class="btn" href="{download_url}" download>下载 {escape(label)}</a>
+    </main>"""
+            sheet_css = ""
     elif kind == KIND_PPT and (preview_html or svgs):
         viewer = preview_html
         if not viewer:
@@ -206,6 +235,8 @@ def _render_preview_page(
     font-size: 13px; font-weight: 500; padding: 9px 16px; border-radius: 999px;
     backdrop-filter: blur(8px); box-shadow: 0 4px 16px rgb(0 0 0 / .16);
   }}
+  .sheet-page {{ max-width: 1200px; width: 100%; margin: 0 auto; }}
+  {sheet_css}
   /* 深色模式规则放在基础规则**之后**：同优先级下后者覆盖前者；
      反过来写会出现「深色背景 + 白卡片 + 浅色标题」的不可读组合。 */
   @media (prefers-color-scheme: dark) {{
