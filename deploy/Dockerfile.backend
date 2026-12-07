@@ -20,6 +20,14 @@ RUN cd backend && \
 # 再复制代码
 COPY backend/ ./backend/
 
+# ── Node.js 20（办公 Univer 运行时）──────────────────────────────
+# backend/office-runtime/server.mjs 需要 node>=20 + node_modules，
+# 缺它时表格模式只能退化为 Python 生成 xlsx（无在线编辑/预览）。
+COPY --from=node:20-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:20-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && npm --version
+RUN cd backend/office-runtime && npm ci --omit=dev --no-audit --no-fund && node --version
+
 # 构建期自检：data_path.py 的 parents[3] 必须解析到 /app，
 # 否则 PROJECT_ROOT / .env / DATABASE_URL 默认值全部错位。
 RUN cd backend && \
