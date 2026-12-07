@@ -188,7 +188,7 @@ async def canvas_generate(
         ext = "png" if ftype == "PNG" else "jpg"
         if file_url:
             try:
-                from app.services.intranet_policy import guard_url
+                from app.services.intranet_client import guard_url
 
                 guard_url(file_url)
                 async with httpx.AsyncClient(timeout=120, follow_redirects=False) as dl:

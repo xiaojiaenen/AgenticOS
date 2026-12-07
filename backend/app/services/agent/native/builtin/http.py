@@ -37,7 +37,7 @@ def setup(ctx: PluginContext) -> None:
         import json
 
         from httpx import AsyncClient
-        from app.services.intranet_policy import guard_url
+        from app.services.intranet_client import guard_url
 
         guard_url(url)
         headers_dict = json.loads(headers) if headers else {}
@@ -64,7 +64,7 @@ def setup(ctx: PluginContext) -> None:
         import json
 
         from httpx import AsyncClient
-        from app.services.intranet_policy import guard_url
+        from app.services.intranet_client import guard_url
 
         guard_url(url)
         headers_dict = json.loads(headers) if headers else {}

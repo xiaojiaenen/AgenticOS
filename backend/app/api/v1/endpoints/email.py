@@ -66,12 +66,12 @@ def save_email_credentials(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Save email credentials. Validates connection before saving."""
-    from app.services.intranet_policy import IntranetAccessDenied, guard_url
+    from app.services.intranet_client import guard_url
 
     for host_label, host_val in (("IMAP", body.imap_host), ("SMTP", body.smtp_host)):
         try:
             guard_url(f"https://{host_val}")
-        except (ValueError, IntranetAccessDenied) as exc:
+        except (ValueError, PermissionError) as exc:
             return {"error": f"{host_label} 服务器地址不被允许: {exc}"}
 
     # Test IMAP connection

@@ -114,7 +114,7 @@ def _resolve_image_path(href: str, svg_dir: Path) -> Path | None:
         import httpx
 
         # 门禁入口统一在 intranet_client（与图片工具 / 外部系统同一处）。
-        # 曾经误写成 `from app.services.intranet_policy import guard_url`，
+        # 曾经误写成 `from app.services.intranet_client import guard_url`，
         # 该模块没有这个符号 → ImportError 被下面的 `except Exception` 吞掉，
         # 结果所有网络图片在导出时静默丢失，SSRF 防护也一起失效。
         from app.services.intranet_client import guard_url
