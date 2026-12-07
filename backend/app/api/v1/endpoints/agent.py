@@ -376,7 +376,9 @@ def _serialize_messages(messages, message_times: list[str | None]) -> list[dict[
             entry["tool_call_id"] = msg.tool_call_id
             entry["name"] = getattr(msg, "name", None)
         result.append(entry)
-        return result
+
+    return result
+
 
 @router.get("/sessions/{session_id}/messages/page", summary="分页读取会话消息（游标）")
 async def get_session_messages_page(

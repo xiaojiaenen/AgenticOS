@@ -66,13 +66,18 @@ export function mergeLocalIntoConverted(
     const existing = localMap.get(s.id);
     if (!existing) return s;
     if (keepMessagesOnly && existing.messages.length === 0) return s;
-    const hasMessages = existing.messages.length > 0;
+    // 消息取舍：后端是 source of truth，但本地可能包含刚发出、尚未同步的消息。
+    // 取「更完整」的一方：后端条数 >= 本地就用后端（修复旧缓存只有 1 条 user、
+    // 覆盖掉后端 18 条历史的问题）；本地更多（有未同步新消息）才保留本地。
+    const backendMessages = s.messages ?? [];
+    const localMessages = existing.messages ?? [];
+    const messages = backendMessages.length >= localMessages.length ? backendMessages : localMessages;
     // 标题以后端为准（首条用户消息摘录）；本地仅在后端还没有真实标题时兜底，
     // 否则旧缓存里的错误标题（如智能体名）会一直粘住
     const backendTitle = s.title && s.title !== '新对话' ? s.title : '';
     return {
       ...s,
-      messages: hasMessages ? existing.messages : s.messages,
+      messages,
       title: backendTitle || existing.title || s.title,
       mode: existing.mode || s.mode,
       agentProfileId: existing.agentProfileId ?? s.agentProfileId,
