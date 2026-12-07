@@ -246,7 +246,9 @@ def _build_default_mode_tools() -> dict[str, dict[str, dict[str, bool]]]:
             "calc": {"enabled": True, "requires_approval": False},
             "time": {"enabled": True, "requires_approval": False},
             "file": {"enabled": True, "requires_approval": True},
-            "python": {"enabled": True, "requires_approval": False},
+            # 办公助手不开放任意脚本执行：文档/表格走专用工具，
+            # python（run_python_script）必须关闭，避免提示注入执行任意代码。
+            "python": {"enabled": False, "requires_approval": True},
             "memory": {"enabled": True, "requires_approval": False},
             "knowledge": {"enabled": True, "requires_approval": False},
         },
