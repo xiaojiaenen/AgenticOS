@@ -505,7 +505,21 @@ def _read_emails_impl(
         )
         imap.login(str(creds["email"]), str(creds["password"]))
 
-        imap.select(_resolve_imap_folder(imap, folder))
+        _target = _resolve_imap_folder(imap, folder)
+        try:
+            _sel_status, _ = imap.select(_target)
+        except imaplib.IMAP4.error as _sel_exc:
+            imap.logout()
+            return (
+                f"❌ 无法直接读取「{_folder_display_name(folder)}」：该文件夹在服务器上是"
+                f"只读或容器目录（{_sel_exc}）。请选择它下面的子文件夹，或在网页版邮箱查看。"
+            )
+        if _sel_status != "OK":
+            imap.logout()
+            return (
+                f"❌ 无法直接读取「{_folder_display_name(folder)}」：它可能是仅用于分类的"
+                "容器目录（\\Noselect），请选择它下面的子文件夹；也可以先在网页版邮箱确认。"
+            )
 
         # Detect server timezone offset for precise date conversion
         server_offset = _detect_server_utc_offset(
@@ -614,7 +628,21 @@ def _count_emails_impl(
         )
         imap.login(str(creds["email"]), str(creds["password"]))
 
-        imap.select(_resolve_imap_folder(imap, folder))
+        _target = _resolve_imap_folder(imap, folder)
+        try:
+            _sel_status, _ = imap.select(_target)
+        except imaplib.IMAP4.error as _sel_exc:
+            imap.logout()
+            return (
+                f"❌ 无法直接读取「{_folder_display_name(folder)}」：该文件夹在服务器上是"
+                f"只读或容器目录（{_sel_exc}）。请选择它下面的子文件夹，或在网页版邮箱查看。"
+            )
+        if _sel_status != "OK":
+            imap.logout()
+            return (
+                f"❌ 无法直接读取「{_folder_display_name(folder)}」：它可能是仅用于分类的"
+                "容器目录（\\Noselect），请选择它下面的子文件夹；也可以先在网页版邮箱确认。"
+            )
 
         # Detect server timezone offset for precise date conversion
         server_offset = _detect_server_utc_offset(

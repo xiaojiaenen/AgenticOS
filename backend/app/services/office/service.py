@@ -192,7 +192,10 @@ async def build(session_id: str) -> dict[str, Any]:
     snapshot: dict[str, Any] = result["snapshot"]
     serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
 
-    directory = next_version_dir(SHEETS_DIR, meta["user_id"], session_id)
+    # 首次 build 复用 create_workbook 建好的目录（避免留下一个空版本目录，
+    # 发布审批读不到 workbook.json 会报「表格快照不存在」）；之后再 build
+    # 才开新版本，保留历史。
+    directory = meta["dir"] if not (meta["dir"] / "workbook.json").exists() else next_version_dir(SHEETS_DIR, meta["user_id"], session_id)
     directory.mkdir(parents=True, exist_ok=True)
     # 原子写 + 失败清理。直接 write_text 在「进程被杀 / 磁盘满」时会留下一个
     # **空版本目录** —— 线上实测 `documents/u1_s..._v1/` 里一个文件都没有，
