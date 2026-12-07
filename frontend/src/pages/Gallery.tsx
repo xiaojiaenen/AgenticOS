@@ -47,7 +47,7 @@ const TYPE_LABEL = {
   website: '网站',
   ppt: 'PPT 矢量',
   document: '知识文档',
-  sheet: 'UniverJS 表格',
+  sheet: '表格',
 } as const;
 
 const GalleryCard = ({

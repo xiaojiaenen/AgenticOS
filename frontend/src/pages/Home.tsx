@@ -62,7 +62,7 @@ const WORKFLOW_CARDS = [
     id: 'office',
     category: 'office',
     badge: '内置',
-    cap: 'UniverJS',
+    cap: '原生可编辑',
     title: '办公文档与表格助手',
     desc: '浏览器内直接预览编辑电子表格与 Word，保留动态公式',
     mode: 'general',
@@ -103,7 +103,7 @@ interface ShowcaseArtifact {
 const SHOWCASE_ARTIFACTS: ShowcaseArtifact[] = [
   { id: 'g1', type: 'ppt', filterKey: 'ppt', title: '2026 Q4 季度经营复盘', meta: '12 页 · SVG 矢量', slug: '/app/q4-review', mode: 'ppt', prompt: '参考季度经营复盘结构，帮我生成一份 12 页 SVG 矢量 PPT' },
   { id: 'g2', type: 'website', filterKey: 'website', title: 'AgenticOS 3.2 产品发布页', meta: 'React · 短链预览', slug: '/app/launch-v3', mode: 'website', prompt: '生成一个极简风格的产品发布落地页，支持响应式预览' },
-  { id: 'g3', type: 'office', filterKey: 'office', title: '华东区营收与预算达成表', meta: 'UniverJS · 14 公式', slug: '/app/q4-sheet', mode: 'general', prompt: '生成一份带同比、环比与预算达成率公式的营收汇总 Excel 表' },
+  { id: 'g3', type: 'office', filterKey: 'office', title: '华东区营收与预算达成表', meta: '电子表格 · 14 公式', slug: '/app/q4-sheet', mode: 'general', prompt: '生成一份带同比、环比与预算达成率公式的营收汇总 Excel 表' },
   { id: 'g4', type: 'report', filterKey: 'report', title: '供应链风险知识图谱分析', meta: 'LlamaIndex · 38 节点', slug: '/app/risk-kg', mode: 'general', prompt: '基于企业知识库生成供应链风险分析报告与关键关系图谱' },
 ];
 
