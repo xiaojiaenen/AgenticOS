@@ -259,11 +259,13 @@ _FOLDER_IMAP_TARGETS: dict[str, list[str]] = {
 }
 
 
-def _list_mailboxes(imap: imaplib.IMAP4) -> list[tuple[bytes, str]]:
-    """LIST 全部邮箱，返回 (原始名, 解码显示名)。
+def _list_mailboxes(imap: imaplib.IMAP4) -> list[tuple[bytes, str, bool]]:
+    """LIST 全部邮箱，返回 (原始名, 解码显示名, 是否容器)。
 
     原始名是服务器期望的 modified UTF-7 形式（bytes，可直接传 select）；
     解码显示名给人/模型看（「项目邮件」而不是 &XfJT0ZAB-）。
+    第三个元素是 \\Noselect 标记：Coremail 的「其他文件夹」这类目录只是
+    分类容器，不能直接 SELECT，必须进入其子文件夹。
     """
     status, folder_list = imap.list()
     if status != "OK" or not folder_list:
@@ -271,11 +273,12 @@ def _list_mailboxes(imap: imaplib.IMAP4) -> list[tuple[bytes, str]]:
     import re
 
     pattern = re.compile(rb'^(\([^)]*\))\s+(?:"([^"]*)"|NIL)\s+(?P<name>.+)$')
-    out: list[tuple[bytes, str]] = []
+    out: list[tuple[bytes, str, bool]] = []
     for item in folder_list or []:
         if not isinstance(item, bytes):
             continue
         match = pattern.match(item)
+        flags = match.group(1) if match else b""
         raw_name = (match.group("name") if match else item).strip()
         if raw_name.startswith(b'"') and raw_name.endswith(b'"') and len(raw_name) >= 2:
             raw_name = raw_name[1:-1]
@@ -283,7 +286,8 @@ def _list_mailboxes(imap: imaplib.IMAP4) -> list[tuple[bytes, str]]:
             display = imap_utf7.decode(raw_name.decode("ascii"))
         except UnicodeDecodeError:
             display = raw_name.decode("utf-8", errors="replace")
-        out.append((raw_name, display))
+        noselect = b"\\Noselect" in flags or b"\\NoSelect" in flags
+        out.append((raw_name, display, noselect))
     return out
 
 
@@ -297,7 +301,7 @@ def _resolve_imap_folder(imap: imaplib.IMAP4, folder: str) -> bytes | str:
     3. 传入名本身就是 modified UTF-7 形式（&XfJT0ZAB-）时与原始名匹配；
     4. 兜底：对传入名做 modified UTF-7 编码后 select，仍失败原样返回。
     """
-    mailboxes: list[tuple[bytes, str]] = []
+    mailboxes: list[tuple[bytes, str, bool]] = []
     try:
         mailboxes = _list_mailboxes(imap)
     except Exception:  # noqa: BLE001 -- LIST 失败退回旧行为
@@ -313,7 +317,7 @@ def _resolve_imap_folder(imap: imaplib.IMAP4, folder: str) -> bytes | str:
 
     encoded = imap_utf7.encode(folder)
     lowered = folder.lower()
-    for raw, display in mailboxes:
+    for raw, display, _noselect in mailboxes:
         raw_ascii = raw.decode("ascii", "replace")
         # 前缀匹配：传 "sent" 能命中 "Sent Messages" 这类带后缀的实际目录
         if (
@@ -337,7 +341,17 @@ def _resolve_imap_folder(imap: imaplib.IMAP4, folder: str) -> bytes | str:
 
 def _folder_display_name(folder: str) -> str:
     """Get Chinese display name for a folder, falling back to raw name."""
-    return _FOLDER_DISPLAY_NAMES.get(folder.lower(), folder)
+    known = _FOLDER_DISPLAY_NAMES.get(folder.lower())
+    if known:
+        return known
+    # 模型可能直接传回服务器返回的 modified UTF-7 名（&UXZO1mWHTvZZOQ-）：
+    # 展示前先解码，用户看到的永远是「其他文件夹」而不是乱码。
+    try:
+        if "&" in folder:
+            return imap_utf7.decode(folder)
+    except Exception:  # noqa: BLE001
+        pass
+    return folder
 
 
 def _detect_server_utc_offset(imap: imaplib.IMAP4, host: str, port: int) -> float:
@@ -468,17 +482,15 @@ def _list_email_folders_impl() -> str:
         # modified UTF-7 解码：中文自定义目录正常显示（Coremail 等）
         mailboxes = _list_mailboxes(imap)
         imap.logout()
-        folders = [display for _, display in mailboxes]
-
-        if not folders:
+        if not mailboxes:
             return "📭 未找到任何文件夹"
 
-        # 显示文件夹列表
+        # 显示文件夹列表（中文名已从 modified UTF-7 解码；容器目录单独标注）
         result = "📁 邮箱文件夹列表：\n\n"
-        for folder in folders:
-            result += f"• {folder}\n"
+        for _raw, display, noselect in mailboxes:
+            result += f"• {display}" + ("（容器目录，含子文件夹，请读取其子文件夹）" if noselect else "") + "\n"
 
-        result += f"\n共 {len(folders)} 个文件夹"
+        result += f"\n共 {len(mailboxes)} 个文件夹"
         result += "\n\n💡 使用 read_emails(folder=\"文件夹名\") 读取指定文件夹的邮件"
 
         return result
