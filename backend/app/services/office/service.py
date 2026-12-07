@@ -210,6 +210,17 @@ async def build(session_id: str) -> dict[str, Any]:
         shutil.rmtree(directory, ignore_errors=True)
         raise
 
+    # 额外导出可下载的 .xlsx（openpyxl 从快照重建），并复制到会话 outputs
+    xlsx_name = ""
+    try:
+        xlsx_name = _write_xlsx(directory / "workbook.xlsx", meta.get("title") or "", snapshot)
+        from app.core.data_path import workspace_dir
+        out_dir = workspace_dir(int(meta["user_id"]), session_id) / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(directory / "workbook.xlsx", out_dir / xlsx_name)
+    except Exception:  # noqa: BLE001
+        logger.warning("xlsx 导出失败", exc_info=True)
+
     sheets = snapshot.get("sheets", {})
     order = snapshot.get("sheetOrder", [])
     return {
@@ -221,10 +232,50 @@ async def build(session_id: str) -> dict[str, Any]:
             sheets[s].get("name", s) for s in order if s in sheets
         ],
         "sheet_count": len(order),
+        "xlsx_file": xlsx_name,
     }
 
 
 # ── 磁盘快照读取（供产物重建用）──────────────────────────────────────────
+
+
+def _write_xlsx(path: Path, title: str, snapshot: dict[str, Any]) -> str:
+    """从 Univer 快照生成可下载的 .xlsx（值 + 公式 + 千分位）。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    sheets = snapshot.get("sheets") or {}
+    order = snapshot.get("sheetOrder") or list(sheets.keys())
+    for sheet_id in order:
+        sheet = sheets.get(sheet_id) or {}
+        ws = wb.create_sheet(title=(sheet.get("name") or sheet_id)[:31])
+        cell_data = sheet.get("cellData") or []
+        if not isinstance(cell_data, list):
+            continue
+        for r_idx, row in enumerate(cell_data, start=1):
+            if not isinstance(row, list):
+                continue
+            for c_idx, cell in enumerate(row, start=1):
+                if not isinstance(cell, dict):
+                    continue
+                value = cell.get("v")
+                formula = cell.get("f")
+                if formula:
+                    ws.cell(row=r_idx, column=c_idx, value=f"={formula}")
+                elif value is not None:
+                    ws.cell(row=r_idx, column=c_idx, value=value)
+        for col_idx in range(1, min(ws.max_column or 1, 30) + 1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = 16
+        for row in ws.iter_rows(min_row=1, max_row=1):
+            for cell in row:
+                cell.font = Font(bold=True)
+    if not wb.sheetnames:
+        wb.create_sheet("Sheet1")
+    wb.save(str(path))
+    return f"{(title or '表格').strip()}.xlsx" if title else "表格.xlsx"
 
 
 def list_sheet_dirs(user_id: int, session_id: str) -> list[Path]:

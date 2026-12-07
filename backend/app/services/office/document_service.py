@@ -148,8 +148,14 @@ async def build_document(session_id: str) -> dict[str, Any]:
     # 额外导出真正的 .docx：Univer 快照把 table 降级成文本行，但 python-docx
     # 能按原始 blocks 生成带真列表/真表格的 Word —— 用户下载得到的是排版正确的文档。
     docx_name = ""
+    out_name = ""
     try:
         docx_name = _write_docx(directory / "document.docx", meta.get("title") or "", meta.get("blocks") or [])
+        from app.core.data_path import workspace_dir
+        out_dir = workspace_dir(int(meta["user_id"]), session_id) / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_name = f"{(meta.get('title') or '文档').strip()}.docx"
+        shutil.copy2(directory / "document.docx", out_dir / out_name)
     except Exception:  # noqa: BLE001 —— docx 导出失败不影响在线快照
         logger.warning("文档 docx 导出失败", exc_info=True)
 
@@ -163,6 +169,7 @@ async def build_document(session_id: str) -> dict[str, Any]:
         "snapshot": serialized,
         "char_count": len(text),
         "docx_file": docx_name,
+        "download_file": out_name,
     }
 
 

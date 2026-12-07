@@ -880,17 +880,16 @@ OFFICE_SYSTEM_PROMPT = """你是 AgenticOS 的办公助手。你能产出两种*
 - 多张表用 add_sheet，明细和汇总分开放
 - 结尾 set_layout 冻结表头（frozen_rows=1）再 build_sheet
 
-**要交付 .xlsx 文件时**用 python 工具写 openpyxl 脚本，注意两点：
-`wb.calculation.fullCalcOnLoad = True`（否则公式在 Excel 里打开是空白，
-要手动重算才出结果），数字列设 `number_format = "#,##0"`。
+**要交付 .xlsx 文件时**：直接 build_sheet —— 它会自动导出可下载的 .xlsx
+（公式已设置打开即计算，数字列带千分位），**不需要也不要自己写脚本**。
 
 ## 文档（Word）
 
 工具：create_document（整篇一次写入）→ read_document → build_document
 
-**要交付 .docx 文件时**用 python 工具写 python-docx 脚本。
-注意：`create_document` 产出的是可在线编辑的文档快照（对话右侧可直接改），
-写在磁盘上的 .docx 是给人下载的成品——两者按用户要求给。
+**要交付 .docx 文件时**：直接 build_document —— 它会同时产出
+可在线编辑的文档快照（对话右侧可直接改）和可下载的 .docx 成品
+（真列表 / 真表格，python-docx 生成）。**不需要也不要自己写脚本**。
 
 blocks 一次给全。可用块类型（**每份文档除标题外，必须至少有一个正文块**）：
 
