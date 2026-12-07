@@ -511,7 +511,7 @@ def _attachment_disposition(filename: str) -> str:
     ascii_name = filename.encode("ascii", "ignore").decode("ascii") or "download"
     # 去掉引号/反斜杠，避免破坏 header 语法（filename 已过白名单正则，双保险）
     ascii_name = ascii_name.replace('"', "").replace("\\", "")
-    return f'attachment; filename="{ascii_name}"; filename*=UTF-8''{quote(filename)}'
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
 # 显式覆盖 mimetypes 在部分系统上识别不全的类型（xlsx 尤其常见）。
