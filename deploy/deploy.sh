@@ -43,7 +43,16 @@ if [ "${#FILES[@]}" -eq 0 ]; then
 fi
 
 echo "同步 ${#FILES[@]} 个路径到 $HOST:$REMOTE_DIR …"
-tar -czf - "${FILES[@]}" 2>/dev/null | ssh -o BatchMode=yes "$HOST" "tar -xzf - -C $REMOTE_DIR"
+# --exclude macOS 元数据：._xxx 文件曾让 alembic 报 "null bytes" 起不来
+tar -czf - --exclude='._*' --exclude='.DS_Store' "${FILES[@]}" 2>/dev/null   | ssh -o BatchMode=yes "$HOST" "tar -xzf - -C $REMOTE_DIR"
+
+# data/ 静态资源（主题/设计系统/图标库/技能/模板）—— 这些是构建期资源，
+# 缺了会让 PPT 渲染成黑块（var(--bg) 解析失败）。运行时数据（workspaces 等）
+# 不在此列，由服务器自己持有。
+if [ "${DEPLOY_SYNC_DATA:-1}" = "1" ]; then
+  echo "同步 data 静态资源…"
+  bash "$(dirname "$0")/sync-data-resources.sh"
+fi
 
 echo "构建并重启：${TARGETS[*]} …"
 SERVICES=""
