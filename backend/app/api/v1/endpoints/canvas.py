@@ -122,7 +122,10 @@ async def canvas_generate(
     except DailyQuotaExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
-    endpoint = resolve_image_endpoint(db, cookie_mode=COOKIE_MODE_TOOL)
+    endpoint = resolve_image_endpoint(
+        db, cookie_mode=COOKIE_MODE_TOOL,
+        role="image_edit" if reference is not None else None,
+    )
     if endpoint is None:
         raise HTTPException(
             status_code=422,
@@ -155,10 +158,13 @@ async def canvas_generate(
         "response_format": "b64_json",
     }
     if ref_b64:
-        # OpenAI edits 协议约定 image；generations 协议用 image 会被忽略，
-        # 上游若支持图生图会识别，不支持则靠 prompt 降级。
-        payload["image"] = ref_b64
-        payload["strength"] = max(0.0, min(1.0, strength))
+        # OpenAI edits 用裸 base64；SiliconFlow 的 Qwen-Image-Edit 要求 Data URI，
+        # 发裸 base64 会 400（code 20015）。按上游协议分支。
+        if _sf:
+            payload["image"] = f"data:image/png;base64,{ref_b64}"
+        else:
+            payload["image"] = ref_b64
+            payload["strength"] = max(0.0, min(1.0, strength))
 
     headers = (
         {"Cookie": endpoint.cookie}

@@ -151,6 +151,7 @@ def resolve_image_endpoint(
     db: Session | None = None,
     *,
     cookie_mode: str = COOKIE_MODE_READONLY,
+    role: str | None = None,
 ) -> EmbeddingEndpoint | None:
     """解析生图端点（结构复用，语义不同）。
 
@@ -161,6 +162,7 @@ def resolve_image_endpoint(
     """
     from app.services.llm_providers.presets import ROLE_IMAGE
 
+    role = role or ROLE_IMAGE
     if db is None:
         return None
     try:
@@ -181,7 +183,8 @@ def resolve_image_endpoint(
                 continue
             extra = resolved.extra if isinstance(resolved.extra, dict) else {}
             roles = extra.get("roles") if isinstance(extra.get("roles"), dict) else {}
-            model_name = str(roles.get(ROLE_IMAGE) or "").strip()
+            # image_edit 未绑定时回退 image（同一端点同厂商）
+            model_name = str(roles.get(role) or roles.get(ROLE_IMAGE) or "").strip()
             if not model_name:
                 continue
             cookie = ""
