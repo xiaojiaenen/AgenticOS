@@ -1491,6 +1491,21 @@ class StreamOrchestrator:
                 # 文本文件追加路径描述；图片直接进多模态 content_parts
                 #（支持视觉的模型能真的看到图，而不是只能看路径字符串）。
                 user_message = await self._build_user_input(message, request)
+                # 上传文件清单挂到 session：engine._append_user_message 会把它写进
+                # 用户消息 metadata，前端刷新后据此恢复附件展示（注入段已剥离）。
+                if request.files:
+                    try:
+                        session._pending_user_metadata = {
+                            "uploaded_files": [
+                                {
+                                    "name": f.filename,
+                                    "rel_path": getattr(f, "rel_path", None) or f.file_path,
+                                }
+                                for f in request.files
+                            ]
+                        }
+                    except Exception:  # noqa: BLE001
+                        pass
                 _ctx_msgs = getattr(getattr(session, "context", None), "_messages", [])
                 _logger.info(f"produce_events: starting, user_msg_len={len(user_message)}, context_msgs={len(_ctx_msgs)}")
                 # M6-A8：LLM mock 模式（压测专用，LLM_MOCK_ENABLED，默认关闭）。

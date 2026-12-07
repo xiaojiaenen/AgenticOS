@@ -55,6 +55,7 @@ AGENT_MODES = {
 _GLOBAL_TOOL_REGISTRARS: list[tuple[str, str]] = [
     ("app.tools.chart_render_tools", "register_chart_render_tools"),
     ("app.tools.data_analysis_tools", "register_data_analysis_tools"),
+    ("app.tools.data_file_tools", "register_data_file_tools"),
     ("app.tools.dataframe_tools", "register_dataframe_tools"),
     ("app.services.a2ui", "register_a2ui_tools"),
     ("app.tools.image_gen_tools", "register_image_gen_tools"),

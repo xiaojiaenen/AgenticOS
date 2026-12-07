@@ -243,7 +243,7 @@ export async function getSessionMessages(sessionId: string): Promise<Message[]> 
     {},
     '加载消息历史失败',
   );
-  return mapBackendMessages(raw);
+  return mapBackendMessages(raw, sessionId);
 }
 
 /** 游标分页读取更早的历史消息（「上滑加载」用）。
@@ -269,7 +269,7 @@ export async function getSessionMessagesPage(
     '加载更早消息失败',
   );
   return {
-    messages: mapBackendMessages(raw.messages ?? []),
+    messages: mapBackendMessages(raw.messages ?? [], sessionId),
     hasMore: Boolean(raw.has_more),
     nextCursor: raw.next_cursor ?? null,
   };

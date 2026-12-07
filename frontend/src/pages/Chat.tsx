@@ -492,7 +492,18 @@ export const Chat = () => {
   // 从智能体广场「对话」跳转到已挂载的 /chat 时，location.state 不会让上面的
   // 挂载期 effect 重跑 → 之前会静默落回默认智能体。这里按导航 key 再应用一次。
   useEffect(() => {
-    const st = location.state as { agentProfileId?: number; mode?: string } | null;
+    const st = location.state as {
+      agentProfileId?: number;
+      mode?: string;
+      openSessionId?: string;
+      openArtifactKind?: 'document' | 'sheet';
+    } | null;
+    // 作品库点文档/表格 → 站内打开对应会话，artifact 恢复 effect 会据此
+    // 调 getSessionArtifacts 打开 Univer 编辑器。
+    if (st?.openSessionId) {
+      setCurrentSessionId(st.openSessionId);
+      setArtifactRefreshToken((n) => n + 1);
+    }
     if (!st?.agentProfileId) return;
     const profile = agentProfiles.find((a) => a.id === st.agentProfileId);
     if (!profile) return;

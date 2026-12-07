@@ -222,13 +222,6 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
     }
   }
 
-  const stackLabel =
-    artifact.stack === 'react'
-      ? 'React'
-      : artifact.stack === 'vue'
-        ? 'Vue'
-        : 'Vanilla'
-
   const submitVisibility = (visibility: 'public' | 'private') => {
     setVisibilityPickerOpen(false)
     void handleDeploy(visibility)
@@ -266,7 +259,7 @@ export const WebsiteArtifactPanel: React.FC<WebsiteArtifactPanelProps> = ({
             <div className="mt-1 flex items-center gap-1.5">
               <div className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
               <p className="text-[10px] font-semibold uppercase tracking-widest text-[var(--muted-foreground)]">
-                {artifact.projectSlug} · {stackLabel}
+                {artifact.projectSlug}
               </p>
             </div>
           </div>

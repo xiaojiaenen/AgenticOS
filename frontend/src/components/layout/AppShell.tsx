@@ -1725,6 +1725,26 @@ export const AppShell: React.FC = () => {
         </motion.div>,
         document.body,
       )}
+
+    <AlertDialog open={deletingSessionId !== null} onOpenChange={(next) => !next && setDeletingSessionId(null)}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>删除对话</AlertDialogTitle>
+          <AlertDialogDescription>
+            确认删除这条对话？该操作不可撤销，对话消息与统计记录会一并删除。
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>取消</AlertDialogCancel>
+          <AlertDialogAction
+            className="bg-rose-600 text-white hover:bg-rose-600/90"
+            onClick={(event) => { event.preventDefault(); void confirmDeleteSession(); }}
+          >
+            确认删除
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
     </div>
   );
 };

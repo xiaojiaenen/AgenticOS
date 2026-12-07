@@ -323,9 +323,9 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
 
         用法约定：
         - data：要分析的数据，JSON 数组字符串（如 '[{"部门":"销售","金额":100}]'）
-          或 CSV 文本，也支持 Markdown 表格（file_to_md 对 xlsx/csv 的输出
-          可直接传入）；会在执行前解析为 DataFrame 并注入为变量 `df`，
-          数字列自动推断为数值类型。
+          或 CSV 文本。上传的 Excel/CSV 文件**先用 load_data_file(path=...) 读取**
+          再传入（保留数值精度；不要走 file_to_md）；会在执行前解析为 DataFrame
+          并注入为变量 `df`，数字列自动推断为数值类型。
         - code：Python 代码，可直接用 df / pd / np / math 等；用 print() 输出结果。
         - export（可选）：要把结果导出成文件时，设为 'csv' / 'excel' / 'json'。
           导出对象取代码中名为 `result` 的 DataFrame/Series（没有则用 df）。

@@ -226,7 +226,16 @@ export function stripAllInjections(text: string): string {
   return out.trim();
 }
 
-export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const messages: Message[] = [];
+function guessMimeFromName(filename: string): string {
+  const ext = filename.toLowerCase().split('.').pop() ?? '';
+  const map: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml',
+  };
+  return map[ext] ?? 'application/octet-stream';
+}
+
+export function mapBackendMessages(raw: BackendMessage[], sessionId = ''): Message[] {  const messages: Message[] = [];
   // 按 tool_call_id 分组 tool 消息
   const toolResultsMap = new Map<string, BackendMessage[]>();
 
@@ -263,6 +272,21 @@ export function mapBackendMessages(raw: BackendMessage[]): Message[] {  const me
         text: msg.role === 'user' && typeof msg.content === 'string'
           ? stripAllInjections(msg.content)
           : msg.content || '',
+        // 上传文件：后端写在 metadata.uploaded_files，刷新后恢复附件展示
+        ...(msg.role === 'user' && Array.isArray((metadata as { uploaded_files?: unknown })?.uploaded_files)
+          ? {
+              attachments: ((metadata as { uploaded_files: Array<{ name: string; rel_path?: string }> }).uploaded_files).map((f) => {
+                const mime = guessMimeFromName(f.name);
+                return {
+                  name: f.name,
+                  type: mime,
+                  url: mime.startsWith('image/') && sessionId
+                    ? `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(f.rel_path?.split('/').pop() || f.name)}`
+                    : '',
+                };
+              }),
+            }
+          : {}),
       });
     } else if (msg.role === 'assistant') {
       const toolCalls: import('../types').ToolCall[] | undefined = msg.tool_calls?.map((tc, i) => {

@@ -30,8 +30,9 @@ def register_data_analysis_tools(registry: ToolRegistry) -> None:
 
         参数：
         - data: JSON 数组字符串、CSV 文本，或 Markdown 表格文本。
-          Excel/CSV 文件可先用 file_to_md(path=...) 转成 Markdown 表格，
-          把结果原样传进来即可（数字列会自动恢复为数值类型）。
+          上传的 Excel/CSV 文件**先用 load_data_file(path=...) 读取**
+          （输出 JSON/CSV，保留数值精度），把结果传给本工具；
+          不要把 Excel/CSV 用 file_to_md 转成 Markdown 再分析（会丢精度/公式）。
           例：'[{"部门":"销售","金额":100},{"部门":"技术","金额":200}]' 
         - analysis_type: 分析类型（上面列表中的一个）
         - column: 用于 top/bottom 排序的列名

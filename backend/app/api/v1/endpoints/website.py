@@ -434,6 +434,9 @@ def list_gallery(user: UserModel = Depends(get_current_user)):
             viewer_id=user.id, is_admin=is_admin_like(user.role)
         ):
             item = dict(pub)
+            # 站内打开 Univer 编辑器所需：session_id + 产物目录（source_ref）
+            item["session_id"] = pub.get("session_id")
+            item["source_ref"] = pub.get("source_ref")
             item["item_type"] = pub.get("kind", "website")
             item["stack"] = pub.get("kind_label", "")
             item["deploy_url"] = pub.get("short_url")

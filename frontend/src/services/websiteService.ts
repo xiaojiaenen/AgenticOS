@@ -127,6 +127,9 @@ export type GalleryItem = {
   created_at?: string | null;
   /** 作品类型：website / ppt / document / sheet */
   item_type?: 'website' | 'ppt' | 'document' | 'sheet';
+  /** 文件型作品所属的会话/产物目录，供站内打开 Univer 编辑器 */
+  session_id?: string | null;
+  source_ref?: string | null;
   /** 文件型作品的类型中文名 */
   kind_label?: string;
   /** 文件型作品的文件名 */

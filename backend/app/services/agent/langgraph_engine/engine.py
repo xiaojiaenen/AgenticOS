@@ -291,7 +291,7 @@ class LangGraphAgent:
 
         # 先把本轮用户输入记入 session.context（带稳定 msg.id），再整体转 LC，
         # 保证传入 checkpointer 的每一条消息均有固定 id，不会重复追加。
-        self._append_user_message(session, user_input)
+        self._append_user_message(session, user_input, getattr(session, "_pending_user_metadata", None))
         lc_history = self._to_lc(list(session.context.get_messages()))
         # system prompt 的**唯一真源**是 session.system_prompt（它由
         # create_or_get_session 在每轮用当前 profile 刷新）。
@@ -588,11 +588,18 @@ class LangGraphAgent:
                 )
         _logger.debug("langgraph: synced %d produced messages to session %s", len(produced), session.session_id)
 
-    def _append_user_message(self, session: Any, content: str) -> None:
+    def _append_user_message(self, session: Any, content: str, metadata: dict | None = None) -> None:
         context = getattr(session, "context", None)
         if context is None:
             return
         context.add_user_message(content)
+        # 上传文件列表挂到用户消息 metadata：落库后前端刷新能恢复附件展示。
+        if metadata:
+            try:
+                last = context._messages[-1]
+                last.metadata = {**(getattr(last, "metadata", None) or {}), **metadata}
+            except Exception:  # noqa: BLE001
+                pass
 
     # ── 预算 ────────────────────────────────────────────────────────────
 
