@@ -489,6 +489,18 @@ export const Chat = () => {
     loadAgentProfiles();
   }, [loadAgentProfiles]);
 
+  // 从智能体广场「对话」跳转到已挂载的 /chat 时，location.state 不会让上面的
+  // 挂载期 effect 重跑 → 之前会静默落回默认智能体。这里按导航 key 再应用一次。
+  useEffect(() => {
+    const st = location.state as { agentProfileId?: number; mode?: string } | null;
+    if (!st?.agentProfileId) return;
+    const profile = agentProfiles.find((a) => a.id === st.agentProfileId);
+    if (!profile) return;
+    setChatMode(profile.response_mode as typeof chatMode);
+    setSelectedAgentProfileId(profile.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key, agentProfiles]);
+
   // Auto-select default agent
   useEffect(() => {
     if (selectedAgentProfileId !== null || agentProfiles.length === 0) return;
