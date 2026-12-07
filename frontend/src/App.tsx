@@ -10,6 +10,7 @@ import { ActivityHub } from '@/components/layout/ActivityHub';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { AppShell } from './components/layout/AppShell';
 import { DemoReelHost } from './components/layout/DemoReelHost';
+import { fetchCurrentUser, isAuthenticated } from './services/authService';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -159,6 +160,23 @@ function App() {
   // ForesightJS：初始化意图预测（仅预取 chunk，无副作用）
   useEffect(() => {
     void import('./lib/foresight').then((m) => m.initForesight());
+  }, []);
+
+  // 权限自动刷新：管理员改了角色 / 权限矩阵后，无需重新登录 ——
+  // 挂载时拉一次 /auth/me，窗口聚焦时再拉，并每 60s 兜底轮询；
+  // fetchCurrentUser 会写回 localStorage 并通知 usePermission 重渲染。
+  useEffect(() => {
+    const refresh = () => {
+      if (!isAuthenticated()) return;
+      void fetchCurrentUser().catch(() => {});
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    const timer = window.setInterval(refresh, 60_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.clearInterval(timer);
+    };
   }, []);
   return (
     <QueryClientProvider client={queryClient}>
