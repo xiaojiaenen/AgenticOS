@@ -125,6 +125,16 @@ class CodeRejected(ValueError):
     """代码未通过安全校验。"""
 
 
+# 沙箱拒绝时给模型「下一步该怎么做」的指引。
+# 只报错不说替代方案时，模型会反复重试同一写法（线上实测：open → zlib →
+# open 连试三次，每次都失败）。把替代路径写进错误信息，模型一次就能改对。
+_SANDBOX_READ_HINT = (
+    "【正确做法】本工具的数据必须通过 data 参数传入，不能自己读文件。"
+    "上传的 Excel/CSV 请先用 load_data_file(path=...) 读出数据，"
+    "再把结果作为 data 传给 analyze_with_pandas。"
+)
+
+
 def _validate_code(code: str) -> ast.Module:
     """AST 白名单校验；任何不合规都抛 CodeRejected。"""
     try:
@@ -168,11 +178,17 @@ def _validate_code(code: str) -> ast.Module:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.split(".")[0] not in _ALLOWED_IMPORT_ROOTS:
-                    raise CodeRejected(f"不允许导入模块：{alias.name}")
+                    raise CodeRejected(
+                        f"不允许导入模块：{alias.name}（沙箱只允许 "
+                        f"{', '.join(sorted(_ALLOWED_IMPORT_ROOTS))}）。" + _SANDBOX_READ_HINT
+                    )
         elif isinstance(node, ast.ImportFrom):
             root = (node.module or "").split(".")[0]
             if root not in _ALLOWED_IMPORT_ROOTS:
-                raise CodeRejected(f"不允许从模块导入：{node.module}")
+                raise CodeRejected(
+                    f"不允许从模块导入：{node.module}（沙箱只允许 "
+                    f"{', '.join(sorted(_ALLOWED_IMPORT_ROOTS))}）。" + _SANDBOX_READ_HINT
+                )
             if node.level:  # 相对导入
                 raise CodeRejected("不允许相对导入")
             for alias in node.names:
@@ -181,7 +197,9 @@ def _validate_code(code: str) -> ast.Module:
 
         # 3) 危险名字（直接 Name 或 attribute）
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
-            raise CodeRejected(f"不允许使用：{node.id}")
+            raise CodeRejected(
+                f"不允许使用：{node.id}（沙箱禁止文件/系统 IO）。" + _SANDBOX_READ_HINT
+            )
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 raise CodeRejected(f"不允许访问私有属性：{node.attr}")

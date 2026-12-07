@@ -25,6 +25,50 @@ def _truncate_text(text: str, *, max_chars: int = DEFAULT_READ_LIMIT) -> tuple[s
     return text[:max_chars], True
 
 
+# 二进制/结构化文档扩展名 → 该用哪个工具读
+_BINARY_READ_GUIDE: dict[str, str] = {
+    ".xlsx": 'Excel 表格请用 load_data_file(path="{p}") 读取（保留数值精度，输出 JSON/CSV）；'
+             "要看排版/公式全貌可用 file_to_md(path=\"{p}\")",
+    ".xls": 'Excel 表格请用 load_data_file(path="{p}") 读取（保留数值精度）；'
+            "要看排版可用 file_to_md(path=\"{p}\")",
+    ".xlsm": 'Excel 表格请用 load_data_file(path="{p}") 读取（保留数值精度）',
+    ".csv": 'CSV 请用 load_data_file(path="{p}") 读取成数据（输出 JSON/CSV，保留数值类型）',
+    ".docx": 'Word 文档请用 file_to_md(path="{p}") 转成 Markdown 后阅读',
+    ".doc": 'Word 文档请用 file_to_md(path="{p}") 转成 Markdown 后阅读',
+    ".pdf": 'PDF 请用 file_to_md(path="{p}") 转成 Markdown 后阅读',
+    ".pptx": 'PPTX 请用 convert_pptx_to_svg(file_path="{p}") 转换后处理（不要当文本读）',
+    ".ppt": 'PPTX 请用 convert_pptx_to_svg(file_path="{p}") 转换后处理（不要当文本读）',
+    ".zip": "压缩包不能直接读取，请让用户解压后上传，或用 Python 脚本处理",
+}
+
+_IMAGE_READ_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg"})
+
+
+def _binary_file_hint(target: Path) -> str | None:
+    """二进制文件返回「该用哪个工具」的指引；文本文件返回 None。"""
+    ext = target.suffix.lower()
+    rel = target.name
+    if ext in _IMAGE_READ_EXTS:
+        return (
+            f"这是图片文件（{ext}），不能用文本工具读取。"
+            "图片内容会随用户消息以多模态形式提供给你；如需处理请让用户重新发送。"
+        )
+    guide = _BINARY_READ_GUIDE.get(ext)
+    if guide:
+        return f"这是二进制文件（{ext}），不能用 read_text_file/read_file 读。{guide.format(p=rel)}"
+    # 未知扩展名：按魔数嗅探（前 4KB 含 NUL 即视为二进制）
+    try:
+        head = target.read_bytes()[:4096]
+    except OSError:
+        return None
+    if b"\x00" in head:
+        return (
+            f"文件 {rel} 看起来是二进制内容（含 NUL 字节），不能用文本工具读取。"
+            "如果是表格请用 load_data_file，如果是文档请用 file_to_md。"
+        )
+    return None
+
+
 def _collect_files(
     root: Path,
     max_depth: int,
@@ -131,7 +175,25 @@ def setup(ctx: PluginContext) -> None:
         if not target.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
 
-        text = target.read_text(encoding="utf-8")
+        # 二进制文件（xlsx/docx/pdf/图片…）不能用 utf-8 读 —— 直接读会抛
+        # "invalid start byte"，模型看到这个报错只会反复重试同一工具
+        # （线上实测：xlsx 被 read_file / read_text_file 各试一遍）。
+        # 这里提前判定并返回**正确的替代工具指引**，让模型一次就走到对的路径。
+        binary_hint = _binary_file_hint(target)
+        if binary_hint:
+            return {
+                "ok": False,
+                "path": str(target),
+                "error": "binary_file",
+                "content": "",
+                "message": binary_hint,
+            }
+
+        try:
+            text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # 未列进白名单的编码（GBK 文本等）：退化为容错解码，别让工具直接失败
+            text = target.read_text(encoding="utf-8", errors="replace")
         content, truncated = _truncate_text(text, max_chars=max_chars)
         return {
             "ok": True,

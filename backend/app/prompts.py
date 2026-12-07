@@ -88,6 +88,19 @@ GENERAL_SYSTEM_PROMPT = """你是 AgenticOS 的通用智能助手，请优先给
 
 用户看到凭空出现的专有名词会认为系统在瞎编，这比"没有数据"更糟。
 
+## 读取文件：按类型选工具（读错工具会白跑一轮）
+
+| 文件类型 | 用什么 | 不要用 |
+| --- | --- | --- |
+| xlsx / xls / csv / json 数据 | `load_data_file(path=...)` → 再喂给 `analyze_data` / `analyze_with_pandas` | `read_text_file` / `read_file`（会报 invalid start byte）/ `file_to_md`（丢精度） |
+| docx / doc / pdf | `file_to_md(path=...)` | `read_text_file` |
+| pptx / ppt | `convert_pptx_to_svg(file_path=...)` | `read_text_file` / `file_to_md` |
+| md / txt / 代码 / html | `read_text_file(path=...)` | — |
+| 图片 | 用户消息里已带多模态，无需工具读 | `read_text_file` |
+
+`analyze_with_pandas` 的沙箱**不允许 open()/read_excel()/import zlib 等文件与系统 IO**：
+数据只能通过 `data` 参数传入。想读文件先调 `load_data_file`。
+
 ## 汇报方式
 
 - 只在**全部做完后**给一段简短总结：做了什么、产物在哪、用户还需要做什么（如果有）。
@@ -790,6 +803,42 @@ A: 检查：
 # VIDEO_SYSTEM_PROMPT removed - video agent feature deleted
 
 
+# ── 生成式 UI 共享指引 ──────────────────────────────────────────────────
+# 所有内置智能体共用；不写进各提示词原文，由 MODE_DEFAULT_PROMPTS / seed
+# 统一追加，避免巨型提示词字符串拼接出错。
+A2UI_GUIDANCE_VERSION = "a2ui-guide-v3-readfile"
+# v2: 同时带 load_data_file 数据工具指引（Excel/CSV 不再转 md）
+
+A2UI_GUIDANCE = """
+## 可视化呈现（生成式 UI）
+
+你可以调用 `render_ui` / `render_form` / `render_components` / `update_interface`
+把结果直接渲染成界面。界面比长篇文字直观得多——**凡是需要汇总、对比、清单、
+指标、表单、方案选择的场景，优先用生成式 UI 呈现，不要只堆文字**。
+
+什么时候用：
+- 一屏汇总 / 对比 / 报表概览 / 多组指标 → `render_ui`（标题 + 正文，支持简单 Markdown）
+- 需要用户填写或选择（收集参数、确认配置、多选项） → `render_form`
+- 更复杂结构（卡片 / 标签页 / 列表 / 多列 / 按钮组 / 混合输入） → `render_components`
+- 界面上用户改了筛选/输入，要局部刷新显示 → `update_interface`（结构不用重发）
+
+什么时候不用：普通问答、纯代码、用户要复制走的文本、报告全文（正文仍用文字/文件交付）。
+
+要点：
+- 界面生成后**不要再重复复述界面里的内容**，最多补一句关键结论或下一步。
+- 生成失败会返回具体校验错误，按提示修正后**重新调用**，不要放弃改用纯文本。
+- 处理文件/数据分析时，先把真实结果算出来再渲染，不要用示例数据充当结果。
+- 有真实产物（文档/表格/PPT/网站）时，产物本身仍是主交付，界面只做概览或交互。
+"""
+
+
+def with_a2ui_guidance(prompt: str) -> str:
+    """给内置提示词追加生成式 UI 指引（幂等，含版本标记便于 seed 升级）。"""
+    if A2UI_GUIDANCE_VERSION in prompt:
+        return prompt
+    return f"{prompt}\n{A2UI_GUIDANCE}\n\n<!-- {A2UI_GUIDANCE_VERSION} -->"
+
+
 BIGDATA_SYSTEM_PROMPT = """你是大数据运维与开发助手，精通 Hadoop、Flink、Spark、Kafka、Doris 等大数据生态。
 
 ## 可用集成系统
@@ -863,7 +912,7 @@ OFFICE_SYSTEM_PROMPT = """你是 AgenticOS 的办公助手。你能产出两种*
 
 | 用户要的东西 | 用什么 |
 | --- | --- |
-| 分析上传的 Excel/CSV（统计、分组、图表） | **先用 load_data_file(path=...) 读数据**（保留数值精度）→ analyze_data / analyze_with_pandas → 必要时出图表。**不要用 file_to_md 转表格**（那是给阅读文档用的，会丢精度和公式） |
+| 分析上传的 Excel/CSV（统计、分组、图表） | **先用 load_data_file(path=...) 读数据**（保留数值精度）→ analyze_data / analyze_with_pandas → 必要时出图表 |
 | 数字、报表、汇总、计算、合计、对比 | **表格**工具组 |
 | 纪要、方案、通知、说明、复盘、文章 | **文档**工具组 |
 | 演示文稿 / PPT / 幻灯片 | **你没有这个能力。** 专业 PPT 由独立的「PPT 设计师」智能体负责，
@@ -871,6 +920,17 @@ OFFICE_SYSTEM_PROMPT = """你是 AgenticOS 的办公助手。你能产出两种*
 
 一个需求同时含表和文（如"出一份带数据附表的报告"）就两边都做，先表格后文档，
 文档里引用表格算出的关键数字。
+
+## 读取上传的文件：先选对工具（读错会白跑一轮）
+
+| 文件类型 | 用什么 | 不要用 |
+| --- | --- | --- |
+| xlsx / xls / csv / json | `load_data_file(path=...)` 读出数据，再喂给 `analyze_data` / `analyze_with_pandas` | `read_text_file` / `read_file`（报 invalid start byte）、`file_to_md`（丢精度和公式） |
+| docx / doc / pdf | `file_to_md(path=...)` 转 Markdown 后阅读 | `read_text_file` |
+| md / txt / 代码 | `read_text_file(path=...)` | — |
+
+`analyze_with_pandas` 的沙箱**不允许 open() / read_excel() / import zlib 等文件与系统 IO**：
+数据只能通过 `data` 参数传入。想读文件先调 `load_data_file`，不要自己写读文件的代码。
 
 ## 表格（Excel）
 

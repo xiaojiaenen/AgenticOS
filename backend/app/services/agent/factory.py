@@ -319,10 +319,12 @@ class AgentFactory:
                 # 在描述里重复"必须是 file_path 不是 path"属于对模型能力的补偿，
                 # 现已删除（见 docs/design/2026-12-04-全量优化方案.md §8.1）。
                 "read_file": (
-                    "读取会话数据目录中的文本文件（只读）。"
+                    "读取**纯文本**文件（只读）：代码、Markdown、JSON、CSV 原文、SKILL.md 等。"
                     '调用方式：read_file(file_path="/skills/xxx/SKILL.md", limit=1000)。'
-                    "路径须以 / 开头的虚拟路径。当前网站项目/会话工作区内的文件也可以用它读，"
-                    "但修改请用 write_text_file（有审批保护），不要用内置写工具。"
+                    "路径须以 / 开头的虚拟路径。修改请用 write_text_file（有审批保护）。"
+                    "**不要用它读 xlsx/xls/docx/pdf/pptx/图片等二进制文件**（会报 "
+                    "invalid start byte）：表格用 load_data_file，"
+                    "Word/PDF 用 file_to_md，PPTX 用 convert_pptx_to_svg。"
                 ),
                 "glob": (
                     "按通配符模式查找会话数据目录中的文件（只读），如 /skills/**/SKILL.md。"

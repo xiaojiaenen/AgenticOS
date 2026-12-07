@@ -202,7 +202,18 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
         target = _resolve_scoped_path(path)
         if not target.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
-        text = target.read_text(encoding="utf-8")
+        # 二进制文件（xlsx/docx/pdf/图片）用 utf-8 读必然抛 invalid start byte，
+        # 模型只会反复重试同一工具。提前判定并给出正确的替代工具。
+        from app.services.agent.native.builtin.file import _binary_file_hint
+
+        hint = _binary_file_hint(target)
+        if hint:
+            return {"ok": False, "path": str(target), "error": "binary_file",
+                    "content": "", "message": hint}
+        try:
+            text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            text = target.read_text(encoding="utf-8", errors="replace")
         content, truncated = _truncate_text(text, max_chars=max_chars)
         return {
             "ok": True,

@@ -720,6 +720,13 @@ TOOL_CATALOG = {
         "approval_scope": [],
         "sub_tools": {},
     },
+    "load_data_file": {
+        "label": "读取数据文件",
+        "description": "把工作区里的 Excel/CSV/JSON 直接读成可分析的 JSON/CSV 文本（保留数值精度与多工作表），输出可直接传给 analyze_data / analyze_with_pandas。上传表格**优先用它**，不要用 read_text_file 或 file_to_md 转 Markdown。",
+        "builtin_name": None,
+        "approval_scope": [],
+        "sub_tools": {},
+    },
     "analyze_with_pandas": {
         "label": "代码数据分析",
         "description": "写代码做灵活数据分析（内置 pandas/numpy/scipy，禁止安装其他库）：分组聚合、透视、清洗、统计检验；可导出 CSV/Excel/JSON 到会话工作区。安全沙箱执行。",
