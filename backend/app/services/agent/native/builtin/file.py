@@ -1,6 +1,7 @@
 """File 工具插件 — workspace 内文件操作"""
 
 import json
+import mimetypes
 from pathlib import Path
 
 from app.services.agent.native.plugins import PluginContext  # wuwei 退役 A5-3 移植
@@ -168,6 +169,24 @@ def setup(ctx: PluginContext) -> None:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        # 登记到文件注册表（产物库据此展示模型写出的文件）
+        try:
+            from app.core.data_path import get_current_session_id, get_current_user_id
+            from app.services.workspace_files_service import register_file
+
+            ws_root = enforce_session_workspace(workspace)
+            rel = str(target.relative_to(ws_root)) if ws_root in target.parents else None
+            if rel:
+                register_file(
+                    user_id=get_current_user_id(),
+                    session_id=get_current_session_id(),
+                    rel_path=rel,
+                    kind="text", source="write_text_file",
+                    mime=mimetypes.guess_type(rel)[0] or "text/plain",
+                    size=len(content.encode("utf-8")),
+                )
+        except Exception:  # noqa: BLE001
+            pass
         return {"ok": True, "path": str(target), "bytes": len(content.encode("utf-8"))}
 
     @ctx.tool_registry.tool(

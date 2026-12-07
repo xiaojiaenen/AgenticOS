@@ -156,6 +156,17 @@ async def build_document(session_id: str) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)
         out_name = f"{(meta.get('title') or '文档').strip()}.docx"
         shutil.copy2(directory / "document.docx", out_dir / out_name)
+        from app.core.data_path import get_current_session_id, get_current_user_id
+        from app.services.workspace_files_service import register_file
+
+        register_file(
+            user_id=get_current_user_id() or int(meta["user_id"]),
+            session_id=get_current_session_id() or session_id,
+            rel_path=f"outputs/{out_name}",
+            kind="output", source="build_document",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            size=(out_dir / out_name).stat().st_size,
+        )
     except Exception:  # noqa: BLE001 —— docx 导出失败不影响在线快照
         logger.warning("文档 docx 导出失败", exc_info=True)
 

@@ -218,6 +218,17 @@ async def build(session_id: str) -> dict[str, Any]:
         out_dir = workspace_dir(int(meta["user_id"]), session_id) / "outputs"
         out_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(directory / "workbook.xlsx", out_dir / xlsx_name)
+        from app.core.data_path import get_current_session_id, get_current_user_id
+        from app.services.workspace_files_service import register_file
+
+        register_file(
+            user_id=get_current_user_id() or int(meta["user_id"]),
+            session_id=get_current_session_id() or session_id,
+            rel_path=f"outputs/{xlsx_name}",
+            kind="output", source="build_sheet",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            size=(out_dir / xlsx_name).stat().st_size,
+        )
     except Exception:  # noqa: BLE001
         logger.warning("xlsx 导出失败", exc_info=True)
 

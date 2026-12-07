@@ -4,9 +4,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_db
 from app.core.data_path import uploads_dir
 from app.db.models import UserModel
 
@@ -91,6 +93,21 @@ async def upload_file(
         except ValueError:
             rel_path = None
 
+    # 登记到文件注册表（产物库据此展示上传附件）
+    if rel_path:
+        from app.services.workspace_files_service import register_file
+
+        register_file(
+            user_id=current_user.id,
+            session_id=session_id or "",
+            rel_path=rel_path,
+            name=file.filename,
+            kind="upload",
+            source="upload",
+            mime=file.content_type or mimetypes.guess_type(file.filename)[0],
+            size=len(content),
+        )
+
     return {
         "filename": file.filename,
         "size": len(content),
@@ -131,6 +148,50 @@ async def probe_upload(
             else "文件为空。"
         ),
     }
+
+
+@router.get("/workspace/files", summary="会话文件清单（注册表优先 + 目录扫描兜底）")
+async def list_workspace_files(
+    session_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """产物库/侧栏文件统一数据源。
+
+    优先读 workspace_files 注册表（上传/工具写盘/产物导出都登记了来源）；
+    存量文件（迁移前写入的）用目录扫描兜底，保证升级后老会话的文件仍可见。
+    """
+    from app.core.data_path import workspace_dir
+    from app.services.workspace_files_service import list_files
+
+    registered = list_files(db, user_id=current_user.id, session_id=session_id)
+    seen = {item["path"] for item in registered}
+
+    # 目录扫描兜底：outputs/ 与 uploads/ 两层的可展示文件
+    root = workspace_dir(current_user.id, session_id, create=False).resolve()
+    if root.is_dir():
+        for sub in ("outputs", "uploads"):
+            folder = root / sub
+            if not folder.is_dir():
+                continue
+            try:
+                candidates = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")]
+            except OSError:
+                continue
+            for p in candidates:
+                rel = f"{sub}/{p.name}"
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                registered.append({
+                    "id": "", "name": p.name, "path": rel,
+                    "kind": "upload" if sub == "uploads" else "output",
+                    "mime": mimetypes.guess_type(p.name)[0],
+                    "size": p.stat().st_size,
+                    "source": "legacy-scan", "artifact_id": None,
+                    "created_at": None,
+                })
+    return {"files": registered, "total": len(registered)}
 
 
 @router.get("/workspace/read", summary="读取会话工作区内的文件（带鉴权，支持 outputs/uploads）")

@@ -446,6 +446,21 @@ def register_dataframe_tools(registry: ToolRegistry) -> None:
                 else:
                     obj.to_json(out_path, orient="records", force_ascii=False, indent=2)
 
+                # 登记导出文件（产物库据此展示）
+                try:
+                    from app.core.data_path import get_current_session_id, get_current_user_id
+                    from app.services.workspace_files_service import register_file
+
+                    register_file(
+                        user_id=get_current_user_id(),
+                        session_id=get_current_session_id(),
+                        rel_path=f"outputs/{out_path.name}",
+                        kind="output", source="analyze_with_pandas",
+                        size=out_path.stat().st_size if out_path.exists() else None,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
                 result["exports"] = [{
                     "filename": out_path.name,
                     "path": str(out_path),

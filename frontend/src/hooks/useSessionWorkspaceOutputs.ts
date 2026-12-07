@@ -82,12 +82,28 @@ export function useSessionWorkspaceOutputs(sessionId: string | null, messages: M
       return [];
     }
     try {
-      const outputs = await fetchWorkspaceOutputs(sessionId);
+      // 优先用后端注册表（含来源/类型/mime）；失败回退目录扫描。
+      const resp = await apiFetch<{ files: Array<{
+        name: string; path: string; kind: string; mime?: string | null; size?: number | null; source?: string | null;
+      }>; total: number }>(
+        `/api/v1/files/workspace/files?session_id=${encodeURIComponent(sessionId)}`,
+        {},
+        '加载会话文件失败',
+      );
+      const outputs: WorkspaceEntry[] = (resp.files ?? []).map((f) => ({
+        name: f.name, path: f.path, type: 'file' as const, size: f.size ?? null,
+      }));
       setSessionWorkspaceOutputs(outputs);
       return outputs;
     } catch {
-      // 产物拉取失败不该打断对话；保留上次结果即可。
-      return [];
+      // 注册端点不可用时回退目录扫描（兼容未跑迁移的环境）
+      try {
+        const outputs = await fetchWorkspaceOutputs(sessionId);
+        setSessionWorkspaceOutputs(outputs);
+        return outputs;
+      } catch {
+        return [];
+      }
     }
   }, [sessionId, setSessionWorkspaceOutputs]);
 

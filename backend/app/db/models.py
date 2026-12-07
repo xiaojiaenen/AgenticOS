@@ -1502,6 +1502,35 @@ class AppModel(Base):
     updated_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now, onupdate=app_now)
 
 
+class WorkspaceFileModel(Base):
+    """会话工作区文件注册表：上传/工具写盘/产物导出统一登记。
+
+    为什么需要：此前前端靠扫工作区目录 + 扩展名白名单猜"什么算产物"，
+    uploads/ 的文件被当 outputs/ 读、隐藏文件/临时文件混进产物库。
+    注册表让每个文件有明确身份（kind / mime / source），前端按表查询，
+    不再靠路径猜测。文件实体仍在 data/workspaces/ 下，表里只存索引。
+    """
+    __tablename__ = "workspace_files"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    session_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    rel_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), default="file", index=True)
+    # kind: upload（用户上传）/ output（工具或产物导出）/ text（模型写文件）
+    mime: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # source: upload / write_text_file / analyze_with_pandas / build_document …
+    artifact_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("session_id", "rel_path", name="uq_workspace_file_session_path"),
+        Index("ix_workspace_files_user_session", "user_id", "session_id"),
+    )
+
+
 class AppUserModel(Base):
     """应用终端用户（应用内账号体系）。
 
