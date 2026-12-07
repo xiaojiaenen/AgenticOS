@@ -492,12 +492,27 @@ _IMAGE_OUTPUT_RE = re.compile(
     # 前端预览会经本端点把资源抓回内联进 srcDoc，所以必须放行这些扩展名。
     # 中文文件名（「Q4营收统计表.xlsx」等）必须放行 —— 此前只允许 ASCII，
     # 中文产物在下载/预览时被判「非法文件名」。
-    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .()（）-]*\.(?:csv|xlsx|json|txt|md|html?|png|jpe?g|webp|gif|svg|css|js|mjs|woff2?|ttf|eot|ico)$",
+    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .()（）-]*\.(?:csv|xlsx|xls|docx|doc|pptx|pdf|json|txt|md|html?|png|jpe?g|webp|gif|svg|css|js|mjs|woff2?|ttf|eot|ico|zip)$",
     re.I,
 )
 
 # 图片内联给 <img> 用，其余类型作为附件下载。
 _INLINE_OUTPUT_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "svg", "ico"})
+
+
+def _attachment_disposition(filename: str) -> str:
+    """RFC 5987：中文文件名用 filename*=UTF-8'' 传递，附 ASCII 回退名。
+
+    HTTP 头是 latin-1，直接塞中文会抛 UnicodeEncodeError → 产物下载/预览
+    500（前端报 "'latin-1' codec can't encode characters in position 37-38"）。
+    """
+    from urllib.parse import quote
+
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii") or "download"
+    # 去掉引号/反斜杠，避免破坏 header 语法（filename 已过白名单正则，双保险）
+    ascii_name = ascii_name.replace('"', "").replace("\\", "")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8''{quote(filename)}'
+
 
 # 显式覆盖 mimetypes 在部分系统上识别不全的类型（xlsx 尤其常见）。
 _OUTPUT_MEDIA_TYPES = {
@@ -571,10 +586,20 @@ async def get_session_output_image(
     ext = candidate.suffix.lower().lstrip(".")
     media_type, _ = mimetypes.guess_type(str(candidate))
     media_type = _OUTPUT_MEDIA_TYPES.get(ext, media_type or "application/octet-stream")
-    # 图片内联展示，其余以附件下载；filename 已通过正则白名单，无 CRLF/引号风险。
-    disposition = (
-        "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else f'attachment; filename="{filename}"'
-    )
+    # 图片内联展示，其余以附件下载。中文文件名不能直接塞进 Content-Disposition
+    # （HTTP 头是 latin-1）——用 RFC 5987 filename*=UTF-8'' 并提供 ASCII 回退名。
+    disposition = "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else _attachment_disposition(filename)
+    if disposition != "inline":
+        headers = {
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": disposition,
+        }
+    else:
+        headers = {
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        }
     return FileResponse(
         candidate,
         media_type=media_type,
@@ -701,20 +726,16 @@ async def get_session_upload(
     ext = candidate.suffix.lower().lstrip(".")
     media_type, _ = mimetypes.guess_type(str(candidate))
     media_type = _OUTPUT_MEDIA_TYPES.get(ext, media_type or "application/octet-stream")
-    # 图片内联（消息里 <img> 直接用），其余按附件下载
-    disposition = (
-        "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else f'attachment; filename="{filename}"'
-    )
-    return FileResponse(
-        candidate,
-        media_type=media_type,
-        headers={
-            # private：只允许浏览器私有缓存，不进共享代理
-            "Cache-Control": "private, max-age=3600",
-            "Content-Disposition": disposition,
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    # 图片内联（消息里 <img> 直接用），其余按附件下载（中文名走 RFC 5987）
+    disposition = "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else _attachment_disposition(filename)
+    headers = {
+        # private：只允许浏览器私有缓存，不进共享代理
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if disposition != "inline":
+        headers["Content-Disposition"] = disposition
+    return FileResponse(candidate, media_type=media_type, headers=headers)
 
 
 @router.get("/sessions", summary="获取当前用户的会话列表")
