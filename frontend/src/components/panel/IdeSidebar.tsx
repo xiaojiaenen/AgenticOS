@@ -20,6 +20,7 @@ import { cn } from '../../lib/utils';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { useChatStore } from '../../stores/chatStore';
+import { getSessionArtifacts } from '../../services/agentService';
 import { issueWebsitePreviewUrl } from '../../services/websiteService';
 import { apiFetch } from '../../services/apiClient';
 import { Download } from 'lucide-react';
@@ -634,17 +635,59 @@ const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: M
   // 不能在 render 期间 setState。
   const isDocOrSheet = tab.kind === 'document' || tab.kind === 'sheet';
   React.useEffect(() => {
-    if (!isDocOrSheet) return;
-    const target = tab.artifact
-      ? { ...tab.artifact, sessionId: tab.artifact.sessionId ?? sessionId ?? undefined }
-      : null;
-    if (!target) return;
-    setSidebarOpen(false);
-    // 下一帧再设：同一帧里 sidebarOpen 还没落到互斥 effect 的依赖上，
-    // 先设 artifact 会被它立刻清空（这就是"点了没反应"的根因）。
-    const raf = requestAnimationFrame(() => setArtifact(target));
-    return () => cancelAnimationFrame(raf);
-  }, [isDocOrSheet, tab.id, tab.artifact, sessionId, setArtifact, setSidebarOpen]);
+    if (!isDocOrSheet || !sessionId) return;
+    let cancelled = false;
+    const open = (a: NonNullable<typeof tab.artifact>) => {
+      if (cancelled) return;
+      setSidebarOpen(false);
+      // 下一帧再设：同一帧里 sidebarOpen 还没落到互斥 effect 的依赖上，
+      // 先设 artifact 会被它立刻清空（这就是"点了没反应"的根因）。
+      requestAnimationFrame(() =>
+        setArtifact({ ...a, sessionId: a.sessionId ?? sessionId ?? undefined }),
+      );
+    };
+    const fallback = tab.artifact ?? null;
+    if (!fallback) return;
+
+    // **关键**：collectMessageTabs 给文档/表格 tab 塞的是 `snapshot: {}` 占位
+    // （那里只有 artifactId/charCount，没有真实快照）。直接拿它去渲染，
+    // 编辑器会正常加载但正文为空、字数显示 0 —— 就是"侧栏打开空白、刷新却
+    // 正常"的根因（刷新走的是回源路径）。这里先回源补全再打开。
+    void getSessionArtifacts(sessionId)
+      .then((resp) => {
+        const isDoc = tab.kind === 'document';
+        const doc = resp.document_artifact;
+        const sheet = resp.sheet_artifact;
+        if (isDoc && doc && doc.artifact_id === fallback.artifactId) {
+          open({
+            ...fallback,
+            language: 'document',
+            title: doc.title ?? fallback.title,
+            snapshot: doc.snapshot,
+            charCount: doc.char_count ?? fallback.charCount,
+          });
+          return;
+        }
+        if (!isDoc && sheet && sheet.artifact_id === fallback.artifactId) {
+          open({
+            ...fallback,
+            language: 'spreadsheet',
+            title: sheet.title ?? fallback.title,
+            snapshot: sheet.snapshot,
+            sheetNames: sheet.sheet_names ?? (fallback as { sheetNames?: string[] }).sheetNames,
+            sheetCount: sheet.sheet_count ?? (fallback as { sheetCount?: number }).sheetCount,
+          });
+          return;
+        }
+        // 回源没匹配上（历史脏数据/已换版本）：退回占位打开，至少给编辑器骨架
+        open(fallback);
+      })
+      .catch(() => open(fallback));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDocOrSheet, tab.id, tab.kind, tab.artifact, sessionId, setArtifact, setSidebarOpen]);
 
   // 功能面板：复用已有的会话级面板组件（产物库 / 文件树 / 运行日志）
   if (tab.kind === 'files' || tab.kind === 'run-log' || tab.kind === 'artifacts') {

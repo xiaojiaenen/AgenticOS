@@ -398,7 +398,11 @@ export function useChatSessions() {
       const hasArtifact = Boolean(
         artifactsResp?.ppt_artifact ||
           artifactsResp?.website_artifact ||
-          artifactsResp?.sheet_artifact,
+          artifactsResp?.sheet_artifact ||
+          // 漏了 document：会导致只有文档的会话被判为「无产物」，
+          // messages 里也不挂 documentArtifact —— 侧栏产物库看不到文档，
+          // 点开文档 tab 拿到的是空快照（编辑器空白、字数 0）。
+          artifactsResp?.document_artifact,
       );
       if (messages.length === 0) {
         if (!hasArtifact) return false;
@@ -412,6 +416,24 @@ export function useChatSessions() {
       // 表格产物：快照不入缓存，这里只记引用，刷新后由 Chat.tsx 重新拉快照。
       // 三类挂载统一走 artifactSnapshots（与 useChatStream 共享同一份映射）。
       let mounted = [...messages];
+
+      // 文档产物：与表格同构 —— 快照体量大不入缓存，这里把真实引用挂到
+      // 最后一条 model 消息上，侧栏/产物库/编辑器都从它取数据。
+      // （此前完全漏了 document_artifact：只有文档的会话被判为"无产物"，
+      //   侧栏看不到文档、文档 tab 拿到空快照 → 编辑器空白、字数 0。）
+      const docArt = artifactsResp?.document_artifact;
+      if (docArt) {
+        mounted = patchLastModelMessage(mounted, (message) => ({
+          ...message,
+          documentArtifact: {
+            status: 'ready',
+            artifactId: docArt.artifact_id,
+            title: docArt.title,
+            charCount: docArt.char_count ?? 0,
+          },
+        }));
+      }
+
       const sheetArt = artifactsResp?.sheet_artifact;
       if (sheetArt) {
         mounted = patchLastModelMessage(mounted, (message) => ({
