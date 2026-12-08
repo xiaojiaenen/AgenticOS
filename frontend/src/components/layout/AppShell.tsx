@@ -678,6 +678,13 @@ export const AppShell: React.FC = () => {
   };
 
   const handleSelectSession = (id: string) => {
+    // 切换会话只清**标签**，不关侧栏。
+    // 关掉侧栏会让用户刚展开的面板莫名消失；真正要解决的是「旧会话的
+    // 文档标签跟着走」，那只需清 sidebarTabs（Chat.tsx 也有一份按
+    // currentSessionId 的清理，这里提前清一次避免一帧闪烁）。
+    if (id !== currentSessionId) {
+      useChatStore.setState({ sidebarTabs: [], activeSidebarTabId: null });
+    }
     setCurrentSessionId(id);
     setMobileOpen(false);
     if (!location.pathname.startsWith('/chat')) {

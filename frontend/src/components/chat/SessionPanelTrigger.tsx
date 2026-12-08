@@ -23,10 +23,13 @@ export const SessionPanelTrigger: React.FC<{ sessionId: string | null; messages:
       closeSidebar();
       return;
     }
-    // 展开时若会话已有产物，直接开最后一个（省一次点击）；否则只展开空侧栏
-    const tabs = collectTabs(messages, sessionId ?? '', workspaceOutputs);
-    if (tabs.length > 0) openTab(tabs[tabs.length - 1]);
-    else setSidebarOpen(true);
+    // 只展开侧栏入口页（文件 / 产物库 / 运行日志），**不要自动打开某个产物**。
+    //
+    // 此前是「有产物就自动开最后一个」：用户点侧栏想看的是面板入口，结果
+    // 文档被直接拉起来跳进主区域（文档/表格 tab 会自动跳），侧栏反而一闪
+    // 就没了 —— 用户描述成「点侧栏自动打开文档、而且没有标签」。
+    // 产物是用户主动选择的动作，不该由"打开侧栏"这个动作代劳。
+    setSidebarOpen(true);
   };
 
   return (

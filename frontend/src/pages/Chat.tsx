@@ -153,6 +153,17 @@ export const Chat = () => {
     return () => clearStop();
   }, [registerStop, clearStop, handleStopGeneration]);
 
+  // 会话切换时清空侧栏标签（保留展开态）。
+  //
+  // sidebarTabs 是全局状态，此前不随会话切换重置：新开/切到别的会话，
+  // 侧栏里还挂着上一个会话的文档/PPT 标签，点开是旧内容 —— 用户描述成
+  // 「切换会话后侧栏没有切换」。产物是会话级的，标签也必须会话级。
+  // 只清标签不清 sidebarOpen：入口页（文件/产物库/运行日志）本身按会话
+  // 取数，保持展开更顺手，不会串内容。
+  React.useEffect(() => {
+    useChatStore.setState({ sidebarTabs: [], activeSidebarTabId: null });
+  }, [currentSessionId]);
+
   // 会话面板与产物互斥的兜底：右侧栏同一时刻只显示一个视图。
   // 方向很重要 —— 用户点「展开侧栏」时侧栏优先：清掉当前的产物预览，
   // 由侧栏的「产物」标签接管（那里能按类型筛选整个会话的产物）。

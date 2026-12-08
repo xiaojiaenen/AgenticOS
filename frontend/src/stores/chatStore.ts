@@ -277,5 +277,10 @@ export const useChatStore = create<ChatUIState>((set) => ({
       selectedAgentProfileId: null,
       artifact: null,
       inputValue: '',
+      // 新会话必须清掉侧栏标签与打开态：否则上一个会话的文档/PPT 标签
+      // 会留在新会话里，看起来像"新会话还开着旧文档"。
+      sidebarOpen: false,
+      sidebarTabs: [],
+      activeSidebarTabId: null,
     }),
 }));
