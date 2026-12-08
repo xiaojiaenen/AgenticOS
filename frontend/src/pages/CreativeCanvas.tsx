@@ -19,7 +19,7 @@ import {
   Maximize2,
   Minus,
   Plus,
-  RefreshCw,
+  Cpu,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -58,13 +58,6 @@ const ASPECT_OPTIONS: AspectOption[] = [
   { id: '2:3', label: '2:3', w: 768, h: 1152, iconW: 9, iconH: 13 },
 ];
 
-const MODEL_OPTIONS = [
-  { id: 'gpt-image-2.5', label: 'GPT Image 2.5', badge: '旗舰精绘' },
-  { id: 'flux-pro-ultra', label: 'Flux Pro Ultra', badge: '写实质感' },
-  { id: 'seedream-3.0', label: 'Seedream 3.0', badge: '中文排版' },
-  { id: 'qwen-image', label: 'Qwen-Image', badge: '企业内网' },
-];
-
 const CAMERA_PRESETS = [
   '电影级体积光，浅景深，居中对称构图',
   '极简棚拍质感，柔和漫反射，留白高级排版',
@@ -98,7 +91,6 @@ const CreativeCanvasInner: React.FC = () => {
     const first = nodes.find((n) => n.data.kind === 'artwork');
     return first ? (first.data as ArtworkData).prompt : '';
   });
-  const [model, setModel] = useState(MODEL_OPTIONS[0].id);
   const [aspectId, setAspectId] = useState<string>('3:4');
   const [resolution, setResolution] = useState<ResolutionTier>('2K');
   const [quality, setQuality] = useState<QualityTier>('balanced');
@@ -326,7 +318,7 @@ const CreativeCanvasInner: React.FC = () => {
 
       // 真实生图：调后端画布 API（带鉴权），产物落会话工作区；
       // 未配置生图模型 / 网络失败时降级为本地预览 SVG，保证画布始终可用。
-      type Generated = { dataUrl: string; real: boolean; duration: number };
+      type Generated = { dataUrl: string; real: boolean; duration: number; model?: string };
       const generated: Generated[] = [];
       const reference = refImages.find((r) => r.file)?.file ?? null;
       for (let idx = 0; idx < batchCount; idx++) {
@@ -338,7 +330,13 @@ const CreativeCanvasInner: React.FC = () => {
             reference: reference && idx === 0 ? reference : null,
           });
           const blobUrl = await canvasImageBlobUrl(result.url);
-          generated.push({ dataUrl: blobUrl, real: true, duration: Number(((performance.now() - startTs) / 1000).toFixed(1)) });
+          generated.push({
+            dataUrl: blobUrl,
+            real: true,
+            duration: Number(((performance.now() - startTs) / 1000).toFixed(1)),
+            // 后端返回的是**后台实际调用的模型名**，不再是前端那个假选项
+            model: result.model,
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           toast.error(`生图失败：${msg}`, { duration: 6000 });
@@ -374,7 +372,7 @@ const CreativeCanvasInner: React.FC = () => {
             kind: 'artwork',
             title: batchCount > 1 ? `${shortTitle} #${idx + 1}` : shortTitle,
             prompt: finalPrompt,
-            model,
+            model: generated[idx]?.model ?? '后台配置模型',
             aspectId,
             resolution,
             quality,
@@ -413,7 +411,7 @@ const CreativeCanvasInner: React.FC = () => {
       setIsGenerating(false);
       toast.success(`已生成 ${createdNodes.length} 张作品${parentNode ? '并建立衍生连线' : ''}`);
     },
-    [prompt, nodes, selectedAspect, batchCount, model, aspectId, resolution, quality, outputPixels, addNodesAndEdges, refImages],
+    [prompt, nodes, selectedAspect, batchCount, aspectId, resolution, quality, outputPixels, addNodesAndEdges, refImages],
   );
 
   /** 非 AI 图片处理：对当前作品做裁剪/压缩/缩放/水印等，结果作为新节点。 */
@@ -512,7 +510,7 @@ const CreativeCanvasInner: React.FC = () => {
         kind: 'artwork',
         title: file.name.replace(/\.[^.]+$/, ''),
         prompt: `导入参考图：${file.name}`,
-        model,
+        model: '本地导入',
         aspectId: '3:4',
         resolution: '2K',
         quality: 'balanced',
@@ -1060,29 +1058,17 @@ const CreativeCanvasInner: React.FC = () => {
           </section>
 
           <section>
+            {/* 模型由管理员在「AI 提供商」按角色绑定（文生图 / 图生图），
+                前端不再提供选择器 —— 此前那个下拉框只改本地 state、
+                从未传给后端，用户以为能选其实选什么都没用。 */}
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-semibold text-[var(--foreground)]">模型</span>
-              <button
-                type="button"
-                onClick={() => toast.info('模型列表已是最新')}
-                className="inline-flex items-center gap-1 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-              >
-                <RefreshCw size={11} />
-                刷新列表
-              </button>
+              <span className="text-[10.5px] text-[var(--muted-foreground)]">由管理员配置</span>
             </div>
-            <select
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              aria-label="选择图像模型"
-              className="h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]/85 px-3 text-xs font-semibold text-[var(--foreground)] outline-none transition-colors focus:border-[var(--primary)]"
-            >
-              {MODEL_OPTIONS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label} · {m.badge}
-                </option>
-              ))}
-            </select>
+            <div className="flex h-10 w-full items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/60 px-3 text-xs text-[var(--muted-foreground)]">
+              <Cpu size={13} className="shrink-0" />
+              <span className="truncate">后台统一配置的生图模型</span>
+            </div>
           </section>
 
           <section>
@@ -1252,7 +1238,7 @@ const CreativeCanvasInner: React.FC = () => {
                 <div>
                   <p className="text-[10px] text-[var(--muted-foreground)]">模型</p>
                   <p className="mt-0.5 font-semibold text-[var(--foreground)]">
-                    {MODEL_OPTIONS.find((m) => m.id === activeArtworkData.model)?.label ?? activeArtworkData.model}
+                    {activeArtworkData.model || '后台配置模型'}
                   </p>
                 </div>
                 <div>
