@@ -150,9 +150,16 @@ async def canvas_generate(
             raise HTTPException(status_code=413, detail="参考图超过 20MB 上限")
         ref_b64 = base64.b64encode(content).decode("ascii")
 
+    # 中文 prompt 先翻成英文：Kolors / SDXL / Flux 这类模型中文理解很弱，
+    # 实测「郑州格力15周年海报」会生成无关的老人肖像；同模型英文 prompt
+    # 则完全正确。翻译失败自动回退原文，不阻塞生图。
+    from app.services.prompt_translate import to_english_prompt
+
+    upstream_prompt = await to_english_prompt(prompt, model=endpoint.model)
+
     payload: dict[str, Any] = {
         "model": endpoint.model,
-        "prompt": prompt,
+        "prompt": upstream_prompt,
         "n": 1,
         _size_key: size_value,
         "response_format": "b64_json",
@@ -252,6 +259,8 @@ async def canvas_generate(
         "size": len(raw),
         "model": endpoint.model,
         "mode": "image_to_image" if ref_b64 else "text_to_image",
+        # 实际发给上游的 prompt（中文已被英文化时与用户输入不同）
+        "upstream_prompt": upstream_prompt,
     }
 
 
