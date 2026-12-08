@@ -123,6 +123,52 @@ def _root_containing(target: Path) -> Path:
     )
 
 
+# 网站类产物扩展名：这些文件写进工作区时统一归到 outputs/ 下。
+#
+# 为什么（2026-12-08）：模型常把多文件网站写在会话工作区**根目录**
+# （index.html / css/style.css / js/app.js）。产物列表只扫 outputs/，
+# 于是用户在侧栏看不到、也预览不了；而下载整个目录后本地打开又完全正常，
+# 表现成"生成了但找不到"。统一归位到 outputs/ 后，产物收集、预览、
+# 下载三条路径的根就一致了。
+_SITE_OUTPUT_EXTS = frozenset({
+    "html", "htm", "css", "js", "mjs", "jsx", "ts", "tsx",
+    "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "ico",
+    "woff", "woff2", "ttf", "eot", "map",
+})
+# 这些文件名即便在根目录也**不**归位（工程配置属于项目根，不是产物）
+_ROOT_KEEP = frozenset({
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "vite.config.js", "vite.config.ts", "tsconfig.json",
+    "README.md", "readme.md", ".gitignore",
+})
+
+
+def _maybe_redirect_to_outputs(target: Path, ws: Path) -> Path:
+    """把写在**工作区根目录**的网站类文件重定向到 ``outputs/`` 下。
+
+    只在三种条件同时成立时生效，避免误伤普通文件工具用法：
+      1. 目标就在工作区根（不是已经在 outputs/ 或其它子目录里）；
+      2. 扩展名属于网站类产物；
+      3. 文件名不在「工程配置保留名单」里。
+
+    子目录结构保留（``css/style.css`` → ``outputs/css/style.css``），
+    这样 html 里的相对引用在 outputs/ 下依然成立。
+    """
+    try:
+        rel = target.relative_to(ws)
+    except ValueError:
+        return target  # 不在本工作区内（虚拟路径等）：不处理
+    if not rel.parts or rel.parts[0] == "outputs":
+        return target
+    if rel.name.lower() in _ROOT_KEEP:
+        return target
+    if rel.suffix.lower().lstrip(".") not in _SITE_OUTPUT_EXTS:
+        return target
+    redirected = ws / "outputs" / rel
+    redirected.parent.mkdir(parents=True, exist_ok=True)
+    return redirected
+
+
 def _resolve_scoped_path(path: str) -> Path:
     """解析作用域内路径，并兼容内置文件工具的 data/ 虚拟绝对路径。
 
@@ -238,6 +284,17 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
         overwrite: bool = True,
     ) -> dict:
         target = _resolve_scoped_path(path)
+        # 网站类文件写在工作区根时归位到 outputs/（见 helper 注释）
+        ws = Path(_effective_workspace()).resolve()
+        redirected = _maybe_redirect_to_outputs(target, ws)
+        if redirected != target:
+            # 根目录已有同名旧文件时一并搬走，避免"改了一份、预览另一份"
+            if target.is_file():
+                try:
+                    target.replace(redirected)
+                except OSError:
+                    pass
+            target = redirected
         if target.exists() and target.is_dir():
             raise IsADirectoryError(f"目标是目录，不能写入文件: {path}")
         if target.exists() and not overwrite:
@@ -246,7 +303,13 @@ def register_website_file_tools(registry: ToolRegistry) -> None:
             )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        return {"ok": True, "path": str(target), "bytes": len(content.encode("utf-8"))}
+        return {
+            "ok": True,
+            "path": str(target),
+            # 明确告诉模型真实落点，避免它下次还按原路径读写
+            "workspace_relative": str(target.relative_to(ws)) if ws in target.parents or target.parent == ws else str(target),
+            "bytes": len(content.encode("utf-8")),
+        }
 
     @registry.tool(
         name="append_text_file",
