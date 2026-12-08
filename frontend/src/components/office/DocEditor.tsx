@@ -442,8 +442,20 @@ export const DocEditor = React.forwardRef<DocEditorHandle, DocEditorProps>(
       <div className="relative h-full w-full">
         <div ref={hostRef} className="h-full w-full" />
         {!ready && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[var(--surface-1)] text-sm text-[var(--muted-foreground)]">
-            正在加载文档编辑器…
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[var(--surface-1)]">
+            {/* 骨架屏：Univer 初始化要 2~8 秒（首次还要下载 1.7MB SDK）。
+                只放一行"正在加载"会让人以为卡死，这里给出分阶段说明 +
+                脉动占位条，明确"在动"。 */}
+            <div className="flex w-64 flex-col gap-2">
+              <div className="h-6 w-2/3 animate-pulse rounded bg-[var(--surface-3)]" />
+              <div className="h-3 w-full animate-pulse rounded bg-[var(--surface-3)]" />
+              <div className="h-3 w-11/12 animate-pulse rounded bg-[var(--surface-3)]" />
+              <div className="h-3 w-4/5 animate-pulse rounded bg-[var(--surface-3)]" />
+            </div>
+            <p className="text-sm text-[var(--muted-foreground)]">正在加载文档编辑器…</p>
+            <p className="text-[11px] text-[var(--muted-foreground)]/70">
+              首次打开需下载编辑器内核，约 5~10 秒；之后会快很多
+            </p>
           </div>
         )}
       </div>

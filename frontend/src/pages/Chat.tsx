@@ -3,7 +3,7 @@ import { motion, AnimatePresence, useScroll, useTransform } from 'motion/react';
 import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import { ChatMainArea } from '../components/chat/ChatMainArea';
-import { ChatArtifactArea } from '../components/chat/ChatArtifactArea';
+import { ChatArtifactArea, preloadArtifactPanels } from '../components/chat/ChatArtifactArea';
 import { IdeSidebar } from '../components/panel/IdeSidebar';
 import { ResizableSidebar } from '../components/panel/ResizableSidebar';
 import { SlideLivePreview } from '../components/ppt/SlideLivePreview';
@@ -296,6 +296,17 @@ export const Chat = () => {
       setSelectedAgentProfileId(currentSession.agentProfileId ?? null);
     }
   }, [currentSessionId, currentSession?.mode, currentSession?.agentProfileId]);
+
+  // Univer 编辑器代码预取：会话里一出现文档/表格产物就趁空闲加载 chunk，
+  // 用户点开时只剩 SDK 初始化（否则首次点开要等 1.7MB 下载 + 初始化 ≈ 8 秒）。
+  const hasDocArtifact = currentSessionMessages.some((m) => m.documentArtifact?.status === 'ready');
+  const hasSheetArtifact = currentSessionMessages.some((m) => m.sheetArtifact?.status === 'ready');
+  React.useEffect(() => {
+    const kinds: Array<'document' | 'sheet'> = [];
+    if (hasDocArtifact) kinds.push('document');
+    if (hasSheetArtifact) kinds.push('sheet');
+    if (kinds.length > 0) preloadArtifactPanels(kinds);
+  }, [hasDocArtifact, hasSheetArtifact]);
 
   // 会话切换时：从后端加载消息（仅依赖 sessionId，避免流式增长重复触发）
   // 只订阅「当前会话是否已在本地列表里」这个布尔量：直接用 sessions 做依赖

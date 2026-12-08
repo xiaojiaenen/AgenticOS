@@ -624,8 +624,27 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
 const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: Message[]; workspaceOutputs?: import('../../lib/workspaceArtifacts').WorkspaceEntry[] }> = ({ tab, sessionId, messages, workspaceOutputs = [] }) => {
   const setArtifact = useChatStore((s) => s.setArtifact);
   const closeSidebarTab = useChatStore((s) => s.closeSidebarTab);
+  const setSidebarOpen = useChatStore((s) => s.setSidebarOpen);
   // WebsiteArtifactPanel 需要 borderColor MotionValue（侧栏里边框透明即可）
   const borderColorMv = useMotionValue('transparent');
+
+  // 文档 / 表格 tab：侧栏宽度放不下 Univer 编辑器，**直接跳主区域**，
+  // 不再显示「需要更大空间 + 在主区域打开」的占位页（那个按钮此前被
+  // Chat 的互斥 effect 打掉，点了没反应）。跳转要放在 effect 里做，
+  // 不能在 render 期间 setState。
+  const isDocOrSheet = tab.kind === 'document' || tab.kind === 'sheet';
+  React.useEffect(() => {
+    if (!isDocOrSheet) return;
+    const target = tab.artifact
+      ? { ...tab.artifact, sessionId: tab.artifact.sessionId ?? sessionId ?? undefined }
+      : null;
+    if (!target) return;
+    setSidebarOpen(false);
+    // 下一帧再设：同一帧里 sidebarOpen 还没落到互斥 effect 的依赖上，
+    // 先设 artifact 会被它立刻清空（这就是"点了没反应"的根因）。
+    const raf = requestAnimationFrame(() => setArtifact(target));
+    return () => cancelAnimationFrame(raf);
+  }, [isDocOrSheet, tab.id, tab.artifact, sessionId, setArtifact, setSidebarOpen]);
 
   // 功能面板：复用已有的会话级面板组件（产物库 / 文件树 / 运行日志）
   if (tab.kind === 'files' || tab.kind === 'run-log' || tab.kind === 'artifacts') {
@@ -693,7 +712,10 @@ const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: M
     return <WebsiteTabBody key={tab.id} tab={tab} sessionId={sessionId} />;
   }
 
-  // 文档 / 表格：完整编辑器在主预览区（侧栏宽度放不下 Univer），给一键跳转
+  // 文档 / 表格：完整编辑器在主预览区（侧栏宽度放不下 Univer）。
+  // 直接自动跳转，不再让用户看一个「需要更大空间」的占位页再点按钮 ——
+  // 那个按钮此前还被 Chat 的「侧栏打开时清空 artifact」互斥 effect 打掉，
+  // 用户点了几次都没反应，体验很差。
   if (tab.kind === 'document' || tab.kind === 'sheet') {
     const m = messages.find((x) =>
       tab.kind === 'document'
@@ -710,13 +732,35 @@ const TabBody: React.FC<{ tab: SidebarTab; sessionId: string | null; messages: M
           type="button"
           className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[11px] hover:bg-[var(--surface-2)]"
           onClick={() => {
-            if (tab.artifact) {
-              setArtifact({ ...tab.artifact, sessionId: tab.artifact.sessionId ?? sessionId ?? undefined });
-              return;
-            }
-            const d = m?.documentArtifact, s = m?.sheetArtifact;
-            if (d?.artifactId) setArtifact({ language: 'document', artifactId: d.artifactId, title: d.title ?? '', snapshot: {} as Record<string, unknown>, charCount: d.charCount ?? 0, sessionId: sessionId ?? undefined });
-            else if (s?.artifactId) setArtifact({ language: 'spreadsheet', artifactId: s.artifactId, title: s.title ?? '', snapshot: {} as Record<string, unknown>, sheetNames: s.sheetNames ?? [], sheetCount: s.sheetCount ?? 0, sessionId: sessionId ?? undefined });
+            // 必须先关侧栏再设产物：Chat 有「侧栏打开时清空 artifact」的互斥
+            // effect（if (artifact && sidebarOpen) setArtifact(null)），
+            // 先设产物会被它立刻打掉 —— 用户看到的就是"点了没反应"。
+            const target = tab.artifact
+              ? { ...tab.artifact, sessionId: tab.artifact.sessionId ?? sessionId ?? undefined }
+              : m?.documentArtifact?.artifactId
+                ? {
+                    language: 'document' as const,
+                    artifactId: m.documentArtifact.artifactId,
+                    title: m.documentArtifact.title ?? '',
+                    snapshot: {} as Record<string, unknown>,
+                    charCount: m.documentArtifact.charCount ?? 0,
+                    sessionId: sessionId ?? undefined,
+                  }
+                : m?.sheetArtifact?.artifactId
+                  ? {
+                      language: 'spreadsheet' as const,
+                      artifactId: m.sheetArtifact.artifactId,
+                      title: m.sheetArtifact.title ?? '',
+                      snapshot: {} as Record<string, unknown>,
+                      sheetNames: m.sheetArtifact.sheetNames ?? [],
+                      sheetCount: m.sheetArtifact.sheetCount ?? 0,
+                      sessionId: sessionId ?? undefined,
+                    }
+                  : null;
+            if (!target) return;
+            setSidebarOpen(false);
+            // 下一帧再设产物：同一帧里 sidebarOpen 的 state 还没落到 effect 依赖
+            requestAnimationFrame(() => setArtifact(target));
           }}
         >
           在主区域打开

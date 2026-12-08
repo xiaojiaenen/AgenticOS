@@ -21,6 +21,27 @@ const DocumentArtifactPanel = React.lazy(() =>
   })),
 );
 
+/** 预加载 Univer 面板 chunk。
+ *
+ * 编辑器慢的根因是首次点开时才下载 1.7MB SDK + 初始化 canvas（实测约 8 秒）。
+ * 会话里一旦出现文档/表格产物，就趁空闲预取代码，用户真正点开时只剩初始化，
+ * 体感从「8 秒空白」降到「2~3 秒」。
+ */
+export function preloadArtifactPanels(kinds: Array<'document' | 'sheet'>): void {
+  const run = () => {
+    if (kinds.includes('document')) void import('../office/DocumentArtifactPanel');
+    if (kinds.includes('sheet')) void import('../sheet/SpreadsheetArtifactPanel');
+  };
+  const w = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof w.requestIdleCallback === 'function') {
+    w.requestIdleCallback(run, { timeout: 3000 });
+  } else {
+    setTimeout(run, 1200);
+  }
+}
+
 interface ChatArtifactAreaProps {
   artifact: Artifact | null;
   onClose: () => void;
