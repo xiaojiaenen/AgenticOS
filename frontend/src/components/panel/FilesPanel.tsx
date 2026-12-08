@@ -10,6 +10,7 @@
 import * as React from 'react';
 import { ChevronLeft, Download, File as FileIcon, Folder, Loader2, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
+import { getSessionArtifacts } from '../../services/agentService';
 import { useChatStore } from '../../stores/chatStore';
 import { collectOutputTabs } from './tabs';
 import { isDisplayableOutput, type WorkspaceEntry } from '../../lib/workspaceArtifacts';
@@ -69,6 +70,66 @@ export const FilesPanel: React.FC<SessionPanelProps> = ({ sessionId }) => {
       const asWorkspace: WorkspaceEntry = {
         name: entry.name, path: entry.path, type: entry.type, size: entry.size,
       };
+      const ext = (entry.name.split('.').pop() || '').toLowerCase();
+
+      // .docx / .xlsx 若对应该会话的产物，就打开 **Univer 编辑器**（与刷新后
+      // 自动恢复同一路径）。否则走 output 预览：那是服务端把 docx/xlsx 转成
+      // HTML 的只读视图，标题会重复一遍、列表变纯段落，与编辑器表现不一致。
+      if (sessionId && (ext === 'docx' || ext === 'xlsx')) {
+        void getSessionArtifacts(sessionId)
+          .then((resp) => {
+            const doc = resp.document_artifact;
+            const sheet = resp.sheet_artifact;
+            const hitDoc = ext === 'docx' && doc;
+            const hitSheet = ext === 'xlsx' && sheet;
+            if (hitDoc) {
+              openSidebarTab({
+                id: `document:${doc!.artifact_id}`,
+                kind: 'document',
+                title: doc!.title || entry.name,
+                artifact: {
+                  language: 'document',
+                  artifactId: doc!.artifact_id,
+                  title: doc!.title ?? '',
+                  snapshot: doc!.snapshot,
+                  charCount: doc!.char_count ?? 0,
+                  sessionId,
+                },
+              });
+              return;
+            }
+            if (hitSheet) {
+              openSidebarTab({
+                id: `sheet:${sheet!.artifact_id}`,
+                kind: 'sheet',
+                title: sheet!.title || entry.name,
+                artifact: {
+                  language: 'spreadsheet',
+                  artifactId: sheet!.artifact_id,
+                  title: sheet!.title ?? '',
+                  snapshot: sheet!.snapshot,
+                  sheetNames: sheet!.sheet_names ?? [],
+                  sheetCount: sheet!.sheet_count ?? 0,
+                  sessionId,
+                },
+              });
+              return;
+            }
+            // 没有对应产物（用户自己上传的 docx/xlsx）：保持文件预览
+            if (isDisplayableOutput(asWorkspace)) {
+              const tab = collectOutputTabs([asWorkspace], sessionId)[0];
+              if (tab) openSidebarTab(tab);
+            }
+          })
+          .catch(() => {
+            if (isDisplayableOutput(asWorkspace)) {
+              const tab = collectOutputTabs([asWorkspace], sessionId)[0];
+              if (tab) openSidebarTab(tab);
+            }
+          });
+        return;
+      }
+
       if (isDisplayableOutput(asWorkspace)) {
         const tab = collectOutputTabs([asWorkspace], sessionId)[0];
         if (tab) {

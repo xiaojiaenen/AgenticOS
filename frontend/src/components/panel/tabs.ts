@@ -175,11 +175,34 @@ function outputUrl(sessionId: string, entry: WorkspaceEntry): string {
   return `/api/v1/files/workspace/read?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(entry.path)}`;
 }
 
-/** 消息产物 + 工作区产物，去重后按消息产物在前的顺序返回。 */
+/** 消息产物 + 工作区产物，去重后按消息产物在前的顺序返回。
+ *
+ * 关键去重（2026-12-08）：`build_document` / `build_sheet` 会**同时**产出
+ * ①结构化快照（document_artifact / sheet_artifact，喂 Univer 编辑器）
+ * ②outputs/ 下的物理文件（.docx / .xlsx，可下载）。
+ * 两套收集器各自认领一个，直接拼接就会让同一个文档在侧栏出现两条：
+ * 「AgenticOS 介绍」（编辑器）和「AgenticOS 介绍.docx」（只读 HTML 预览，
+ * 标题还会重复一遍）。用户看到的是"我点哪个都不一样"。
+ *
+ * 这里把**已被结构化产物覆盖**的 docx/xlsx 物理文件剔除 —— 编辑器里本来
+ * 就有下载按钮，功能不丢。没有被快照覆盖的（用户自己上传的文件）仍然保留。
+ */
 export function collectTabs(
   messages: Message[],
   sessionId: string,
   outputs: WorkspaceEntry[] = [],
 ): SidebarTab[] {
-  return [...collectMessageTabs(messages, sessionId), ...collectOutputTabs(outputs, sessionId)];
+  const messageTabs = collectMessageTabs(messages, sessionId);
+  const coveredDoc = messageTabs.some((t) => t.kind === 'document');
+  const coveredSheet = messageTabs.some((t) => t.kind === 'sheet');
+  if (!coveredDoc && !coveredSheet) {
+    return [...messageTabs, ...collectOutputTabs(outputs, sessionId)];
+  }
+  const filtered = outputs.filter((entry) => {
+    const ext = (entry.name.split('.').pop() || '').toLowerCase();
+    if (coveredDoc && ext === 'docx') return false;
+    if (coveredSheet && ext === 'xlsx') return false;
+    return true;
+  });
+  return [...messageTabs, ...collectOutputTabs(filtered, sessionId)];
 }

@@ -100,9 +100,20 @@ export const ArtifactsPanel: React.FC<SessionPanelProps> = ({ messages, sessionI
   const openTab = useChatStore((s) => s.openSidebarTab);
   const entries = React.useMemo(() => {
     const base = collect(messages, sessionId);
+    // 已被结构化快照覆盖的 docx/xlsx 物理文件不再单独列一条 ——
+    // build_document/build_sheet 同时产出快照与 outputs/ 文件，两套都显示
+    // 会让同一份文档在产物库里出现两次（一个能编辑、一个只读预览）。
+    const coveredDoc = base.some((e) => e.kind === 'document');
+    const coveredSheet = base.some((e) => e.kind === 'sheet');
+    const outputsForPanel = workspaceOutputs.filter((entry) => {
+      const ext = (entry.name.split('.').pop() || '').toLowerCase();
+      if (coveredDoc && ext === 'docx') return false;
+      if (coveredSheet && ext === 'xlsx') return false;
+      return true;
+    });
     // 工作区文件产物：模型 write_text_file 写出的 html/csv/图片等。
     // 复用 collectOutputTabs 保证与侧栏标签的 id / url / 类型口径一致。
-    const outputTabs = collectOutputTabs(workspaceOutputs, sessionId);
+    const outputTabs = collectOutputTabs(outputsForPanel, sessionId);
     outputTabs.forEach((tab) => {
       const k = tab.outputKind === 'image' ? 'image' : 'file';
       const kind: Entry['kind'] = k;
