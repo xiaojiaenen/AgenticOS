@@ -89,13 +89,15 @@ def save_email_credentials(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Save email credentials. Validates connection before saving."""
-    from app.services.intranet_client import guard_url
+    from app.services.intranet_policy import check_user_supplied_host
 
+    # 邮箱主机是**用户自己配置的服务端点**，不能用「内网爬虫出网白名单」
+    # （INTRANET_ALLOWED_CIDRS）去卡 —— 那套策略默认拒绝一切，连公网邮箱
+    # 都会报「未配置允许网段」。这里只挡元数据地址与内网/保留 IP（防 SSRF）。
     for host_label, host_val in (("IMAP", body.imap_host), ("SMTP", body.smtp_host)):
-        try:
-            guard_url(f"https://{host_val}")
-        except (ValueError, PermissionError) as exc:
-            return {"error": f"{host_label} 服务器地址不被允许: {exc}"}
+        decision = check_user_supplied_host(host_val)
+        if not decision.allowed:
+            return {"error": f"{host_label} 服务器地址不被允许：{decision.reason}"}
 
     # Test IMAP connection
     try:

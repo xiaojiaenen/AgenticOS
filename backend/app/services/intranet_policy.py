@@ -140,6 +140,43 @@ def check_url(
     return PolicyDecision(True, "在允许网段内", str(ips[0]))
 
 
+def check_user_supplied_host(host: str) -> PolicyDecision:
+    """校验**用户自己填写**的服务主机（邮箱 IMAP/SMTP、自定义 webhook 等）。
+
+    与 `check_url` 的区别：
+    - `check_url` 是给「模型可操纵的出网请求」用的白名单门禁（内网爬虫、
+      图片抓取、外部系统调用）—— 默认拒绝一切，必须显式配 CIDR；
+    - 本函数用于**用户配置的服务端点**：用户当然可以填公网邮箱服务器，
+      但仍必须挡住云元数据地址与内网 IP（防 SSRF 打内网）。
+
+    判定：协议无关（只给 host）；拒绝元数据地址；拒绝解析到内网/保留网段。
+    """
+    host = (host or "").strip()
+    if not host:
+        return PolicyDecision(False, "主机地址为空")
+    if host.lower() in _BLOCKED_HOSTS:
+        return PolicyDecision(False, f"禁止访问元数据地址：{host}")
+
+    ips = resolve_host(host)
+    if not ips:
+        return PolicyDecision(False, f"域名无法解析：{host}")
+
+    for ip in ips:
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+        ):
+            return PolicyDecision(
+                False,
+                f"目标 {ip} 指向内网/保留地址，出于安全考虑不允许",
+                str(ip),
+            )
+    return PolicyDecision(True, "公网地址", str(ips[0]))
+
+
 def _looks_like_cidr(value: str) -> bool:
     try:
         ipaddress.ip_network(value, strict=False)
