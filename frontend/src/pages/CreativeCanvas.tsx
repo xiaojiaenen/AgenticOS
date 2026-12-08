@@ -29,7 +29,6 @@ import {
 } from 'lucide-react';
 import { InpaintMaskStage, type MaskTool } from '../components/canvas/InpaintMaskStage';
 import { canvasGenerate, canvasImageBlobUrl, listCanvasArtifacts, type CanvasArtifact } from '../services/canvasService';
-import { useChatStore } from '../stores/chatStore';
 import {
   useCanvasStore,
   type ArtworkData,
@@ -95,11 +94,26 @@ const CreativeCanvasInner: React.FC = () => {
   const [resolution, setResolution] = useState<ResolutionTier>('2K');
   const [quality, setQuality] = useState<QualityTier>('balanced');
   const [batchCount, setBatchCount] = useState<number>(1);
-  // 画布产物落到当前会话工作区；没有会话时生成一个客户端 ID（与 sendMessageStream 一致）
-  const currentSessionId = useChatStore((s) => s.currentSessionId);
-  const canvasSessionIdRef = useRef<string>(
-    currentSessionId || `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-  );
+  // 画布**独立会话**：与聊天会话完全隔离。
+  //
+  // 此前是 `currentSessionId || canvas-xxx` —— 用户在聊天里打开着某个会话
+  // 时切到画布生图，图片会写进那个聊天会话的工作区，于是「打开文档时
+  // 产物里多出一张不相干的画布图片」。画布作品与聊天产物是两类东西，
+  // 不应该互相污染。
+  //
+  // 会话 ID 持久化在 localStorage：刷新/重进画布仍能看到自己的作品集。
+  const CANVAS_SESSION_KEY = 'canvas_session_id';
+  const canvasSessionIdRef = useRef<string>((() => {
+    try {
+      const saved = localStorage.getItem(CANVAS_SESSION_KEY);
+      if (saved) return saved;
+      const fresh = `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      localStorage.setItem(CANVAS_SESSION_KEY, fresh);
+      return fresh;
+    } catch {
+      return `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    }
+  })());
   const [refImages, setRefImages] = useState<{ name: string; url: string; file?: File }[]>([]);
   const createdBlobUrlsRef = useRef<Set<string>>(new Set());
   const trackBlobUrl = useCallback((url: string) => {
