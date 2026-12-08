@@ -21,6 +21,7 @@ import {
   MessageSquareText,
   Palette,
   PanelLeftOpen,
+  Pencil,
   Plug,
   Plus,
   Search,
@@ -46,6 +47,7 @@ import { listSessions, deleteSession as deleteSessionApi, getSessionMessages } f
 import { listIntegrations, getIntegration, connectIntegration, credentialFieldsOf, type IntegrationSystem, type CredentialField } from '../../services/integrationService';
 import { getMyUsage, type MyUsageData } from '../../services/dashboardService';
 import { getEmailStatus, saveEmailCredentials } from '../../services/emailService';
+import { renameSession } from '../../services/agentService';
 import { Input } from '@/components/shadcn/input';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -113,7 +115,9 @@ const PrefetchSessionButton: React.FC<{
   isCurrent: boolean;
   icon: React.ReactNode;
   onClick: () => void;
-}> = ({ sessionId, title, isCurrent, icon, onClick }) => {
+  /** 双击进入重命名（最近会话区没有 hover 按钮，用双击更自然） */
+  onRename?: () => void;
+}> = ({ sessionId, title, isCurrent, icon, onClick, onRename }) => {
   const { elementRef } = useForesight<HTMLButtonElement>({
     name: `session:${sessionId}`,
     callback: () => {
@@ -127,7 +131,12 @@ const PrefetchSessionButton: React.FC<{
       ref={elementRef}
       type="button"
       onClick={onClick}
-      title={title}
+      onDoubleClick={(e) => {
+        if (!onRename) return;
+        e.preventDefault();
+        onRename();
+      }}
+      title={onRename ? `${title}（双击重命名）` : title}
       className={cn(
         'aos-nav-item !items-start !py-2 !text-[12.5px]',
         isCurrent && 'bg-[var(--surface-2)] text-[var(--foreground)] font-semibold',
@@ -363,6 +372,10 @@ export const AppShell: React.FC = () => {
   const [chatSearch, setChatSearch] = useState('');
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
+  // 会话重命名：正在编辑的会话 id + 草稿标题
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
@@ -693,6 +706,35 @@ export const AppShell: React.FC = () => {
     toast.success('已删除对话');
   };
 
+  /** 进入重命名编辑态（阻止冒泡，避免同时触发"选中会话"）。 */
+  const handleStartRename = (id: string, currentTitle: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setRenamingSessionId(id);
+    setRenameDraft(currentTitle);
+  };
+
+  /** 提交重命名：成功后同步内存列表，标题立即生效（无需刷新）。 */
+  const handleCommitRename = async (id: string) => {
+    const title = renameDraft.trim();
+    if (!title || renameSaving) {
+      setRenamingSessionId(null);
+      return;
+    }
+    setRenameSaving(true);
+    try {
+      const res = await renameSession(id, title);
+      setStoreSessions((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, title: res.title ?? title } : s)),
+      );
+      toast.success('已重命名');
+      setRenamingSessionId(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '重命名失败');
+    } finally {
+      setRenameSaving(false);
+    }
+  };
+
   const onSidebarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('input, textarea')) return;
     swipeStartRef.current = { x: e.clientX, y: e.clientY };
@@ -809,6 +851,12 @@ export const AppShell: React.FC = () => {
                         title={session.title || '未命名对话'}
                         isCurrent={isCurrent}
                         onClick={() => handleSelectSession(session.id)}
+                        onRename={() => {
+                          // 最近会话区空间小，双击后滑到完整列表并在那里编辑
+                          setActivePanel('chats');
+                          setRenamingSessionId(session.id);
+                          setRenameDraft(session.title || '新对话');
+                        }}
                         icon={
                           <span className={cn('aos-icon-badge mt-0.5 h-6 w-6 shrink-0 !rounded-lg', toneClass)}>
                             <ModeIcon size={13} />
@@ -925,8 +973,40 @@ export const AppShell: React.FC = () => {
                           >
                             <ModeIcon size={13} />
                           </span>
-                          <span className="truncate">{session.title || '新对话'}</span>
+                          {renamingSessionId === session.id ? (
+                            <input
+                              autoFocus
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onClick={(e) => e.stopPropagation()}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleCommitRename(session.id);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setRenamingSessionId(null);
+                                }
+                              }}
+                              onBlur={() => void handleCommitRename(session.id)}
+                              maxLength={120}
+                              aria-label="会话标题"
+                              className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5 text-[12.5px] text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--ring-halo)]"
+                            />
+                          ) : (
+                            <span className="truncate">{session.title || '新对话'}</span>
+                          )}
                         </span>
+                        <button
+                          type="button"
+                          onClick={(e) => handleStartRename(session.id, session.title || '新对话', e)}
+                          title="重命名"
+                          aria-label="重命名对话"
+                          className="shrink-0 rounded-lg p-1 opacity-0 transition-opacity hover:bg-[var(--surface-3)] group-hover:opacity-100 focus-visible:opacity-100"
+                        >
+                          <Pencil size={13} />
+                        </button>
                         <button
                           type="button"
                           onClick={(e) => handleDeleteSession(session.id, e)}

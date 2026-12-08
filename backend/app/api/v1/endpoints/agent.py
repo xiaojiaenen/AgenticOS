@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.roles import is_admin_like
 from app.api.deps import get_current_user, get_db, require_perm
 from app.core.config import get_settings
-from app.db.models import UserModel
+from app.db.models import AgentSessionModel, UserModel
 from app.schemas.agent import AgentStreamRequest, ApprovalDecisionRequest, PptExportRequest
 from app.services.agent_service import AgentService, get_agent_service
 from app.services.rate_limiter import check_window_quota
@@ -1033,6 +1033,49 @@ async def get_session_version(
         }
 
     raise HTTPException(status_code=400, detail=f"不支持的产物类型: {kind}")
+
+
+@router.patch("/sessions/{session_id}/title", summary="重命名会话标题")
+async def rename_session(
+    session_id: str,
+    payload: dict[str, Any],
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """改会话展示标题（存 metadata.title，与会话列表读取口径一致）。
+
+    只有会话归属者能改；标题做长度与空白校验。这是纯展示字段，
+    不影响消息内容与产物。
+    """
+    raw = payload.get("title")
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="title 必须是字符串")
+    title = raw.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="标题不能为空")
+    if len(title) > 120:
+        raise HTTPException(status_code=400, detail="标题不能超过 120 个字符")
+
+    row = db.get(AgentSessionModel, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    # 归属校验：只能改自己的会话（管理员也不改他人，避免误操作）
+    if row.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="无权修改该会话")
+
+    import json as _json
+
+    try:
+        metadata = _json.loads(row.metadata_json or "{}")
+    except (TypeError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    metadata["title"] = title
+    row.metadata_json = _json.dumps(metadata, ensure_ascii=False)
+    db.commit()
+
+    return {"status": "renamed", "session_id": session_id, "title": title}
 
 
 @router.delete("/sessions/{session_id}", summary="删除指定会话")

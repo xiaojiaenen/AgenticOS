@@ -306,6 +306,22 @@ export async function listSessions(): Promise<AgentSessionListItem[]> {
   }));
 }
 
+/** 重命名会话（只改展示标题，不影响消息与产物）。 */
+export async function renameSession(
+  sessionId: string,
+  title: string,
+): Promise<{ status: string; session_id: string; title: string }> {
+  return apiFetch<{ status: string; session_id: string; title: string }>(
+    `${AGENT_ENDPOINT}/sessions/${encodeURIComponent(sessionId)}/title`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    },
+    '重命名失败',
+  );
+}
+
 export async function deleteSession(sessionId: string): Promise<void> {
   await apiFetch<void>(`${AGENT_ENDPOINT}/sessions/${sessionId}`, { method: 'DELETE' }, '删除会话失败');
 }
