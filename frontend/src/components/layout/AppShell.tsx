@@ -47,6 +47,10 @@ import { listIntegrations, getIntegration, connectIntegration, credentialFieldsO
 import { getMyUsage, type MyUsageData } from '../../services/dashboardService';
 import { getEmailStatus, saveEmailCredentials } from '../../services/emailService';
 import { Input } from '@/components/shadcn/input';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/shadcn/alert-dialog';
 import type { Session } from '../../types';
 
 type SidebarPanel = 'nav' | 'chats' | 'admin';
@@ -59,6 +63,39 @@ interface NavItem {
   badge?: string;
   icon: React.ComponentType<{ size?: number; className?: string }>;
   match: (pathname: string) => boolean;
+}
+
+/** 常见邮箱服务商的 IMAP/SMTP 配置。
+ *
+ * 为什么需要：此前表单默认值是腾讯**企业**邮箱（imap.exmail.qq.com），
+ * 个人 QQ 邮箱用户不改主机就会一直「登录失败」——两套服务的域名不同。
+ * 这里按邮箱后缀自动识别，用户只需填地址和授权码。
+ */
+const EMAIL_PROVIDERS: Array<{
+  match: RegExp;
+  label: string;
+  imap_host: string;
+  imap_port: string;
+  smtp_host: string;
+  smtp_port: string;
+  /** 该服务商是否必须用「授权码」而非登录密码 */
+  needsAppPassword?: boolean;
+}> = [
+  { match: /@qq\.com$/i, label: 'QQ 邮箱', imap_host: 'imap.qq.com', imap_port: '993', smtp_host: 'smtp.qq.com', smtp_port: '465', needsAppPassword: true },
+  { match: /@(foxmail|vip\.qq)\.com$/i, label: 'QQ 邮箱', imap_host: 'imap.qq.com', imap_port: '993', smtp_host: 'smtp.qq.com', smtp_port: '465', needsAppPassword: true },
+  { match: /@exmail\.qq\.com$/i, label: '腾讯企业邮箱', imap_host: 'imap.exmail.qq.com', imap_port: '993', smtp_host: 'smtp.exmail.qq.com', smtp_port: '465' },
+  { match: /@(163|126)\.com$/i, label: '网易邮箱', imap_host: 'imap.163.com', imap_port: '993', smtp_host: 'smtp.163.com', smtp_port: '465', needsAppPassword: true },
+  { match: /@yeah\.net$/i, label: '网易邮箱', imap_host: 'imap.yeah.net', imap_port: '993', smtp_host: 'smtp.yeah.net', smtp_port: '465', needsAppPassword: true },
+  { match: /@(gmail|googlemail)\.com$/i, label: 'Gmail', imap_host: 'imap.gmail.com', imap_port: '993', smtp_host: 'smtp.gmail.com', smtp_port: '465', needsAppPassword: true },
+  { match: /@outlook\.(com|cn)$/i, label: 'Outlook', imap_host: 'outlook.office365.com', imap_port: '993', smtp_host: 'smtp.office365.com', smtp_port: '587' },
+  { match: /@(hotmail|live)\.com$/i, label: 'Outlook', imap_host: 'outlook.office365.com', imap_port: '993', smtp_host: 'smtp.office365.com', smtp_port: '587' },
+  { match: /@(sina|sohu|139|aliyun)\.com$/i, label: '常用邮箱', imap_host: '', imap_port: '993', smtp_host: '', smtp_port: '465' },
+];
+
+function detectEmailProvider(address: string) {
+  const trimmed = address.trim();
+  if (!trimmed.includes('@')) return null;
+  return EMAIL_PROVIDERS.find((p) => p.match.test(trimmed)) ?? null;
 }
 
 const PRIMARY_NAV: NavItem[] = [
@@ -325,6 +362,7 @@ export const AppShell: React.FC = () => {
   const [expandedAdminGroups, setExpandedAdminGroups] = useState<string[]>([]);
   const [chatSearch, setChatSearch] = useState('');
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
@@ -350,10 +388,10 @@ export const AppShell: React.FC = () => {
   const [emailForm, setEmailForm] = useState({
     email_address: '',
     password: '',
-    imap_host: 'imap.exmail.qq.com',
+    imap_host: '',
     imap_port: '993',
     imap_ssl: true,
-    smtp_host: 'smtp.exmail.qq.com',
+    smtp_host: '',
     smtp_port: '465',
     smtp_ssl: true,
   });
@@ -493,7 +531,9 @@ export const AppShell: React.FC = () => {
         smtp_ssl: emailForm.smtp_ssl,
       });
       if (result.error) {
-        toast.error(result.error);
+        // 展示后端透出的真实原因 + 可操作排查步骤（企业邮箱常见：
+        // 未开 IMAP / 需要客户端专用密码 / 登录频繁被限）
+        toast.error(result.hint ? `${result.error}｜${result.hint}` : result.error);
         return;
       }
       toast.success(result.message || '邮箱凭据已保存');
@@ -632,8 +672,15 @@ export const AppShell: React.FC = () => {
     }
   };
 
-  const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
+  const handleDeleteSession = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    setDeletingSessionId(id);
+  };
+
+  const confirmDeleteSession = async () => {
+    const id = deletingSessionId;
+    if (!id) return;
+    setDeletingSessionId(null);
     try {
       await deleteSessionApi(id);
     } catch {
@@ -1427,7 +1474,25 @@ export const AppShell: React.FC = () => {
                           <Input
                             type="email"
                             value={emailForm.email_address}
-                            onChange={(e) => setEmailForm((f) => ({ ...f, email_address: e.target.value }))}
+                            onChange={(e) => {
+                              const address = e.target.value;
+                              setEmailForm((f) => {
+                                // 自动识别服务商并填好主机/端口：用户只填地址和授权码，
+                                // 不必知道 imap.qq.com 与 imap.exmail.qq.com 的区别。
+                                const p = detectEmailProvider(address);
+                                if (!p) return { ...f, email_address: address };
+                                return {
+                                  ...f,
+                                  email_address: address,
+                                  imap_host: p.imap_host || f.imap_host,
+                                  imap_port: p.imap_port,
+                                  smtp_host: p.smtp_host || f.smtp_host,
+                                  smtp_port: p.smtp_port,
+                                  // 587 是 STARTTLS 端口，不能用 SSL 直连
+                                  smtp_ssl: p.smtp_port !== '587',
+                                };
+                              });
+                            }}
                             placeholder="you@example.com"
                             className="!h-9 !text-xs"
                           />
@@ -1438,7 +1503,7 @@ export const AppShell: React.FC = () => {
                             type="password"
                             value={emailForm.password}
                             onChange={(e) => setEmailForm((f) => ({ ...f, password: e.target.value }))}
-                            placeholder="邮箱密码或应用专用密码"
+                            placeholder="QQ/163 等需填「授权码」，不是登录密码"
                             className="!h-9 !text-xs"
                           />
                         </label>
@@ -1498,7 +1563,7 @@ export const AppShell: React.FC = () => {
                       <p className="text-[11px] text-[var(--muted-foreground)]">
                         {emailStatusLoading
                           ? '正在读取已保存的配置…'
-                          : '密码仅用于本次连接校验并加密存储；保存后会立即测试 IMAP / SMTP 连通性。'}
+                          : 'QQ / 163 / Gmail 等个人邮箱需用「授权码」而非登录密码（在邮箱网页版设置里生成）；主机地址按邮箱后缀自动识别。'}
                       </p>
                       <div className="flex justify-end gap-2">
                         <button

@@ -23,10 +23,12 @@ router = APIRouter(prefix="/email", tags=["email"])
 class EmailCredentialsRequest(BaseModel):
     email_address: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=1, max_length=255)
-    imap_host: str = Field(default="imap.exmail.qq.com", max_length=255)
+    # 默认留空：个人邮箱与企业邮箱域名不同（imap.qq.com vs imap.exmail.qq.com），
+    # 写死任何一个都会让另一类用户"登录失败"。前端按邮箱后缀自动填。
+    imap_host: str = Field(default="", max_length=255)
     imap_port: int = Field(default=993, ge=1, le=65535)
     imap_ssl: bool = True
-    smtp_host: str = Field(default="smtp.exmail.qq.com", max_length=255)
+    smtp_host: str = Field(default="", max_length=255)
     smtp_port: int = Field(default=465, ge=1, le=65535)
     smtp_ssl: bool = True
 
@@ -60,6 +62,27 @@ def get_email_status(current_user: UserModel = Depends(get_current_user)):
         db.close()
 
 
+def _imap_auth_hint(detail: str) -> str:
+    """把服务端英文/中文报错翻译成可操作的排查步骤。"""
+    low = detail.lower()
+    if "not open" in low or "not enabled" in low or "服务未开启" in detail:
+        return "邮箱未开启 IMAP 服务：请到邮箱网页版「设置 → 客户端/协议」里开启 IMAP。"
+    if "frequency" in low or "频繁" in detail:
+        return "登录过于频繁被临时限制：等 10–15 分钟再试，不要连续重试。"
+    if "abnormal" in low or "异常" in detail:
+        return "账号状态异常：请先在网页版登录确认账号正常，或联系邮箱管理员。"
+    if "password" in low or "密码" in detail:
+        return "密码错误：企业邮箱通常需要用「客户端专用密码/授权码」，不是网页登录密码。"
+    return "请核对：① 是否开启了 IMAP 服务；② 是否使用客户端专用密码；③ 账号是否被限制。"
+
+
+def _smtp_auth_hint(detail: str) -> str:
+    low = (detail or "").lower()
+    if "password" in low or "认证" in (detail or ""):
+        return "SMTP 认证失败：确认使用客户端专用密码，且 SMTP 服务已开启。"
+    return "请确认 SMTP 服务已开启，并使用客户端专用密码。"
+
+
 @router.post("/credentials")
 def save_email_credentials(
     body: EmailCredentialsRequest,
@@ -82,12 +105,17 @@ def save_email_credentials(
             imap = imaplib.IMAP4(body.imap_host, body.imap_port, timeout=15)
         imap.login(body.email_address, body.password)
         imap.logout()
-    except imaplib.IMAP4.error:
-        return {"error": "IMAP 登录失败，请检查邮箱地址和密码"}
+    except imaplib.IMAP4.error as exc:
+        # 服务端的原始原因必须透出：腾讯/网易等企业邮箱的报错会明确区分
+        # 「密码错误 / 未开启 IMAP 服务 / 账号异常 / 登录过于频繁」，
+        # 统一显示「请检查邮箱地址和密码」会让用户反复试密码却找不到真因。
+        detail = str(exc).strip() or "认证被拒绝"
+        hint = _imap_auth_hint(detail)
+        return {"error": f"IMAP 登录失败：{detail}", "hint": hint}
     except socket.timeout:
         return {"error": "IMAP 连接超时（15秒），请检查服务器地址和端口"}
-    except Exception:
-        return {"error": "IMAP 连接失败，请检查服务器地址、端口和网络设置"}
+    except Exception as exc:
+        return {"error": f"IMAP 连接失败：{type(exc).__name__}: {exc}"}
 
     # Test SMTP connection
     try:
@@ -97,12 +125,14 @@ def save_email_credentials(
             smtp = smtplib.SMTP(body.smtp_host, body.smtp_port, timeout=15)
         smtp.login(body.email_address, body.password)
         smtp.quit()
-    except smtplib.SMTPAuthenticationError:
-        return {"error": "SMTP 登录失败，请检查邮箱地址和密码"}
+    except smtplib.SMTPAuthenticationError as exc:
+        raw = exc.smtp_error
+        detail = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or exc)
+        return {"error": f"SMTP 登录失败：{detail.strip()}", "hint": _smtp_auth_hint(detail)}
     except socket.timeout:
         return {"error": "SMTP 连接超时（15秒），请检查服务器地址和端口"}
-    except Exception:
-        return {"error": "SMTP 连接失败，请检查服务器地址、端口和网络设置"}
+    except Exception as exc:
+        return {"error": f"SMTP 连接失败：{type(exc).__name__}: {exc}"}
 
     # Save to DB
     db = create_db_session()

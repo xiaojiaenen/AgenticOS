@@ -25,8 +25,8 @@ export async function getEmailStatus(): Promise<EmailStatus> {
   return apiFetch<EmailStatus>(`${ENDPOINT}/credentials/status`, {}, '邮箱配置状态加载失败');
 }
 
-export async function saveEmailCredentials(payload: EmailCredentialsPayload): Promise<{ success: boolean; message?: string; error?: string }> {
-  return apiFetch<{ success: boolean; message?: string; error?: string }>(
+export async function saveEmailCredentials(payload: EmailCredentialsPayload): Promise<{ success: boolean; message?: string; error?: string; hint?: string }> {
+  return apiFetch<{ success: boolean; message?: string; error?: string; hint?: string }>(
     `${ENDPOINT}/credentials`,
     {
       method: "POST",
