@@ -49,6 +49,7 @@ INTEGRATION_CATEGORIES: list[dict[str, str]] = [
     {"key": "integration",    "label": "数据集成",  "icon": "🔄"},
     {"key": "governance",     "label": "数据治理",  "icon": "🔍"},
     {"key": "bi",             "label": "BI 监控",   "icon": "📊"},
+    {"key": "public_data",    "label": "公开数据",  "icon": "🌤️"},
     {"key": "other",          "label": "其他",      "icon": "📦"},
 ]
 
@@ -431,10 +432,20 @@ class ExternalSystemService:
         headers = _serialize_headers(system.headers_json)
         start = time.monotonic()
 
-        # SSRF：所有出网请求先过统一策略；不跟随重定向（逐跳校验由策略负责）。
-        from app.services.intranet_client import guard_url
+        # SSRF：所有出网请求先过策略；不跟随重定向（逐跳校验由策略负责）。
+        #
+        # 用 check_user_supplied_host 而不是 guard_url：guard_url 是内网爬虫的
+        # 「出网白名单」门禁（INTRANET_ALLOWED_CIDRS 未配置时拒绝一切），套在
+        # 管理员配置的集成地址上会把公网 API（天气/汇率/GitHub…）全挡掉，
+        # 报「未配置允许网段」。这里放行公网、仍拦截元数据地址与内网/保留 IP。
+        from urllib.parse import urlparse
 
-        guard_url(url)
+        from app.services.intranet_policy import check_user_supplied_host
+
+        host = urlparse(url).hostname or ""
+        decision = check_user_supplied_host(host)
+        if not decision.allowed:
+            raise PermissionError(f"该地址不在允许访问范围内：{decision.reason}")
 
         try:
             async with httpx.AsyncClient(timeout=api.timeout_seconds, follow_redirects=False) as client:

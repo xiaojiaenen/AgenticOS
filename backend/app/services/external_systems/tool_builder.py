@@ -257,10 +257,20 @@ def _build_system_tool_handler(
                 )
                 # SSRF：逐跳校验每个 HA 地址（含用户占位符解析后的 path），
                 # 不跟随重定向；被策略拒绝的地址按不可达处理，继续下一个 HA。
-                from app.services.intranet_client import guard_url
+                #
+                # 用 check_user_supplied_host 而非 guard_url：后者是内网爬虫的
+                # 「出网白名单」门禁，INTRANET_ALLOWED_CIDRS 未配置时拒绝一切，
+                # 会把管理员配置的公网集成（天气/汇率/GitHub…）全挡掉。
+                # 这里放行公网、仍拦截云元数据地址与内网/保留 IP。
+                from urllib.parse import urlparse
+
+                from app.services.intranet_policy import check_user_supplied_host
 
                 try:
-                    guard_url(url)
+                    _host = urlparse(url).hostname or ""
+                    _decision = check_user_supplied_host(_host)
+                    if not _decision.allowed:
+                        raise PermissionError(f"该地址不在允许访问范围内：{_decision.reason}")
                 except PermissionError as exc:
                     logger.warning("API call blocked by egress policy: %s", exc)
                     last_error = str(exc)

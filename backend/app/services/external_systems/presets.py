@@ -1254,6 +1254,88 @@ def seed_preset_external_systems() -> None:
                  "description": "获取辅助服务列表"},
             ],
         },
+        {
+            "name": "天气查询（Open-Meteo）",
+            "description": "免费公开天气 API，无需鉴权。支持全球城市当前天气与未来 7 天预报，"
+                           "适合演示工具调用与数据整理。",
+            "category": "public_data",
+            "base_url": "https://api.open-meteo.com",
+            "auth_type": "none",
+            "credential_template": {"fields": []},
+            "apis": [
+                {
+                    "name": "get_current_weather",
+                    "display_name": "查询当前天气",
+                    "method": "GET",
+                    "path": "/v1/forecast",
+                    "description": "按经纬度查当前气温、湿度、风速、天气代码。"
+                                   "示例：latitude=39.9042&longitude=116.4074（北京）",
+                    "params": [
+                        {"name": "latitude", "param_type": "query", "data_type": "number", "required": True, "description": "纬度"},
+                        {"name": "longitude", "param_type": "query", "data_type": "number", "required": True, "description": "经度"},
+                        {"name": "current", "param_type": "query", "data_type": "string", "required": False, "default_value": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code", "description": "要返回的当前字段，逗号分隔"},
+                        {"name": "timezone", "param_type": "query", "data_type": "string", "required": False, "default_value": "Asia/Shanghai", "description": "时区"},
+                    ],
+                },
+                {
+                    "name": "get_weather_forecast",
+                    "display_name": "查询未来天气",
+                    "method": "GET",
+                    "path": "/v1/forecast",
+                    "description": "按经纬度查未来若干天的最高/最低气温与降水概率。"
+                                   "示例：latitude=31.2304&longitude=121.4737（上海）",
+                    "params": [
+                        {"name": "latitude", "param_type": "query", "data_type": "number", "required": True, "description": "纬度"},
+                        {"name": "longitude", "param_type": "query", "data_type": "number", "required": True, "description": "经度"},
+                        {"name": "daily", "param_type": "query", "data_type": "string", "required": False, "default_value": "temperature_2m_max,temperature_2m_min,precipitation_probability_max", "description": "每日字段，逗号分隔"},
+                        {"name": "forecast_days", "param_type": "query", "data_type": "integer", "required": False, "default_value": "7", "description": "预报天数 1-16"},
+                        {"name": "timezone", "param_type": "query", "data_type": "string", "required": False, "default_value": "Asia/Shanghai", "description": "时区"},
+                    ],
+                },
+            ],
+        },
+        {
+            "name": "汇率查询（Frankfurter）",
+            "description": "免费公开汇率 API，无需鉴权，数据来自欧洲央行。支持实时汇率、历史汇率与币种列表。"
+                           "（旧域名 api.frankfurter.app 已 301 到 api.frankfurter.dev/v1，参数改用 base/symbols）",
+            "category": "public_data",
+            "base_url": "https://api.frankfurter.dev",
+            "auth_type": "none",
+            "credential_template": {"fields": []},
+            "apis": [
+                {
+                    "name": "get_latest_rates",
+                    "display_name": "查询最新汇率",
+                    "method": "GET",
+                    "path": "/v1/latest",
+                    "description": "查基础币种对目标币种的最新汇率。示例：base=USD&symbols=CNY",
+                    "params": [
+                        {"name": "base", "param_type": "query", "data_type": "string", "required": False, "default_value": "USD", "description": "基础币种，如 USD / CNY / EUR"},
+                        {"name": "symbols", "param_type": "query", "data_type": "string", "required": False, "description": "目标币种，逗号分隔多个，如 CNY,JPY"},
+                    ],
+                },
+                {
+                    "name": "get_historical_rates",
+                    "display_name": "查询历史汇率",
+                    "method": "GET",
+                    "path": "/v1/{date}",
+                    "description": "查指定日期的汇率。示例：date=2026-01-15&base=USD&symbols=CNY",
+                    "params": [
+                        {"name": "date", "param_type": "path", "data_type": "string", "required": True, "description": "日期 YYYY-MM-DD"},
+                        {"name": "base", "param_type": "query", "data_type": "string", "required": False, "default_value": "USD", "description": "基础币种"},
+                        {"name": "symbols", "param_type": "query", "data_type": "string", "required": False, "description": "目标币种，逗号分隔"},
+                    ],
+                },
+                {
+                    "name": "list_currencies",
+                    "display_name": "列出支持的币种",
+                    "method": "GET",
+                    "path": "/v1/currencies",
+                    "description": "列出全部支持的币种代码与名称",
+                    "params": [],
+                },
+            ],
+        },
     ]
 
     from app.db.models import UserModel
