@@ -87,9 +87,23 @@ export async function inlineHtmlResources(
       } else if (job.kind === 'js' && res.text != null) {
         // 同理防 </script> 提前闭合
         const safe = res.text.replace(/<\/script/gi, '<\\/script');
+        // **必须保留原 script 的 type / defer / async 等属性**。
+        //
+        // 踩过的坑（2026-12-08）：原文件是
+        //   <script src="js/app.js" defer></script>
+        // 内联时只写了裸 <script>，defer 丢失 → 脚本在 DOM 就绪前同步执行 →
+        // 脚本开头的 `var el = { logo: $('#logo'), ... }` 全部拿到 null →
+        // 首屏报 "c.getContext is not a function"，logo canvas 永远空白。
+        // 原标签上的属性（尤其 defer）是页面正确初始化的一部分，不能丢。
+        const openTag = job.full.match(/<script\b[^>]*>/i)?.[0] ?? '<script>';
+        const attrs = openTag
+          .replace(/^<script/i, '')
+          .replace(/>$/, '')
+          .replace(/\bsrc\s*=\s*["'][^"']*["']/i, '')
+          .trim();
         result = result.replace(
           job.full,
-          `<script data-inline-src="${relPath}">\n${safe}\n</script>`,
+          `<script${attrs ? ` ${attrs}` : ''} data-inline-src="${relPath}">\n${safe}\n</script>`,
         );
       } else if (job.kind === 'img' && res.blob != null) {
         const dataUrl = await blobToDataUrl(res.blob, relPath);
