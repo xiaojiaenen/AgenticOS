@@ -543,82 +543,6 @@ _OUTPUT_MEDIA_TYPES = {
 }
 
 
-@router.get("/sessions/{session_id}/outputs/{filename}", summary="读取会话工作区里的产物文件")
-async def get_session_output_image(
-    session_id: str,
-    filename: str,
-    current_user: UserModel = Depends(require_perm("artifact:download")),
-    agent_service: AgentService = Depends(get_agent_service),
-):
-    """读取落在会话工作区 ``outputs/`` 的产物文件。
-
-    工作区不在任何 StaticFiles 挂载下（不能公开读），所以走带鉴权的端点：
-    先校验会话归属，再把文件名限制为白名单扩展名，避免路径穿越。
-    图片内联返回供聊天流里的 ``<img>`` 使用；csv/xlsx/json 等以附件下载。
-    """
-    from fastapi.responses import FileResponse
-    from app.core.data_path import workspace_dir
-
-    try:
-        await agent_service.ensure_session_access(
-            AgentStreamRequest(message="load_output_file", session_id=session_id), current_user
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-
-    if not _IMAGE_OUTPUT_RE.match(filename or ""):
-        raise HTTPException(status_code=400, detail="非法文件名")
-
-    ws_root = workspace_dir(current_user.id, session_id).resolve()
-    out_dir = (ws_root / "outputs").resolve()
-    # 产物既可能落在 outputs/（生图 / pandas 导出），也可能直接写在会话工作区
-    # 根目录（模型用 write_text_file("index.html") 写网页）。两处都找，
-    # 且都做 resolve/relative_to 校验，防止 ../ 逃逸出工作区。
-    candidate = (out_dir / filename).resolve()
-    try:
-        candidate.relative_to(out_dir)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="非法文件名") from None
-    if not candidate.is_file():
-        root_candidate = (ws_root / filename).resolve()
-        try:
-            root_candidate.relative_to(ws_root)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="非法文件名") from None
-        if not root_candidate.is_file():
-            raise HTTPException(status_code=404, detail="文件不存在")
-        candidate = root_candidate
-
-    import mimetypes
-
-    ext = candidate.suffix.lower().lstrip(".")
-    media_type, _ = mimetypes.guess_type(str(candidate))
-    media_type = _OUTPUT_MEDIA_TYPES.get(ext, media_type or "application/octet-stream")
-    # 图片内联展示，其余以附件下载。中文文件名不能直接塞进 Content-Disposition
-    # （HTTP 头是 latin-1）——用 RFC 5987 filename*=UTF-8'' 并提供 ASCII 回退名。
-    disposition = "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else _attachment_disposition(filename)
-    if disposition != "inline":
-        headers = {
-            "Cache-Control": "private, max-age=300",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": disposition,
-        }
-    else:
-        headers = {
-            "Cache-Control": "private, max-age=300",
-            "X-Content-Type-Options": "nosniff",
-        }
-    return FileResponse(
-        candidate,
-        media_type=media_type,
-        headers={
-            "Cache-Control": "private, max-age=300",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": disposition,
-        },
-    )
-
-
 @router.get(
     "/sessions/{session_id}/outputs/{filename}/preview",
     summary="产物在线预览页（xlsx/docx/csv/md/txt）",
@@ -679,6 +603,99 @@ async def preview_session_output(
 </style></head>
 <body><main class="wrap">{body}</main></body></html>"""
     return HTMLResponse(page)
+
+
+@router.get("/sessions/{session_id}/outputs/{filename:path}", summary="读取会话工作区里的产物文件")
+async def get_session_output_image(
+    session_id: str,
+    filename: str,
+    current_user: UserModel = Depends(require_perm("artifact:download")),
+    agent_service: AgentService = Depends(get_agent_service),
+):
+    """读取落在会话工作区 ``outputs/`` 的产物文件。
+
+    工作区不在任何 StaticFiles 挂载下（不能公开读），所以走带鉴权的端点：
+    先校验会话归属，再把文件名限制为白名单扩展名，避免路径穿越。
+    图片内联返回供聊天流里的 ``<img>`` 使用；csv/xlsx/json 等以附件下载。
+    """
+    from fastapi.responses import FileResponse
+    from app.core.data_path import workspace_dir
+
+    try:
+        await agent_service.ensure_session_access(
+            AgentStreamRequest(message="load_output_file", session_id=session_id), current_user
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    # 允许子目录路径（css/style.css、js/app.js）。
+    #
+    # 为什么（2026-12-08）：模型产出的网站常写成多文件结构
+    # （index.html + css/style.css + js/app.js）。此前只接受**裸文件名**，
+    # 前端把 "css/style.css" 截成 "style.css" 去请求 → 404 → 预览里
+    # 样式/脚本全丢，而用户下载整个目录后本地打开完全正常。
+    #
+    # 安全：逐段校验扩展名白名单 + resolve/relative_to 双重越界检查，
+    # 不允许 .. / 绝对路径 / 隐藏文件。
+    raw = (filename or "").replace("\\", "/").strip("/")
+    if not raw or ".." in raw.split("/") or any(p.startswith(".") for p in raw.split("/")):
+        raise HTTPException(status_code=400, detail="非法文件名")
+    if not _IMAGE_OUTPUT_RE.match(raw.rsplit("/", 1)[-1]):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    ws_root = workspace_dir(current_user.id, session_id).resolve()
+    out_dir = (ws_root / "outputs").resolve()
+
+    def _resolve_inside(base, rel):
+        """把 rel 解析到 base 内，越界返回 None。"""
+        try:
+            cand = (base / rel).resolve()
+            cand.relative_to(base)
+        except (ValueError, OSError):
+            return None
+        return cand
+
+    # 产物既可能落在 outputs/（生图 / pandas 导出），也可能直接写在会话工作区
+    # 根目录（模型用 write_text_file("index.html") 写网页）。两处都找。
+    candidate = _resolve_inside(out_dir, raw)
+    if candidate is None:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    if not candidate.is_file():
+        root_candidate = _resolve_inside(ws_root, raw)
+        if root_candidate is None:
+            raise HTTPException(status_code=400, detail="非法文件名")
+        if not root_candidate.is_file():
+            raise HTTPException(status_code=404, detail="文件不存在")
+        candidate = root_candidate
+
+    import mimetypes
+
+    ext = candidate.suffix.lower().lstrip(".")
+    media_type, _ = mimetypes.guess_type(str(candidate))
+    media_type = _OUTPUT_MEDIA_TYPES.get(ext, media_type or "application/octet-stream")
+    # 图片内联展示，其余以附件下载。中文文件名不能直接塞进 Content-Disposition
+    # （HTTP 头是 latin-1）——用 RFC 5987 filename*=UTF-8'' 并提供 ASCII 回退名。
+    disposition = "inline" if ext in _INLINE_OUTPUT_EXTENSIONS else _attachment_disposition(filename)
+    if disposition != "inline":
+        headers = {
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": disposition,
+        }
+    else:
+        headers = {
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        }
+    return FileResponse(
+        candidate,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": disposition,
+        },
+    )
 
 
 @router.get(

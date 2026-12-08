@@ -443,7 +443,10 @@ const OutputTabBody: React.FC<{ tab: SidebarTab; sessionId: string | null }> = (
         // 在父页面用带鉴权端点抓回并内联，预览才能完整呈现。
         if (kind === 'html' && sessionId && hasRelativeResourceRefs(html)) {
           html = await inlineHtmlResources(html, async (filename) => {
-            const resourceUrl = `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/outputs/${encodeURIComponent(filename)}`;
+            // 逐段编码，**不能**整串 encodeURIComponent：css/style.css 会被
+            // 编成 css%2Fstyle.css，FastAPI 的 {filename} 路径参数不匹配 → 404。
+            const encodedPath = filename.split('/').map(encodeURIComponent).join('/');
+            const resourceUrl = `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/outputs/${encodedPath}`;
             const isImage = /\.(png|jpe?g|gif|webp|svg)$/i.test(filename);
             if (isImage) {
               return { blob: await apiFetch<Blob>(resourceUrl, { responseType: 'blob' }, '加载资源失败') };

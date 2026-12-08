@@ -59,9 +59,13 @@ export async function inlineHtmlResources(
 ): Promise<string> {
   const cssRefs = [...html.matchAll(/<link\b[^>]*\brel=["']?stylesheet["']?[^>]*\bhref=["']([^"']+)["'][^>]*>/gi)];
   const imgRefs = [...html.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)];
-  const jobs: Array<{ full: string; href: string; kind: 'css' | 'img' }> = [];
+  // <script src> 必须一起内联：模型产出的工具网站把逻辑全放在 js/app.js，
+  // 不内联的话预览里按钮全无反应（HTML/CSS 在、交互全丢）。
+  const scriptRefs = [...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi)];
+  const jobs: Array<{ full: string; href: string; kind: 'css' | 'img' | 'js' }> = [];
   for (const m of cssRefs) jobs.push({ full: m[0], href: m[1], kind: 'css' });
   for (const m of imgRefs) jobs.push({ full: m[0], href: m[1], kind: 'img' });
+  for (const m of scriptRefs) jobs.push({ full: m[0], href: m[1], kind: 'js' });
   if (jobs.length === 0) return html;
 
   let result = html;
@@ -69,16 +73,26 @@ export async function inlineHtmlResources(
   for (const job of jobs) {
     if (count >= MAX_RESOURCES) break;
     if (!isInlineableRelative(job.href)) continue;
-    const filename = job.href.split('/').pop() ?? job.href;
+    // 保留**完整相对路径**（css/style.css），不能只取 basename：
+    // 后端按工作区内的相对路径读文件，截断后请求 style.css → 404 →
+    // 预览丢样式。用户下载整个目录本地打开是正常的，就是这个原因。
+    const relPath = job.href.replace(/^\.\//, '');
     count += 1;
     try {
-      const res = await fetchResource(filename);
+      const res = await fetchResource(relPath);
       if (job.kind === 'css' && res.text != null) {
         // 防止资源内容里出现 </style> 提前闭合（模型生成内容不可信）
         const safe = res.text.replace(/<\/style/gi, '<\\/style');
-        result = result.replace(job.full, `<style data-inline-src="${filename}">\n${safe}\n</style>`);
+        result = result.replace(job.full, `<style data-inline-src="${relPath}">\n${safe}\n</style>`);
+      } else if (job.kind === 'js' && res.text != null) {
+        // 同理防 </script> 提前闭合
+        const safe = res.text.replace(/<\/script/gi, '<\\/script');
+        result = result.replace(
+          job.full,
+          `<script data-inline-src="${relPath}">\n${safe}\n</script>`,
+        );
       } else if (job.kind === 'img' && res.blob != null) {
-        const dataUrl = await blobToDataUrl(res.blob, filename);
+        const dataUrl = await blobToDataUrl(res.blob, relPath);
         result = result.replace(job.full, job.full.replace(job.href, dataUrl));
       }
     } catch {
@@ -93,17 +107,25 @@ export async function inlineHtmlResources(
  * 只做字符串检测，不解析 DOM。
  */
 export function hasRelativeResourceRefs(html: string): boolean {
-  return /<link\b[^>]*\brel=["']?stylesheet["']?/i.test(html) || /<img\b[^>]*\bsrc=["']/i.test(html);
+  return (
+    /<link\b[^>]*\brel=["']?stylesheet["']?/i.test(html) ||
+    /<img\b[^>]*\bsrc=["']/i.test(html) ||
+    // script 也要算：只有 js/app.js 的页面不内联就是"点了没反应"
+    /<script\b[^>]*\bsrc=["']/i.test(html)
+  );
 }
 
 /** 供 UI 展示：html 引用了哪些同目录资源文件名（去重）。 */
 export function referencedResourceNames(html: string): string[] {
   const names = new Set<string>();
   for (const m of html.matchAll(/<link\b[^>]*\brel=["']?stylesheet["']?[^>]*\bhref=["']([^"']+)["'][^>]*>/gi)) {
-    if (isInlineableRelative(m[1])) names.add(m[1].split('/').pop() ?? m[1]);
+    if (isInlineableRelative(m[1])) names.add(m[1].replace(/^\.\//, ''));
   }
   for (const m of html.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
-    if (isInlineableRelative(m[1])) names.add(m[1].split('/').pop() ?? m[1]);
+    if (isInlineableRelative(m[1])) names.add(m[1].replace(/^\.\//, ''));
+  }
+  for (const m of html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
+    if (isInlineableRelative(m[1])) names.add(m[1].replace(/^\.\//, ''));
   }
   return [...names];
 }
