@@ -55,25 +55,45 @@ const TOOL_STATUS_META: Record<ToolCall['status'], { label: string; className: s
  * 内部按发生顺序分段展示——既保留时序，又避免一堆碎折叠条。
  */
 const ReasoningGroup: React.FC<{ segments: string[]; isStreaming?: boolean }> = ({ segments, isStreaming }) => {
-  const ref = React.useRef<HTMLDetailsElement>(null);
-  // 流式期间强制展开且剥夺折叠权：思考段落还在增长，折叠会让视口反复跳动；
-  // 结束后收起成一行。这里用 ref 显式同步 open —— React 对 open={undefined}
-  // 不会移除 DOM 上已有的 open 属性（受控属性 true→undefined 时不清理），
-  // 单靠 prop 会让 details 在流式结束后一直保持展开。effect 只在 isStreaming
-  // 真正变化时写入，思考段落增长等其它重渲染不碰 open，保留用户手动展开意图。
-  React.useLayoutEffect(() => {
-    if (ref.current) ref.current.open = Boolean(isStreaming);
-  }, [isStreaming]);
+  // 折叠状态用**受控 state**，不用 <details open>。
+  //
+  // 为什么重写（2026-12-08）：原实现是
+  //   useLayoutEffect(() => { ref.current.open = Boolean(isStreaming) }, [isStreaming])
+  // 看起来对，实际有两个坑：
+  //
+  // ① 时序：新会话发送时 setSessions（建 assistant 消息）与
+  //    setLoadingSessionId 在同一批提交里。第一个 render 里 isLoading 还是
+  //    上一帧的 false → streamingMessageId=null → isStreaming=false →
+  //    layoutEffect 把 open 写成 false。此后 isStreaming 变 true 时 effect
+  //    虽会重跑，但实测 open 一直停在折叠态（浏览器对 open 属性的
+  //    属性/特性同步在部分路径下不触发重排），内容 DOM 存在、高度为 0，
+  //    用户看到的就是"思考一直不显示、等结束才整段冒出来"。
+  // ② 语义：`open={undefined}` 不会移除 DOM 上已有的 open 属性（受控属性
+  //    true→undefined 时 React 不清理），必须靠 ref 手动写，脆。
+  //
+  // 现在：流式期间 forced open（且禁止用户折叠，避免视口反复跳动）；
+  // 流式结束后默认收起，但用户手动展开的意图保留（userToggled）。
+  const [userOpen, setUserOpen] = React.useState(false);
+  const [userToggled, setUserToggled] = React.useState(false);
+  const open = isStreaming ? true : userToggled ? userOpen : false;
 
   return (
-    <details
-      ref={ref}
+    <div
       className={cn(
-        'group my-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/50 px-3 py-2 text-[var(--muted-foreground)] transition-colors [&_summary::-webkit-details-marker]:hidden',
-        isStreaming ? '[&_summary]:cursor-default' : 'hover:bg-[var(--surface-2)]',
+        'group my-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/50 px-3 py-2 text-[var(--muted-foreground)] transition-colors',
+        isStreaming ? '[&>button]:cursor-default' : 'hover:bg-[var(--surface-2)]',
       )}
     >
-      <summary className="flex cursor-pointer select-none items-center gap-2 text-xs font-medium tracking-normal">
+      <button
+        type="button"
+        onClick={() => {
+          if (isStreaming) return; // 流式中禁止折叠
+          setUserToggled(true);
+          setUserOpen((v) => !v);
+        }}
+        aria-expanded={open}
+        className="flex w-full cursor-pointer select-none items-center gap-2 bg-transparent p-0 text-left text-xs font-medium tracking-normal"
+      >
         <span className="flex h-4 w-4 items-center justify-center rounded-full border border-[var(--border-medium)] bg-[var(--surface-1)]">
           <BrainCircuit size={11} />
         </span>
@@ -89,10 +109,16 @@ const ReasoningGroup: React.FC<{ segments: string[]; isStreaming?: boolean }> = 
             ))}
           </span>
         ) : (
-          <ChevronDownIcon size={12} className="ml-auto shrink-0 transition-transform duration-200 group-open:-rotate-180" />
+          <ChevronDownIcon
+            size={12}
+            className={cn('ml-auto shrink-0 transition-transform duration-200', open && 'rotate-180')}
+          />
         )}
-      </summary>
-      <div className="reasoning-body grid grid-rows-[1fr] transition-[grid-template-rows] duration-200 ease-[cubic-bezier(.19,1,.22,1)]">
+      </button>
+      <div
+        className="reasoning-body grid transition-[grid-template-rows] duration-200 ease-[cubic-bezier(.19,1,.22,1)]"
+        style={{ gridTemplateRows: open ? '1fr' : '0fr' }}
+      >
         <div className="overflow-hidden">
           <div className="mt-2 space-y-2 border-t border-[var(--border-subtle)] pt-2">
             {segments.map((text, index) => (
@@ -103,7 +129,7 @@ const ReasoningGroup: React.FC<{ segments: string[]; isStreaming?: boolean }> = 
           </div>
         </div>
       </div>
-    </details>
+    </div>
   );
 };
 

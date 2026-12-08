@@ -4,6 +4,7 @@ import { ChatMessage } from './ChatMessage';
 import { ChatSuggestions } from './ChatSuggestions';
 import { Artifact, Message } from '../../types';
 import { useIsAdmin } from '../../hooks/usePermission';
+import { useChatStore } from '../../stores/chatStore';
 
 // 超过该阈值的消息列表启用 react-virtuoso 虚拟化：长会话逐条渲染
 // ReactMarkdown 成本高；短列表走原路径，避免虚拟化带来的行为差异
@@ -96,13 +97,45 @@ export const MessagesList = React.memo<MessagesListProps>(({
     return messages.map((message) => sanitizeForNonAdmin(message));
   }, [messages, isAdmin]);
 
+  // ⚠️ 所有 hook 必须在这行 early return **之前**调用（Rules of Hooks）。
+  // 曾经把这两个 useChatStore 放在 return 之后：空会话首次进入时走
+  // early return（hook 数量少），一旦消息到达走了完整分支（hook 数量多），
+  // React 直接抛 Minified React error #310（Rendered more hooks than
+  // during the previous render），整块对话区被 ErrorBoundary 兜住 →
+  // 用户看到"接口有数据、界面全空"。
+  const activeStreamIds = useChatStore((s) => s.activeStreamIds);
+  // runStatus 也是 zustand 同步 set，且 setRunStatus({phase:'thinking'}) 与
+  // setSessions（建 assistant 消息）在同一个 queueMicrotask 里连续执行 ——
+  // 比 activeStreamIds（要等后端 session 事件回来才 add）更早生效。
+  const runPhase = useChatStore((s) => s.runStatus.phase);
+
   if (!currentSession || !messages) {
     return <ChatSuggestions onSelect={onSuggestionClick} />;
   }
 
   const lastMessage = messages[messages.length - 1];
-  const showTyping = isLoading && !(lastMessage?.role === 'model');
-  const streamingMessageId = isLoading && lastMessage?.role === 'model' ? lastMessage.id : null;
+  // 「是否还在流」用 store 的 activeStreamIds 兜底，不只看 isLoading。
+  //
+  // 为什么（2026-12-08）：isLoading 是 useChatStream 里的 React state，
+  // 新会话发送时 setSessions（建 assistant 消息）与 setLoadingSessionId
+  // 在同一批提交，但 isLoading 的**闭包值**要到下一次 render 才更新。
+  // 于是「assistant 消息已存在」的那个 render 里 isLoading 仍是 false →
+  // streamingMessageId=null → ChatMessage 的 isStreaming=false →
+  // 思考块被判定为"非流式"而折叠，用户看到思考内容一直不显示。
+  // activeStreamIds 是 zustand 同步 set，和 setSessions 同批生效，没有这个滞后。
+  const sessionStreaming =
+    isLoading ||
+    (currentSession?.id ? activeStreamIds.has(currentSession.id) : false) ||
+    // 兜底：phase 处于活动阶段就认为在流。三个信号任一为真即可 ——
+    // 它们都在不同时机提交，只靠 isLoading 会有明显空窗（消息已上屏、
+    // 思考块却因 isStreaming=false 被折叠，用户以为没反应）。
+    runPhase === 'thinking' ||
+    runPhase === 'streaming' ||
+    runPhase === 'generating_ppt' ||
+    runPhase === 'rendering_ppt' ||
+    runPhase === 'rendering_website';
+  const showTyping = sessionStreaming && !(lastMessage?.role === 'model');
+  const streamingMessageId = sessionStreaming && lastMessage?.role === 'model' ? lastMessage.id : null;
 
   // 「查看所有产物」只挂在最后一条 assistant 消息上 —— 每条历史消息都挂
   // 一个链接会变成噪音，而产物库本来就是会话级的（侧栏 tab）。
