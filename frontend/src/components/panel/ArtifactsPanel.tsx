@@ -8,6 +8,7 @@
 import * as React from 'react';
 import { FileImage, FileSpreadsheet, FileText, Globe, Presentation, FolderOpen } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { getSessionArtifacts } from '../../services/agentService';
 import { useChatStore } from '../../stores/chatStore';
 import { collectOutputTabs } from './tabs';
 import type { Artifact, Message } from '../../types';
@@ -177,11 +178,37 @@ export const ArtifactsPanel: React.FC<SessionPanelProps> = ({ messages, sessionI
                           artifact: a,
                         });
                       } else if (a.language === 'document' || a.language === 'spreadsheet') {
-                        // 文档/表格编辑器放不进侧栏。直接设置主区域产物并关掉侧栏，
-                        // 用户点产物条目即可看到编辑器（不再落到「需要更大空间」
-                        // 占位页后再点一次「在主区域打开」）。
-                        setArtifact(a);
+                        // 关键：这里的 a.snapshot 是**空对象**（侧栏构造条目时为了
+                        // 让按钮可点而塞的占位），直接拿去渲染会让编辑器内容为空、
+                        // 退化成纯文本视图 —— 与刷新后自动恢复（用回源的真实快照）
+                        // 表现不一致。所以先回源补快照再打开编辑器。
+                        const kind = a.language === 'document' ? 'document' : 'sheet';
+                        const wantedId = artifactId;
                         setSidebarOpen(false);
+                        void getSessionArtifacts(sessionId)
+                          .then((resp) => {
+                            const docLatest = resp.document_artifact;
+                            const sheetLatest = resp.sheet_artifact;
+                            const full =
+                              a.language === 'document'
+                                ? docLatest && docLatest.artifact_id === wantedId
+                                  ? { ...a, snapshot: docLatest.snapshot, title: docLatest.title ?? a.title }
+                                  : a
+                                : sheetLatest && sheetLatest.artifact_id === wantedId
+                                  ? {
+                                      ...a,
+                                      snapshot: sheetLatest.snapshot,
+                                      title: sheetLatest.title ?? a.title,
+                                      sheetNames: sheetLatest.sheet_names ?? a.sheetNames,
+                                      sheetCount: sheetLatest.sheet_count ?? a.sheetCount,
+                                    }
+                                  : a;
+                            openTab({ id: `${kind}:${wantedId}`, kind, title: e.title, artifact: full });
+                          })
+                          .catch(() => {
+                            // 回源失败也照样打开（至少让用户看到编辑器骨架）
+                            openTab({ id: `${kind}:${wantedId}`, kind, title: e.title, artifact: a });
+                          });
                       } else {
                         setArtifact(a);
                       }

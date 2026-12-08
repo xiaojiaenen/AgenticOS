@@ -122,8 +122,10 @@ def register_doc_tools(registry: ToolRegistry) -> None:
         放宽类型后在内部解析，两种形态都能工作。
 
         参数:
-          title: 文档标题，例如「2026 Q3 复盘纪要」
-          blocks: 内容块数组，从上到下排列。每块形如：
+          title: 文档标题，例如「2026 Q3 复盘纪要」。
+                **标题只放在这里，不要再作为第一个 h1 块写进 blocks** ——
+                编辑器会把 title 显示在顶部标题栏，正文再写一遍就重复了。
+          blocks: 内容块数组，从上到下排列（直接从正文小节开始，如 h2）。每块形如：
                     {"type": "h1", "text": "一季度复盘"}
                     {"type": "h2", "text": "风险"}
                     {"type": "paragraph", "text": "本季度销售额同比增长 12%。"}
@@ -164,6 +166,20 @@ def register_doc_tools(registry: ToolRegistry) -> None:
         # 早先要求必须含 paragraph 块，但模型经常用 h2/h3 承载正文小节、
         # 或用 bullets/table 交付要点，于是被这句校验反复打回（它再改一次还是同样写法）。
         # 真正的约束是「除了标题之外要有实质内容」，而不是「必须有 paragraph 类型」。
+        # 去重标题：模型习惯把 title 再作为第一个 h1 写进正文，导致编辑器
+        # 标题栏和正文首行各显示一次同名标题（用户看到"标题重复"）。
+        # 这里把与 title 相同（忽略空白/标点）的开头标题块去掉。
+        def _norm(t: str) -> str:
+            return "".join(ch for ch in (t or "").strip() if ch.isalnum()).lower()
+
+        title_key = _norm(title)
+        while cleaned and cleaned[0]["type"] in ("h1", "h2", "h3", "h4"):
+            first_text = cleaned[0].get("text") or ""
+            if title_key and _norm(first_text) == title_key:
+                cleaned.pop(0)
+                continue
+            break
+
         body_kinds = {"paragraph", "bullets", "ordered", "list", "ul", "ol", "table", "quote"}
         if not any(b["type"] in body_kinds for b in cleaned):
             return "新建失败：全是标题没有正文，请补充 paragraph / bullets / table 等正文块"
