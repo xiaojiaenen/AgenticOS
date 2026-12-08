@@ -96,6 +96,7 @@ export function shouldRenderBubbleFor({
   hasReasoning,
   isStreaming: _isStreaming,
   hasToolCalls,
+  hasOrderedBlocks,
 }: {
   isTyping: boolean;
   isUser: boolean;
@@ -103,9 +104,16 @@ export function shouldRenderBubbleFor({
   hasReasoning: boolean;
   isStreaming: boolean;
   hasToolCalls: boolean;
+  /** 有序渲染（message.blocks）里是否有内容可画 */
+  hasOrderedBlocks?: boolean;
 }): boolean {
   if (isTyping || isUser) return true;
   if (hasVisibleText || hasReasoning) return true;
+  // 有序渲染模式下 reasoningText 被刻意清空（走 blocks 渲染），
+  // 于是上面两个信号都可能是 false —— 但 blocks 里明明有思考/工具内容。
+  // 不加这个判断，纯思考阶段的气泡会被整个吞掉：
+  // 用户看到"顶栏在转、侧栏在动，对话区却一片空白"。
+  if (hasOrderedBlocks) return true;
   // 有工具调用 → 画。工具卡片挂在气泡**内部**（LiveToolCall /
   // OrderedAssistantContent），不画气泡等于把整条工具链藏掉。
   //
@@ -237,6 +245,8 @@ export const ChatMessage = React.memo(({ message, isTyping, isStreaming, wideLay
     hasReasoning: hasAnyReasoning,
     isStreaming: Boolean(isStreaming),
     hasToolCalls,
+    // 有序渲染下真正的"有没有内容"要看 blocks（reasoning 已从 reasoningText 移走）
+    hasOrderedBlocks: useOrderedRender,
   });
   const hasStructuredContent = !isUser && /```|(?:^|\n)\|.+\|/.test(visibleText);
   const showAssistantWaiting = !isUser && Boolean(isStreaming) && !visibleText.trim() && !hasAnyReasoning && !isTyping;
