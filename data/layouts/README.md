@@ -5,7 +5,7 @@ Pre-built PPT page layout templates supporting multiple styles and use cases.
 - **Full Index**: [README.md](./README.md) (human browsing — includes categories, primary colors, detailed tone)
 - **Slim Index**: [layouts_index.json](./layouts_index.json) (lightweight lookup — `summary` / `keywords` per template id)
 
-> **Template selection is opt-in by explicit path.** The main workflow defaults to free design. A template is only used when the user gives an explicit directory path (e.g. `skills/ppt-master/templates/layouts/academic_defense/` or any other path) in their initial message. Bare names like "academic_defense" do not trigger — `layouts_index.json` and this README are discovery aids for finding the path, not triggers in themselves. See `SKILL.md` Step 3.
+> **Template selection is opt-in by explicit path.** The main workflow defaults to free design. A template is only used when the user gives an explicit directory path (e.g. `data/layouts/academic_defense/` or any other path) in their initial message. Bare names like "academic_defense" do not trigger — `layouts_index.json` and this README are discovery aids for finding the path, not triggers in themselves. See `SKILL.md` Step 3.
 
 ---
 
@@ -181,9 +181,9 @@ Templates use `{{PLACEHOLDER}}` format to mark replaceable content:
 
 ## Usage
 
-To use a template, give the AI an explicit directory path in your initial message — e.g. "用 `skills/ppt-master/templates/layouts/academic_defense/` 这个模板做……". The Step 3 logic copies that directory's SVGs + `design_spec.md` + assets into your project before Strategist starts.
+To use a template, give the AI an explicit directory path in your initial message — e.g. "用 `data/layouts/academic_defense/` 这个模板做……". The Step 3 logic copies that directory's SVGs + `design_spec.md` + assets into your project before Strategist starts.
 
-The directory does not have to live under `templates/layouts/`. A template kept in `projects/<other_project>/template/` or any other location works the same way as long as you give the path.
+The directory does not have to live under `data/layouts/`. A template kept anywhere else (e.g. a user-uploaded `template/` folder) or in any other location works the same way as long as you give the path.
 
 After the copy:
 
@@ -198,13 +198,18 @@ After the copy:
 
 ### Creating New Templates
 
-1. Create a new directory under `templates/layouts/`
+1. Create a new directory under `data/layouts/`
 2. Create required files following the existing template structure
 3. Ensure `design_spec.md` follows the standard chapter structure
 4. All SVGs use `viewBox="0 0 1280 720"`
 5. Follow SVG technical constraints (see below)
-6. Validate the template directory with `python3 scripts/svg_quality_checker.py templates/layouts/<template_name> --format ppt169`
-7. Register the new template by running `python3 scripts/register_template.py <template_id>` — it derives the `summary` and `keywords` index entry from `design_spec.md` and refreshes the Quick Index above
+6. Validate the template directory:
+   `cd backend && uv run python -c "from app.services.ppt.svg_quality_checker import SVGQualityChecker as C; c=C(); c.template_mode=True; c.check_directory('../data/layouts/<template_name>', 'ppt169'); c.print_summary()"`
+7. Register the new template by running
+   `cd backend && uv run python scripts/register_layout_template.py <template_id>`
+   — it derives the `summary` / `keywords` entry from `design_spec.md`, rewrites `layouts_index.json`,
+   and refreshes the Quick Index table above. Run it with no argument to re-sync **all** templates
+   (useful after adding or deleting template directories).
 
 `layouts_index.json` is the lightweight lookup used to **discover** library templates (e.g. answering "what templates exist?"). It is not consulted when triggering Step 3 — Step 3 triggers on an explicit directory path the user supplied, regardless of whether that path is in the index. A template folder without an index entry still works fine if the user names its path; it just won't show up in discovery listings.
 
@@ -222,7 +227,7 @@ After the copy:
 
 | Banned Element | Alternative |
 |----------------|-------------|
-| HTML named entities in text (`&nbsp;` `&mdash;` `&copy;` `&ndash;` `&reg;` …) | Write the raw Unicode character directly (`—` `–` `©` `®` `→` NBSP …); see shared-standards.md §1.0 |
+| HTML named entities in text (`&nbsp;` `&mdash;` `&copy;` `&ndash;` `&reg;` …) | Write the raw Unicode character directly (`—` `–` `©` `®` `→` NBSP …); see `SVG_CONSTRAINTS` in `backend/app/services/ppt/svg_to_pptx/config.py` |
 | Bare `&` `<` `>` `"` `'` in text or attribute values | Escape as XML entities `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` (e.g. `R&amp;D`, `error &lt; 5%`) |
 | `<foreignObject>` | Use `<text>` + `<tspan>` |
 | `clipPath` on shapes / groups / text | Draw the target geometry directly with the matching native element (`<circle>` / `<ellipse>` / `<rect rx>` / `<polygon>` / `<path>`). `clipPath` on `<image>` elements is conditionally allowed — see shared-standards.md §1.2 |

@@ -41,10 +41,12 @@ Use placeholder syntax **during SVG generation**:
 - `width`, `height` — Size (recommend 32–48px for legibility)
 - `fill` — Color
 
-`finalize_svg.py` auto-embeds all placeholders during post-processing. To run manually:
+The PPT pipeline auto-embeds all placeholders during post-processing
+(`app/services/ppt_artifact_service.py` → `svg_finalize/embed_icons.py`). To run manually
+from the repo root (default icon dir is `data/icons/`):
 
 ```bash
-python3 scripts/svg_finalize/embed_icons.py svg_output/*.svg
+cd backend && uv run python -m app.services.ppt.svg_finalize.embed_icons ../svg_output/*.svg
 ```
 
 ---
@@ -54,11 +56,11 @@ python3 scripts/svg_finalize/embed_icons.py svg_output/*.svg
 Use `ls | grep` — zero token cost:
 
 ```bash
-ls skills/ppt-master/templates/icons/chunk-filled/ | grep home
-ls skills/ppt-master/templates/icons/tabler-filled/ | grep home
-ls skills/ppt-master/templates/icons/tabler-outline/ | grep chart
-ls skills/ppt-master/templates/icons/phosphor-duotone/ | grep house
-ls skills/ppt-master/templates/icons/simple-icons/ | grep github
+ls data/icons/chunk-filled/ | grep home
+ls data/icons/tabler-filled/ | grep home
+ls data/icons/tabler-outline/ | grep chart
+ls data/icons/phosphor-duotone/ | grep house
+ls data/icons/simple-icons/ | grep github
 ```
 
 ---

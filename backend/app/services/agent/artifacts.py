@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from app.core.data_path import (
-    DATA_DIR,
     DOCUMENTS_DIR,
+    ICONS_DIR,
     SHEETS_DIR,
     WEBSITES_DIR,
     _parse_dir_name,
@@ -572,7 +572,7 @@ class ArtifactFactory:
                 svg_paths.append(svg_path)
 
             # SVG post-processing
-            _icons_dir = DATA_DIR / "icons"
+            _icons_dir = ICONS_DIR
             _processed = 0
             for svg_path in svg_paths:
                 _processed += _embed_icons(svg_path, _icons_dir, dry_run=False, verbose=False)

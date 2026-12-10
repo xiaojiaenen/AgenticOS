@@ -2,9 +2,9 @@
 
 from app.services.agent.native.tool_registry import ToolRegistry
 
-from app.core.data_path import DATA_DIR
+from app.core.data_path import ICONS_DIR
 
-_ICONS_DIR = DATA_DIR / "icons"
+_ICONS_DIR = ICONS_DIR
 _INDEX_CACHE: dict[str, list[str]] | None = None
 
 

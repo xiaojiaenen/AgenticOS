@@ -36,6 +36,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request, WebSocket, WebSocketDi
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.core.data_path import ICONS_DIR as _ICONS_DIR
 from app.services.ppt.svg_editor.annotations import (
     assign_temp_ids,
     parse_annotations,
@@ -52,7 +53,9 @@ _logger = logging.getLogger(__name__)
 
 # 包内导入（FastAPI 工程结构），不再需要 sys.path 注入
 _STATIC_DIR = Path(__file__).resolve().parent
-_ICONS_DIR = _STATIC_DIR.parents[1] / 'templates' / 'icons'
+# 图标库真源是 <data>/icons（见 app.core.data_path.ICONS_DIR）；历史写法
+# `<services>/templates/icons` 指向从不存在的目录，导致编辑器预览里所有
+# <use data-icon> 静默不渲染。
 _USE_ICON_PATTERN = re.compile(r'<use\s+[^>]*data-icon="[^"]*"[^>]*/>')
 
 

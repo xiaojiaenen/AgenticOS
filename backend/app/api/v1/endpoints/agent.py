@@ -1627,7 +1627,7 @@ def _enrich_preview_slides(
     if not raw:
         return raw
     try:
-        from app.core.data_path import DATA_DIR as _DATA_DIR
+        from app.core.data_path import ICONS_DIR as _ICONS_DIR
         from app.services.ppt_artifact_service import _detect_theme_name_from_svg
         from app.services.ppt.theme_token_resolver import load_theme_tokens
 
@@ -1643,7 +1643,7 @@ def _enrich_preview_slides(
             try:
                 from app.services.ppt.svg_finalize.embed_icons import process_svg_string
 
-                svg_content, _ = process_svg_string(svg_content, _DATA_DIR / "icons")
+                svg_content, _ = process_svg_string(svg_content, _ICONS_DIR)
             except Exception:  # noqa: BLE001 —— 图标内嵌失败不影响预览
                 pass
             if token_css:

@@ -546,6 +546,26 @@ Routes: `/` (Home), `/chat` (Chat, protected), `/agents` (AgentStore, protected)
 
 Vite config: `@` path alias resolves to `frontend/src`. Production build splits vendor chunks: `react-core`, `motion-vendor`, `markdown-vendor`, `admin-vendor`.
 
+### 只读资源库（data/）
+
+`data/` 混装「只读资产」与「运行时产物」，`.gitignore` 用「先 `data/*` 全忽略、再逐个放行」
+把前者纳入版本控制（`icons` / `design-themes` / `design-systems` / `skills` / `charts` /
+`layouts` / `website-templates`），其余（`websites/`、`ppt-output/`、`workspaces/`、
+`*.db`）留在本地。这些资产是**构建期资源**，缺失会静默降级（主题 var() 不解析 → 全黑幻灯片），
+部署时用 `deploy/sync-data-resources.sh` 单独同步，不要整目录覆盖运行时数据。
+
+路径唯一真源是 `app/core/data_path.py`：`ICONS_DIR` / `LAYOUTS_DIR` / `CHARTS_DIR` /
+`DESIGN_SYSTEMS_DIR` / `DESIGN_THEMES_DIR` / `WEBSITE_TEMPLATES_DIR`。新增消费方一律引用常量，
+不要手拼 `data/xxx`。**`templates/` 是上游 PPT Master 的目录布局，本仓库从未有过**——
+`finalize_svg.py`、`svg_editor/server.py`、`embed_icons.DEFAULT_ICONS_DIR` 曾指向
+`templates/icons`，导致图标内嵌静默失效；`test_resource_assets_integrity.py` 里有一条
+正则守卫禁止这类路径复活。
+
+`data/layouts/` 是「一目录一模板」：17 套（10 通用 + 7 套中文企业模板）各含页面 SVG、
+`design_spec.md` 与位图资产。索引 `layouts_index.json` 与 README 的 Quick Index 表格都是
+**派生文件**，由 `backend/scripts/register_layout_template.py` 从 `design_spec.md` 重新生成
+（无参数 = 全量重建），测试断言「脚本产出 == 仓库现状」，避免再出现「索引 17 条、磁盘 10 个目录」。
+
 ### Database
 
 Default SQLite at `./data/agenticos.db`. Configurable to MySQL via `DATABASE_URL`. Tables: users, auth_sessions, agent_sessions, agent_messages, agent_usage_events, agent_tool_configs, agent_profiles, agent_profile_tools, skills, agent_profile_skills, user_installed_agents, agent_approvals, ppt_artifacts, video_artifacts (legacy, mode removed), user_email_credentials, announcements, external_systems (+external_apis/params/credentials), memory entries, knowledge base tables (kb_*), system_settings, agent_run_traces, api_keys, email_verification_codes.

@@ -15,24 +15,35 @@ from pathlib import Path
 from typing import Dict, Optional
 import os
 
+from app.core.data_path import (
+    CHARTS_DIR,
+    DATA_DIR,
+    ICONS_DIR,
+    LAYOUTS_DIR,
+    PROJECT_ROOT as REPO_ROOT,
+    WEBSITE_TEMPLATES_DIR,
+)
+
 
 # ============================================================
 # Path Configuration
 # ============================================================
+#
+# 历史遗留：本模块从上游 PPT Master 整体移植而来，那里资源放在仓库根的
+# `scripts/`、`references/`、`templates/`、`workflows/`、`examples/`、
+# `projects/`。本仓库一个都没有 —— 资源统一在 `data/` 下。下面只保留真正
+# 存在且被引用的目录，全部从 `app.core.data_path` 派生，避免二次硬编码。
+#
+# 曾经的 `REPO_ROOT = PROJECT_ROOT.parent.parent` 也是错的：PROJECT_ROOT
+# 已经是 `<repo>/backend/app/services/ppt`，再上溯两级落在 services/。
 
-# Project root directory
-PROJECT_ROOT = Path(__file__).parent.parent
-
-# Core directories
-SCRIPTS_DIR = PROJECT_ROOT / 'scripts'
-REFERENCES_DIR = PROJECT_ROOT / 'references'
-TEMPLATES_DIR = PROJECT_ROOT / 'templates'
-WORKFLOWS_DIR = PROJECT_ROOT / 'workflows'
-
-# Repository root directory
-REPO_ROOT = PROJECT_ROOT.parent.parent
-EXAMPLES_DIR = REPO_ROOT / 'examples'
-PROJECTS_DIR = REPO_ROOT / 'projects'
+# 资源根（`<repo>/data`）
+ASSETS_DIR = DATA_DIR
+# 只读资产库
+ICONS = ICONS_DIR
+LAYOUTS = LAYOUTS_DIR
+CHARTS = CHARTS_DIR
+WEBSITE_TEMPLATES = WEBSITE_TEMPLATES_DIR
 
 
 # ============================================================
@@ -334,17 +345,17 @@ class Config:
     @staticmethod
     def get_project_path(subdir: str = '') -> Path:
         """
-        Get project path.
+        Get a path under the asset root (``<repo>/data``).
 
         Args:
-            subdir: Subdirectory name
+            subdir: Subdirectory name (e.g. ``icons``, ``layouts``)
 
         Returns:
             Full path
         """
         if subdir:
-            return PROJECT_ROOT / subdir
-        return PROJECT_ROOT
+            return ASSETS_DIR / subdir
+        return ASSETS_DIR
 
 # ============================================================
 # Command Line Interface

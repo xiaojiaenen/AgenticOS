@@ -53,6 +53,15 @@ WEBSITES_DIR: Path = DATA_DIR / "websites"
 WEBSITE_TEMPLATES_DIR: Path = DATA_DIR / "website-templates"
 PPT_OUTPUT_DIR: Path = DATA_DIR / "ppt-output"
 DESIGN_THEMES_DIR: Path = DATA_DIR / "design-themes"
+
+# PPT 只读资产库 —— 全部资源目录的**唯一真源**。
+# 历史遗留：这些库原本放在上游 PPT Master 的 `templates/{icons,layouts,charts}/`
+# 布局下，迁移进 data/ 后仍有几处代码/文档写着 `templates/icons`（该目录从不
+# 存在），表现为图标内嵌静默失效。新增代码一律引用这里的常量，不要再手拼路径。
+ICONS_DIR: Path = DATA_DIR / "icons"
+LAYOUTS_DIR: Path = DATA_DIR / "layouts"
+CHARTS_DIR: Path = DATA_DIR / "charts"
+DESIGN_SYSTEMS_DIR: Path = DATA_DIR / "design-systems"
 NGINX_SERVE_DIR: Path = DATA_DIR / "nginx-serve"
 SHEETS_DIR: Path = DATA_DIR / "sheets"
 DOCUMENTS_DIR: Path = DATA_DIR / "documents"

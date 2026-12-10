@@ -338,7 +338,7 @@ The template uses `{{PLACEHOLDER}}` format placeholders:
 
 ## XIII. Usage Notes
 
-1. Copy this template directory to the project `templates/` directory
+1. Copy this template directory into the deck project (page SVGs + `design_spec.md` + assets)
 2. Review `reference_style.svg` to understand the core visual style
 3. Select appropriate page templates based on content needs
 4. Mark content to be replaced using placeholders

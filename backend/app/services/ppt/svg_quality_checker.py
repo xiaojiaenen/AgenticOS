@@ -828,7 +828,8 @@ class SVGQualityChecker:
             svg_files = [dir_path]
         else:
             if self.template_mode:
-                # Template directories live at templates/layouts/<id>/.
+                # Template directories live at data/layouts/<id>/ (one folder per
+                # template, page SVGs at the top level).
                 svg_files = sorted(dir_path.glob('*.svg'))
             else:
                 svg_output = dir_path / \

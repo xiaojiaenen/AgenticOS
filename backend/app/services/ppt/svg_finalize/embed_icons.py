@@ -23,7 +23,7 @@ After replacement:
       <path d="..."/>
     </g>
 
-Icon libraries (subdirectories of templates/icons/):
+Icon libraries (subdirectories of data/icons/):
     chunk-filled/      - 640+ fill icons, 16x16 viewBox  (use prefix: chunk-filled/name; legacy 'chunk/' also accepted)
     tabler-filled/     - 1000+ fill icons, 24x24 viewBox (use prefix: tabler-filled/name)
     tabler-outline/    - 5000+ stroke icons, 24x24 viewBox (use prefix: tabler-outline/name)
@@ -31,11 +31,11 @@ Icon libraries (subdirectories of templates/icons/):
     simple-icons/      - 3400+ brand logos, 24x24 viewBox (brand-inset library — used alongside the chosen primary library, NOT as a standalone library for generic icons)
 
 Usage:
-    python3 scripts/svg_finalize/embed_icons.py <svg_file> [svg_file2] ...
-    python3 scripts/svg_finalize/embed_icons.py svg_output/*.svg
+    uv run python -m app.services.ppt.svg_finalize.embed_icons <svg_file> [svg_file2] ...
+    uv run python -m app.services.ppt.svg_finalize.embed_icons svg_output/*.svg
 
 Options:
-    --icons-dir <path>    Icon directory path (default: templates/icons/)
+    --icons-dir <path>    Icon directory path (default: data/icons/)
     --dry-run             Only show what would be replaced, without modifying files
     --verbose             Show detailed information
 """
@@ -46,8 +46,26 @@ import argparse
 from pathlib import Path
 
 
-# Default icon directory
-DEFAULT_ICONS_DIR = Path(__file__).parent.parent.parent / 'templates' / 'icons'
+def _default_icons_dir() -> Path:
+    """Locate the icon library — always ``<data>/icons``.
+
+    Primary source is ``app.core.data_path.ICONS_DIR``. When this module is run
+    as a bare script (no app package on ``sys.path``), fall back to the repo's
+    own ``data/icons`` so the CLI still works from the checkout root.
+
+    The upstream PPT Master layout put the libraries under ``templates/icons``;
+    that directory never existed in this repository, and the stale default made
+    icon embedding fail silently. Do not reintroduce it.
+    """
+    try:
+        from app.core.data_path import ICONS_DIR
+    except Exception:  # noqa: BLE001 — running standalone without the app package
+        # backend/app/services/ppt/svg_finalize/embed_icons.py → 上溯 5 层到仓库根
+        return Path(__file__).resolve().parents[5] / 'data' / 'icons'
+    return ICONS_DIR
+
+
+DEFAULT_ICONS_DIR = _default_icons_dir()
 
 # Icon base size per library
 ICON_BASE_SIZES = {

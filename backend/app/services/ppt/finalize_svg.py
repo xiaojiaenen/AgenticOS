@@ -129,7 +129,11 @@ def finalize_project(
     """
     svg_output = project_dir / 'svg_output'
     svg_final = project_dir / 'svg_final'
-    icons_dir = Path(__file__).parent.parent / 'templates' / 'icons'
+    # 图标库真源是 <data>/icons（app.core.data_path.ICONS_DIR）。历史写法
+    # `../templates/icons` 指向一个从不存在的目录，导致 CLI 静默内嵌失败。
+    from app.core.data_path import ICONS_DIR as _ICONS_DIR
+
+    icons_dir = _ICONS_DIR
 
     # Check if svg_output exists
     if not svg_output.exists():

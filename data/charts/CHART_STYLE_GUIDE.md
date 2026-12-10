@@ -1,15 +1,20 @@
 # Chart SVG Style Guide
 
-> 本文档定义了 `templates/charts/` 下所有 SVG 图表模板的视觉规范。  
+> 本文档定义了 `data/charts/` 下所有 SVG 图表模板的视觉规范。  
 > 新增或修改图表时 **必须** 遵循以下标准，确保全库视觉一致性。
 
 ## 0. 上游规范引用
 
 本文档是 **图表模板专用** 的美学与实现规范。所有图表同时必须遵守项目级通用技术约束：
 
-> **[`references/shared-standards.md`](../../references/shared-standards.md)** — SVG 禁用特性黑名单、PPT 兼容性替代、Canvas 格式、tspan 内联规则、分组规范、阴影/叠加技术、后处理管线
+> **项目级通用技术约束的唯一权威在代码里**：禁用元素/属性/正则黑名单见
+> [`backend/app/services/ppt/svg_to_pptx/config.py`](../../backend/app/services/ppt/svg_to_pptx/config.py)
+> 的 `SVG_CONSTRAINTS`（`svg_quality_checker` 按它逐条校验），Canvas 格式见同文件
+> `CANVAS_FORMATS`，Agent 侧的简版黑名单见
+> [`backend/app/prompts.py`](../../backend/app/prompts.py) 的 PPT 提示词段。
 
-以下章节摘录了 shared-standards 中与图表模板最密切相关的条目。完整细节（如 marker 条件约束、clipPath 条件约束、弧线路径计算公式等）请查阅上游文档。
+以下章节摘录了上述约束中与图表模板最密切相关的条目（上游 PPT Master 文档里的
+`shared-standards.md` 未随资源迁入本仓库，一律以代码为准）。
 
 ---
 
@@ -162,7 +167,7 @@ font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Micr
 - `<feComponentTransfer>` + `<feFuncA slope=...>` → 用 `<feFlood flood-color flood-opacity>` 替代
 - `flood-opacity > 0.20` → 阴影过重，最大 0.15-0.20
 
-> **被禁的是 sub-element，不是 `<filter>` 本身。** `<filter>` 是 PPT Master 允许的、官方推荐的阴影/发光路径（见 [`shared-standards.md`](../../references/shared-standards.md) §1 黑名单不含 filter、§6 把 filter shadow 列为 drop-shadow 的官方实现），转换器 [`svg_to_pptx/drawingml_styles.py`](../../scripts/svg_to_pptx/drawingml_styles.py) 也主动把 `feGaussianBlur` + `feOffset` + `feFlood` + `feComposite` + `feMerge`（以及 `feDropShadow` 简写）映射成 DrawingML `<a:outerShdw>`。
+> **被禁的是 sub-element，不是 `<filter>` 本身。** `<filter>` 是 PPT Master 允许的、官方推荐的阴影/发光路径（见 `SVG_CONSTRAINTS['forbidden_elements']` 黑名单不含 filter，且转换器把 filter shadow 映射为 drop-shadow），转换器 [`svg_to_pptx/drawingml_styles.py`](../../backend/app/services/ppt/svg_to_pptx/drawingml_styles.py) 也主动把 `feGaussianBlur` + `feOffset` + `feFlood` + `feComposite` + `feMerge`（以及 `feDropShadow` 简写）映射成 DrawingML `<a:outerShdw>`。
 >
 > 单独禁 `feComponentTransfer/feFuncA(slope)` 的原因：**它物理上只能调透明度、无法携带颜色**。转换器读到 `feFuncA slope` 时只把它当作 alpha，颜色字段保持默认 `'000000'`——SVG 端看起来阴影颜色正常（因为 SourceAlpha 本身是黑），但导出到 PPTX 后阴影颜色会被定死成纯黑 `#000000`，与同页其他用 `feFlood flood-color="#0F172A"` 的卡片产生肉眼可见的冷暖色差。
 >
@@ -283,7 +288,7 @@ font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Micr
 ### 6.1 绝对禁止
 
 | 禁用特性 | 替代方案 |
-|---------|---------| 
+|---------|---------|
 | HTML 命名实体（`&nbsp;` `&mdash;` `&copy;` `&ndash;` `&reg;` `&hellip;` `&bull;` …） | 直接写原生 Unicode 字符（`—` `–` `©` `®` `→` NBSP …） |
 | 文本/属性值中裸写 `& < > " '` | 必须写成 XML 实体 `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` |
 | `<style>` / `class` | 内联属性（`id` 在 `<defs>` 内合法） |
@@ -314,7 +319,8 @@ font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Micr
 | `text-decoration` | `underline` / `line-through` | PPTX 原生文本格式 |
 | `transform="rotate(...)"` | 所有元素类型均支持 | PPTX `<a:xfrm rot="...">` |
 
-> 完整条件约束见 [`shared-standards.md`](../../references/shared-standards.md) SS1.1（marker 约束）和 SS1.2（clipPath 约束）。
+> marker / clipPath 的条件约束以 `svg_quality_checker._check_forbidden_elements` 的实际判定为准
+> （`marker-start` / `marker-end` 允许；`clipPath` 仅对 `<image>` 条件允许）。
 
 ### 6.4 虚线预设对照
 
@@ -443,11 +449,11 @@ font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Micr
 
 ### 验证命令
 ```bash
-# 一键校验
-f="your_chart.svg"
-xmllint --noout "skills/ppt-master/templates/charts/$f" && echo "XML OK" || echo "XML FAIL"
-echo "Old colors:" && grep -c '#2C3E50\|#7F8C8D\|#95A5A6\|#5D6D7E\|#000000' "skills/ppt-master/templates/charts/$f"
-echo "Small fonts:" && grep -c 'font-size="[0-9]"' "skills/ppt-master/templates/charts/$f"
+# 一键校验（图表模板库真源：data/charts/）
+f="data/charts/your_chart.svg"
+xmllint --noout "$f" && echo "XML OK" || echo "XML FAIL"
+echo "Old colors:" && grep -c '#2C3E50\|#7F8C8D\|#95A5A6\|#5D6D7E\|#000000' "$f"
+echo "Small fonts:" && grep -c 'font-size="[0-9]"' "$f"
 ```
 
 ---

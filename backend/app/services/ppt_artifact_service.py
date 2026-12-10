@@ -212,8 +212,8 @@ def prepare_svg_preview(svgs: list[str], theme_name: str = "apple") -> str:
     # Embed icons from <use data-icon="..."/> placeholders
     try:
         from app.services.ppt.svg_finalize.embed_icons import process_svg_string
-        from app.core.data_path import DATA_DIR
-        icons_dir = DATA_DIR / "icons"
+        from app.core.data_path import ICONS_DIR
+        icons_dir = ICONS_DIR
         if icons_dir.exists():
             embedded_svgs = []
             for svg in svgs:

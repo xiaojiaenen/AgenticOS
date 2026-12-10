@@ -574,8 +574,8 @@ def convert_svg_to_slide_shapes(
     # both ignore data-icon, so without expansion icons would silently drop.
     # The on-disk finalize_svg pipeline does the same expansion for svg_final/;
     # running this here makes the two pipelines behaviourally aligned.
-    from app.core.data_path import DATA_DIR
-    icons_dir = DATA_DIR / 'icons'
+    from app.core.data_path import ICONS_DIR
+    icons_dir = ICONS_DIR
     if icons_dir.exists():
         from .use_expander import expand_use_data_icons
         expanded = expand_use_data_icons(root, icons_dir)
