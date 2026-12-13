@@ -67,7 +67,7 @@ dependencies = [
     "langgraph>=1.2.24,<2.0.0",
     "langgraph-checkpoint-sqlite>=3.1.0,<4.0.0",
     "aiosqlite>=0.20.0",
-    "langchain>=1.5.2,<2.0.0",
+    "langchain>=1.5.3,<2.0.0",
     "langchain-openai>=1.0.0,<2.0.0",
     # 可观测（战线 D，3F.0 纯库红线）：OpenTelemetry SDK 埋点写自家 DB，
     # 沿用现有 traces 展示；不接 Langfuse（外部系统）/ 不部署 collector。
