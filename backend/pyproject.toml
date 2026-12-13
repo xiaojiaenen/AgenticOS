@@ -8,7 +8,7 @@ dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "pymysql>=1.1.1,<2.0.0",
     "python-multipart>=0.0.20,<1.0.0",
-    "pydantic-settings>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.16.4,<3.0.0",
     "sqlalchemy>=2.0.44,<3.0.0",
     "uvicorn[standard]>=0.55.0,<1.0.0",
     # （wuwei 框架已按迁移方案完全退役，见 docs/design/wuwei迁移LangChain方案.md）
