@@ -72,7 +72,7 @@ dependencies = [
     # 可观测（战线 D，3F.0 纯库红线）：OpenTelemetry SDK 埋点写自家 DB，
     # 沿用现有 traces 展示；不接 Langfuse（外部系统）/ 不部署 collector。
     "opentelemetry-api>=1.29.0,<2.0.0",
-    "opentelemetry-sdk>=1.29.0,<2.0.0",
+    "opentelemetry-sdk>=1.46.1,<2.0.0",
     "llama-index-core>=0.14.26,<0.15.0",
     "llama-index-retrievers-bm25>=0.9.0",
     "deepagents==0.7.41",
