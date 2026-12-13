@@ -35,7 +35,7 @@
     "@univerjs/preset-sheets-drawing": "^1.6.2",
     "@univerjs/preset-sheets-filter": "^1.6.2",
     "@univerjs/preset-sheets-find-replace": "^1.6.2",
-    "@univerjs/preset-sheets-hyper-link": "^1.6.2",
+    "@univerjs/preset-sheets-hyper-link": "^1.6.3",
     "@univerjs/preset-sheets-note": "^1.6.2",
     "@univerjs/preset-sheets-sort": "^1.6.2",
     "@univerjs/preset-sheets-table": "^1.6.2",
