@@ -49,7 +49,7 @@
     "echarts": "^6.1.0",
     "js.foresight": "^4.2.1",
     "katex": "^0.16.21",
-    "konva": "^9.3.20",
+    "konva": "^10.14.0",
     "kubai-icons-react": "^0.16.0",
     "lucide-react": "^0.546.0",
     "mermaid": "^11.14.0",
