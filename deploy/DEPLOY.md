@@ -202,8 +202,11 @@ NOTIFY_SMTP_SSL=true
 
 # 本地嵌入模型（内网 / 不想走远程 /embeddings 时必配；
 # 记忆向量召回 + 知识库语义检索都走它，本地推理零 API 成本）
-KNOWLEDGE_EMBEDDING_LOCAL_MODEL=BAAI/bge-m3
-KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS=1024
+KNOWLEDGE_EMBEDDING_LOCAL_MODEL=BAAI/bge-small-zh-v1.5
+KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS=512
+# 模型缓存位置。**fastembed 只认 FASTEMBED_CACHE_PATH，不读 HF_HOME**
+# （默认落 /tmp/fastembed_cache，容器重启即丢 → 下次启动静默尝试联网下载）。
+FASTEMBED_CACHE_PATH=/app/data/hf-cache/fastembed
 ```
 
 ## 3. 打包前端（本地执行）
@@ -318,7 +321,8 @@ cd ../deploy && docker compose up -d --build frontend
 | AUTH_TOKEN_EXPIRE_MINUTES | 10080 | Token 有效期（分钟） |
 | CORS_ALLOW_ORIGINS | http://localhost:3001 | 跨域白名单；同域走 nginx（10008）时设为 `http://<IP>:10008` |
 | KNOWLEDGE_EMBEDDING_LOCAL_MODEL | 空 | 本地嵌入模型（如 `BAAI/bge-m3`）；留空走远程 /embeddings |
-| KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS | 0 | 嵌入维度（bge-m3 为 1024） |
+| KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS | 0 | 嵌入维度（bge-m3 为 1024，bge-small-zh-v1.5 为 512） |
+| FASTEMBED_CACHE_PATH | `/tmp/fastembed_cache` | fastembed 模型缓存目录。**不读 `HF_HOME`**，离线部署必须指向持久卷 |
 | NOTIFY_EMAIL_ADDRESS / NOTIFY_EMAIL_PASSWORD / NOTIFY_SMTP_HOST / NOTIFY_SMTP_PORT / NOTIFY_SMTP_SSL | 空 | 系统通知邮箱（验证码、任务完成通知） |
 | NOTIFY_TASK_MIN_SECONDS | 120 | 任务完成通知阈值（秒） |
 | IMAGE_REGISTRY | docker.io | 应用镜像仓库地址（compose image 前缀） |

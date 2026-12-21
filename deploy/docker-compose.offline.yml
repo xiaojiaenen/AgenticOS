@@ -53,6 +53,9 @@ x-backend-env: &backend-env
   KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS: ${KNOWLEDGE_EMBEDDING_LOCAL_DIMENSIONS:-1024}
   # 离线：模型随包带，关掉 HF 联网探测
   HF_HOME: /app/data/hf-cache
+  # fastembed 只认 FASTEMBED_CACHE_PATH（默认 /tmp，容器重启即失），不认 HF_HOME。
+  # 不设它时 local_embedder 会回落到 $HF_HOME/fastembed，这里显式钉死避免歧义。
+  FASTEMBED_CACHE_PATH: /app/data/hf-cache/fastembed
   HF_ENDPOINT: ""
   HF_HUB_OFFLINE: "1"
   TRANSFORMERS_OFFLINE: "1"

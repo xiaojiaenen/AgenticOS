@@ -52,6 +52,8 @@ tmp_*.py
 tmp_*.txt
 
 # Local app data
+# 打包暂存区（离线包组装用的 wheels / playwright 浏览器 / 中间产物，动辄数百 MB）
+.pack/
 backend/data/
 backend/nul
 

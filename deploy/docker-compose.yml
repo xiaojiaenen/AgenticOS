@@ -55,6 +55,9 @@ x-backend-env: &backend-env
   # 模型下载走国内镜像；缓存必须落在可写卷（容器根文件系统只读）
   HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
   HF_HOME: /app/data/hf-cache
+  # fastembed 只认 FASTEMBED_CACHE_PATH（默认 /tmp，容器重启即失），不认 HF_HOME。
+  # 不设它时 local_embedder 会回落到 $HF_HOME/fastembed，这里显式钉死避免歧义。
+  FASTEMBED_CACHE_PATH: /app/data/hf-cache/fastembed
   # Skill
   SKILL_STORAGE_DIR: ${SKILL_STORAGE_DIR:-./data/skills}
 

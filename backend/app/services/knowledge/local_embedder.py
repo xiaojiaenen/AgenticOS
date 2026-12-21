@@ -20,10 +20,53 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
+from pathlib import Path
 from typing import Sequence
 
 logger = logging.getLogger("knowledge.embedder.local")
+
+
+def _fastembed_cache_dir() -> Path | None:
+    """解析 fastembed 的模型缓存目录。
+
+    **为什么需要这个函数**：fastembed 只认 `FASTEMBED_CACHE_PATH`，默认落在
+    `tempfile.gettempdir()/fastembed_cache`（即 `/tmp/fastembed_cache`）。
+    它**完全不看 `HF_HOME` / `HF_HUB_CACHE`**（实测 `define_cache_dir()` 在
+    设了 `HF_HOME` 之后仍返回 `/tmp/fastembed_cache`）。而部署编排一直只设
+    `HF_HOME=/app/data/hf-cache`，于是离线环境把模型放进数据卷也没用 ——
+    容器一重启 `/tmp` 就没了，下次启动静默走网络下载，内网直接失败。
+
+    解析顺序（先命中先用）：
+      1. 显式 `FASTEMBED_CACHE_PATH`（用户/编排直接指定，最高优先级）
+      2. `HF_HOME` 下的 `fastembed/` 子目录（让既有的 HF_HOME 编排真正生效）
+      3. `<data>/hf-cache/fastembed`（本项目约定的模型卷位置）
+      4. None —— 交给 fastembed 自己的默认值
+
+    只返回**已存在**的目录；都不存在时返回 None，保持「首次联网下载」的
+    原有行为（不改变开发机体验）。
+    """
+    explicit = (os.getenv("FASTEMBED_CACHE_PATH") or "").strip()
+    if explicit:
+        return Path(explicit)
+
+    candidates: list[Path] = []
+    hf_home = (os.getenv("HF_HOME") or "").strip()
+    if hf_home:
+        candidates.append(Path(hf_home) / "fastembed")
+
+    try:
+        from app.core.data_path import DATA_DIR
+
+        candidates.append(DATA_DIR / "hf-cache" / "fastembed")
+    except Exception:  # noqa: BLE001 —— 独立运行（无 app 包）时跳过
+        pass
+
+    for candidate in candidates:
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return candidate
+    return None
 
 # 推荐的本地模型（按体积/效果平衡排序，供前端提示用）
 SUGGESTED_MODELS: tuple[dict[str, str], ...] = (
@@ -88,8 +131,18 @@ class LocalEmbedder:
             try:
                 from fastembed import TextEmbedding
 
-                logger.info("loading local embedding model (fastembed): %s", self._model_name)
-                model = TextEmbedding(model_name=self._model_name)
+                # 显式传 cache_dir：fastembed 不认 HF_HOME，只认 FASTEMBED_CACHE_PATH，
+                # 默认还落在 /tmp（容器重启即失）。见 _fastembed_cache_dir 的说明。
+                cache_dir = _fastembed_cache_dir()
+                logger.info(
+                    "loading local embedding model (fastembed): %s (cache=%s)",
+                    self._model_name,
+                    cache_dir or "fastembed default",
+                )
+                model = TextEmbedding(
+                    model_name=self._model_name,
+                    **({"cache_dir": str(cache_dir)} if cache_dir else {}),
+                )
                 dims = self._deduce_dims(model)
                 self._model = ("fastembed", model)
             except ImportError:
