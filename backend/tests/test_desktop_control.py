@@ -89,13 +89,21 @@ def test_desktop_authorize_and_catalog() -> None:
         assert skill.status_code == 201
         skill_id = skill.json()["id"]
 
+        # Uninstalled skills do not expose their instruction.
+        before = client.get("/api/v1/desktop/catalog", headers=headers).json()
+        entry_before = next(s for s in before["skills"] if s["id"] == skill_id)
+        assert entry_before["instruction"] is None
+
         installed = client.post(
             "/api/v1/desktop/install",
             json={"kind": "skill", "item_id": skill_id, "installed": True},
             headers=headers,
         )
         assert installed.status_code == 204
-        assert skill_id in client.get("/api/v1/desktop/catalog", headers=headers).json()["installed_skills"]
+        after = client.get("/api/v1/desktop/catalog", headers=headers).json()
+        assert skill_id in after["installed_skills"]
+        entry_after = next(s for s in after["skills"] if s["id"] == skill_id)
+        assert entry_after["instruction"] and "demo" in entry_after["instruction"]
 
         uninstalled = client.post(
             "/api/v1/desktop/install",
@@ -103,7 +111,9 @@ def test_desktop_authorize_and_catalog() -> None:
             headers=headers,
         )
         assert uninstalled.status_code == 204
-        assert skill_id not in client.get("/api/v1/desktop/catalog", headers=headers).json()["installed_skills"]
+        reverted = client.get("/api/v1/desktop/catalog", headers=headers).json()
+        assert skill_id not in reverted["installed_skills"]
+        assert next(s for s in reverted["skills"] if s["id"] == skill_id)["instruction"] is None
 
         audit = client.post(
             "/api/v1/desktop/audit",
@@ -111,6 +121,11 @@ def test_desktop_authorize_and_catalog() -> None:
             headers=headers,
         )
         assert audit.status_code == 204
+
+        update = client.get("/api/v1/desktop/update", headers=headers)
+        assert update.status_code == 200
+        assert "version" in update.json()
+        assert "download_url" in update.json()
     finally:
         with create_db_session() as db:
             user_ids = db.scalars(select(UserModel.id).where(UserModel.email == email)).all()

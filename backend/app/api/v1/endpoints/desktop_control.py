@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -160,8 +161,16 @@ def catalog(
     can_skill = has_permission(db, current_user, "desktop:skill_install")
     can_mcp = has_permission(db, current_user, "desktop:mcp_install")
 
+    installed = db.scalars(
+        select(UserInstalledExtensionModel).where(UserInstalledExtensionModel.user_id == current_user.id)
+    ).all()
+    installed_skill_ids = {row.item_id for row in installed if row.kind == "skill"}
+    installed_mcp_ids = [row.item_id for row in installed if row.kind == "mcp"]
+
     skills: list[dict[str, Any]] = []
     if can_skill:
+        from app.services.skill_service import SkillService
+
         rows = db.scalars(
             select(SkillModel).where(SkillModel.enabled.is_(True)).order_by(SkillModel.name)
         ).all()
@@ -171,6 +180,13 @@ def catalog(
                 "description": s.description, "version": s.version,
                 "runtime": "local" if s.visibility == "private" else "cloud",
                 "permission": "desktop:skill_install",
+                # Only installed skills expose their SKILL.md body. The local
+                # runtime injects it into the agent instruction so installation
+                # actually changes model behaviour.
+                "instruction": (
+                    SkillService.read_instruction(s.root_dir)[:32000]
+                    if s.id in installed_skill_ids else None
+                ),
             }
             for s in rows
         ]
@@ -193,9 +209,6 @@ def catalog(
                 "url": m.url, "permission": "desktop:mcp_install",
             })
 
-    installed = db.scalars(
-        select(UserInstalledExtensionModel).where(UserInstalledExtensionModel.user_id == current_user.id)
-    ).all()
     # The desktop client syncs the server's primary chat model from the catalog
     # so there is no hard-coded or user-selectable model on the client.
     from app.api.v1.endpoints.desktop_model import server_chat_model
@@ -209,8 +222,8 @@ def catalog(
         "mcp_servers": mcps,
         "can_install_skill": can_skill,
         "can_install_mcp": can_mcp,
-        "installed_skills": [row.item_id for row in installed if row.kind == "skill"],
-        "installed_mcp": [row.item_id for row in installed if row.kind == "mcp"],
+        "installed_skills": sorted(installed_skill_ids),
+        "installed_mcp": installed_mcp_ids,
         "model": model_info["model"],
         "provider": model_info["provider"],
     }
@@ -262,6 +275,23 @@ def install_extension(
         result="allow" if body.installed else "uninstall",
         detail={"kind": body.kind, "item_id": body.item_id, "permission": perm},
     )
+
+
+@router.get("/update")
+def desktop_update(current_user: UserModel = Depends(get_current_user)) -> dict[str, Any]:
+    """Advertise the configured desktop release, if any.
+
+    Administrators set ``AGENTICOS_DESKTOP_UPDATE_VERSION`` and optionally
+    ``AGENTICOS_DESKTOP_UPDATE_URL`` plus ``AGENTICOS_DESKTOP_UPDATE_NOTES``.
+    The client compares the version with its own and guides the user to the
+    download URL; it never auto-installs unsigned binaries.
+    """
+    version = (os.getenv("AGENTICOS_DESKTOP_UPDATE_VERSION") or "").strip()
+    return {
+        "version": version or None,
+        "download_url": (os.getenv("AGENTICOS_DESKTOP_UPDATE_URL") or "").strip() or None,
+        "notes": (os.getenv("AGENTICOS_DESKTOP_UPDATE_NOTES") or "").strip(),
+    }
 
 
 @router.post("/audit", status_code=204)

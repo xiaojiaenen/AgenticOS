@@ -10,16 +10,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use adk_agent::LlmAgentBuilder;
-use adk_core::{RunConfig, SessionId, Tool, UserId};
+use adk_core::{Content, Event, RunConfig, SessionId, Tool, UserId};
 use adk_model::OpenAIClient;
 use adk_runner::Runner;
-use adk_session::{CreateRequest, InMemorySessionService};
+use adk_session::{CreateRequest, GetRequest, InMemorySessionService};
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::approval::{ApprovalBridge, ApprovalDecision};
-use crate::control::{AuthResponse, ControlPlane};
+use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, from_adk_event, user_content};
 use crate::mcp::McpRegistry;
 use crate::policy::OnlineToolPolicy;
@@ -33,6 +34,14 @@ pub struct RuntimeConfig {
     pub api_key: String,
     pub workspace: PathBuf,
     pub instruction: String,
+}
+
+/// One prior conversation turn restored from the local SQLite history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryTurn {
+    /// ``"user"`` or ``"assistant"``.
+    pub role: String,
+    pub text: String,
 }
 
 impl RuntimeConfig {
@@ -71,6 +80,7 @@ pub enum RuntimeError {
 
 pub struct AgenticosRuntime {
     config: RuntimeConfig,
+    base_instruction: String,
     control: Arc<ControlPlane>,
     approvals: Arc<ApprovalBridge>,
     mcp: Arc<McpRegistry>,
@@ -85,7 +95,8 @@ impl AgenticosRuntime {
         }));
         let approvals = ApprovalBridge::new(events.clone());
         let mcp = Arc::new(McpRegistry::new());
-        Self { config, control, approvals, mcp, runner: None, events }
+        let base_instruction = config.instruction.clone();
+        Self { config, base_instruction, control, approvals, mcp, runner: None, events }
     }
 
     pub fn control(&self) -> &Arc<ControlPlane> {
@@ -109,9 +120,7 @@ impl AgenticosRuntime {
         let model = self.sync_server_model().await?;
         tracing::info!(%model, "synced server primary model");
         if let Ok(catalog) = self.control.catalog().await {
-            if let Err(err) = self.mcp.sync_from_catalog(&catalog).await {
-                tracing::warn!(%err, "mcp catalog sync failed");
-            }
+            self.apply_catalog(&catalog).await?;
         }
         Ok(auth)
     }
@@ -126,11 +135,33 @@ impl AgenticosRuntime {
         );
         self.sync_server_model().await?;
         if let Ok(catalog) = self.control.catalog().await {
-            if let Err(err) = self.mcp.sync_from_catalog(&catalog).await {
-                tracing::warn!(%err, "mcp catalog sync failed");
-            }
+            self.apply_catalog(&catalog).await?;
         }
         Ok(auth)
+    }
+
+    /// Apply a freshly fetched catalog: reconcile local MCP servers and inject
+    /// installed Skill instructions into the agent. Rebuilds the runner only if
+    /// the effective instruction or MCP toolset actually changed.
+    pub async fn apply_catalog(&mut self, catalog: &CatalogResponse) -> Result<bool, RuntimeError> {
+        let mcp_changed = self.mcp.sync_from_catalog(catalog).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, "mcp catalog sync failed");
+            false
+        });
+        let instruction = format!("{}{}", self.base_instruction, catalog.skill_instruction());
+        let instruction_changed = self.config.instruction != instruction;
+        if instruction_changed || mcp_changed {
+            self.config.instruction = instruction;
+            if !self.config.model.is_empty() {
+                self.build_runner()?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn instruction(&self) -> &str {
+        &self.config.instruction
     }
 
     /// Primary model currently synced from the server.
@@ -167,7 +198,11 @@ impl AgenticosRuntime {
 
     pub async fn restore_token(&mut self, token: impl Into<String>) -> Result<String, RuntimeError> {
         self.control = Arc::new(ControlPlane::new(&self.config.control_url)?.with_token(token));
-        self.sync_server_model().await
+        let model = self.sync_server_model().await?;
+        if let Ok(catalog) = self.control.catalog().await {
+            self.apply_catalog(&catalog).await?;
+        }
+        Ok(model)
     }
 
     pub fn logout(&mut self) {
@@ -175,6 +210,7 @@ impl AgenticosRuntime {
             ControlPlane::new(&self.config.control_url).expect("valid control URL"),
         );
         self.config.model.clear();
+        self.config.instruction = self.base_instruction.clone();
         self.runner = None;
     }
 
@@ -224,6 +260,83 @@ impl AgenticosRuntime {
         Ok(())
     }
 
+    async fn ensure_session(
+        &self,
+        sessions: &std::sync::Arc<dyn adk_session::SessionService>,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<(), RuntimeError> {
+        if sessions
+            .create(CreateRequest {
+                app_name: "agenticos".into(),
+                user_id: user_id.to_string(),
+                session_id: Some(session_id.to_string()),
+                state: HashMap::new(),
+            })
+            .await
+            .is_err()
+        {
+            // Session already exists; continue it.
+        }
+        Ok(())
+    }
+
+    /// Prime the in-memory ADK session with recent turns from local SQLite.
+    ///
+    /// The desktop client stores full conversation history across restarts,
+    /// while the ADK session service is in-memory. This replays the tail of
+    /// that history once per session so the model remembers earlier turns.
+    /// Idempotent: sessions that already carry events are left untouched.
+    pub async fn restore_history(
+        &self,
+        user_id: String,
+        session_id: String,
+        history: Vec<HistoryTurn>,
+    ) -> Result<(), RuntimeError> {
+        if history.is_empty() {
+            return Ok(());
+        }
+        let runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?.clone();
+        let sessions = runner.session_service();
+        self.ensure_session(&sessions, &user_id, &session_id).await?;
+
+        let existing = sessions
+            .get(GetRequest {
+                app_name: "agenticos".into(),
+                user_id: user_id.clone(),
+                session_id: session_id.clone(),
+                num_recent_events: None,
+                after: None,
+            })
+            .await;
+        if let Ok(session) = existing {
+            if !session.events().is_empty() {
+                return Ok(());
+            }
+        }
+
+        const MAX_TURNS: usize = 24;
+        const MAX_CHARS: usize = 24_000;
+        let start = history.len().saturating_sub(MAX_TURNS);
+        let mut budget = MAX_CHARS;
+        for turn in &history[start..] {
+            let text = turn.text.trim();
+            if text.is_empty() || budget == 0 {
+                continue;
+            }
+            let text: String = text.chars().take(budget).collect();
+            budget -= text.chars().count();
+            let is_user = turn.role == "user";
+            let mut event = Event::new("restore");
+            event.author = if is_user { "user".into() } else { "agenticos".into() };
+            event.llm_response.content = Some(
+                Content::new(if is_user { "user" } else { "model" }).with_text(text),
+            );
+            sessions.append_event(&session_id, event).await?;
+        }
+        Ok(())
+    }
+
     /// Submit one user message and stream the resulting Codex-style items.
     pub async fn submit(
         &self,
@@ -236,18 +349,7 @@ impl AgenticosRuntime {
         let _ = out.send(CoreEvent::UserMessage { text: prompt.clone() });
 
         let sessions = runner.session_service();
-        if sessions
-            .create(CreateRequest {
-                app_name: "agenticos".into(),
-                user_id: user_id.clone(),
-                session_id: Some(session_id.clone()),
-                state: HashMap::new(),
-            })
-            .await
-            .is_err()
-        {
-            // Session already exists; continue it.
-        }
+        self.ensure_session(&sessions, &user_id, &session_id).await?;
 
         let uid = match UserId::new(user_id) {
             Ok(v) => v,
@@ -298,11 +400,46 @@ impl AgenticosRuntime {
         let _ = self.events.send(event);
     }
 
-    pub async fn snapshot_catalog(&self) -> Result<Value, RuntimeError> {
+    pub async fn snapshot_catalog(&mut self) -> Result<Value, RuntimeError> {
         let catalog = self.control.catalog().await?;
-        self.mcp.sync_from_catalog(&catalog).await.ok();
+        self.apply_catalog(&catalog).await?;
         serde_json::to_value(catalog).map_err(|e| RuntimeError::Control(
             crate::control::ControlError::Config(e.to_string()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restore_history_primes_session_once() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut cfg = RuntimeConfig::local("http://127.0.0.1:8001", std::env::temp_dir());
+        cfg.model = "test-model".into();
+        let mut rt = AgenticosRuntime::new(cfg, tx);
+        rt.build_runner().unwrap();
+        let uid = "u1".to_string();
+        let sid = "s1".to_string();
+        let history = vec![
+            HistoryTurn { role: "user".into(), text: "hello".into() },
+            HistoryTurn { role: "assistant".into(), text: "hi there".into() },
+        ];
+        rt.restore_history(uid.clone(), sid.clone(), history.clone()).await.unwrap();
+        rt.restore_history(uid.clone(), sid.clone(), history).await.unwrap();
+
+        let runner = rt.runner.as_ref().unwrap();
+        let session = runner.session_service().get(GetRequest {
+            app_name: "agenticos".into(),
+            user_id: uid,
+            session_id: sid,
+            num_recent_events: None,
+            after: None,
+        }).await.unwrap();
+        let events = session.events().all();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].llm_response.content.as_ref().unwrap().role, "user");
+        assert_eq!(events[1].llm_response.content.as_ref().unwrap().role, "model");
     }
 }

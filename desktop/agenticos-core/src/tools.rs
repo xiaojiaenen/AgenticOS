@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use adk_core::{AdkError, Result, Tool, ToolContext};
+use regex::RegexBuilder;
 use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 
@@ -19,6 +20,87 @@ pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf> {
         return Err(AdkError::tool("路径越界：只允许访问工作区内的相对路径"));
     }
     Ok(workspace.join(rel))
+}
+
+const MAX_SCAN_FILES: usize = 4000;
+const MAX_DEPTH: usize = 12;
+
+fn is_skipped_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__"
+            | ".pytest_cache" | ".mypy_cache" | ".cache" | "dist" | "build" | ".next"
+    )
+}
+
+fn rel_string(ws: &Path, path: &Path) -> String {
+    path.strip_prefix(ws)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Collect regular files under `start`, skipping heavyweight generated dirs.
+fn collect_files(start: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        children.sort();
+        children.reverse();
+        for path in children {
+            if files.len() >= max_files {
+                return (files, true);
+            }
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !is_skipped_dir(name) && depth + 1 <= MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    (files, false)
+}
+
+/// Translate a workspace-relative glob (`*`, `**`, `?`) into an anchored regex.
+fn glob_regex(pattern: &str) -> Result<regex::Regex> {
+    let mut out = String::from("^");
+    let chars: Vec<char> = pattern.replace('\\', "/").chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                i += 2;
+                if i < chars.len() && chars[i] == '/' {
+                    out.push_str("(?:.*/)?");
+                    i += 1;
+                } else {
+                    out.push_str(".*");
+                }
+            }
+            '*' => {
+                out.push_str("[^/]*");
+                i += 1;
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            c => {
+                out.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    regex::Regex::new(&out).map_err(|e| AdkError::tool(format!("invalid glob pattern: {e}")))
 }
 
 pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
@@ -128,7 +210,163 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     )
     .with_parameters_schema::<RunCommandArgs>();
 
-    vec![Arc::new(read), Arc::new(list), Arc::new(write), Arc::new(shell)]
+    let ws_glob = workspace.clone();
+    let glob_files = FunctionTool::new(
+        "glob_files",
+        "Find files in the workspace by glob pattern (e.g. src/**/*.rs).",
+        move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let ws = ws_glob.clone();
+            async move {
+                let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+                if pattern.is_empty() {
+                    return Err(AdkError::tool("pattern must not be empty"));
+                }
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500) as usize;
+                let re = glob_regex(pattern)?;
+                tokio::task::spawn_blocking(move || {
+                    let (files, scan_truncated) = collect_files(&ws, MAX_SCAN_FILES);
+                    let mut matches: Vec<String> = files
+                        .iter()
+                        .map(|p| rel_string(&ws, p))
+                        .filter(|p| re.is_match(p))
+                        .collect();
+                    matches.sort();
+                    let truncated = scan_truncated || matches.len() > limit;
+                    matches.truncate(limit);
+                    Ok(json!({ "matches": matches, "truncated": truncated }))
+                })
+                .await
+                .map_err(|e| AdkError::tool(format!("glob_files task failed: {e}")))?
+            }
+        },
+    )
+    .with_read_only(true)
+    .with_parameters_schema::<GlobFilesArgs>();
+
+    let ws_grep = workspace.clone();
+    let grep_files = FunctionTool::new(
+        "grep_files",
+        "Search file contents in the workspace with a regex pattern.",
+        move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let ws = ws_grep.clone();
+            async move {
+                let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+                if pattern.is_empty() {
+                    return Err(AdkError::tool("pattern must not be empty"));
+                }
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                let file_glob = args.get("glob").and_then(Value::as_str);
+                let case_insensitive = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).min(200) as usize;
+                let re = RegexBuilder::new(pattern)
+                    .case_insensitive(case_insensitive)
+                    .build()
+                    .map_err(|e| AdkError::tool(format!("invalid regex: {e}")))?;
+                let glob_re = match file_glob {
+                    Some(g) => Some(glob_regex(g)?),
+                    None => None,
+                };
+                let glob_is_path = file_glob.map(|g| g.contains('/')).unwrap_or(false);
+                let start = resolve_in_workspace(&ws, rel)?;
+                tokio::task::spawn_blocking(move || {
+                    let files: Vec<PathBuf> = if start.is_file() {
+                        vec![start]
+                    } else {
+                        collect_files(&start, MAX_SCAN_FILES).0
+                    };
+                    let mut matches = Vec::new();
+                    let mut truncated = false;
+                    for path in files {
+                        let rel_path = rel_string(&ws, &path);
+                        if let Some(g) = &glob_re {
+                            // A glob without "/" filters by file name; with "/"
+                            // it filters by workspace-relative path.
+                            let target = if glob_is_path {
+                                rel_path.as_str()
+                            } else {
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                            };
+                            if !g.is_match(target) {
+                                continue;
+                            }
+                        }
+                        let bytes = match std::fs::read(&path) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        if bytes.len() >= 8192 && bytes[..8192].contains(&0) {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        for (idx, line) in text.lines().enumerate() {
+                            if re.is_match(line) {
+                                matches.push(json!({
+                                    "path": rel_path,
+                                    "line": idx + 1,
+                                    "text": line,
+                                }));
+                                if matches.len() >= limit {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if truncated {
+                            break;
+                        }
+                    }
+                    Ok(json!({ "matches": matches, "truncated": truncated }))
+                })
+                .await
+                .map_err(|e| AdkError::tool(format!("grep_files task failed: {e}")))?
+            }
+        },
+    )
+    .with_read_only(true)
+    .with_parameters_schema::<GrepFilesArgs>();
+
+    let ws_edit = workspace.clone();
+    let edit = FunctionTool::new(
+        "edit_file",
+        "Replace an exact text snippet in a file inside the current workspace.",
+        move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let ws = ws_edit.clone();
+            async move {
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let old = args.get("old_text").and_then(Value::as_str).unwrap_or("");
+                let new = args.get("new_text").and_then(Value::as_str).unwrap_or("");
+                let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+                if old.is_empty() {
+                    return Err(AdkError::tool("old_text must not be empty"));
+                }
+                let path = resolve_in_workspace(&ws, rel)?;
+                let content = tokio::fs::read_to_string(&path)
+                    .await
+                    .map_err(|e| AdkError::tool(format!("read_file failed: {e}")))?;
+                let count = content.matches(old).count();
+                if count == 0 {
+                    return Err(AdkError::tool("old_text not found in file"));
+                }
+                if count > 1 && !replace_all {
+                    return Err(AdkError::tool(format!(
+                        "old_text matched {count} times; set replace_all=true or provide more context"
+                    )));
+                }
+                let updated = if replace_all {
+                    content.replace(old, new)
+                } else {
+                    content.replacen(old, new, 1)
+                };
+                tokio::fs::write(&path, updated)
+                    .await
+                    .map_err(|e| AdkError::tool(format!("write_file failed: {e}")))?;
+                Ok(json!({ "path": path.to_string_lossy(), "replacements": count }))
+            }
+        },
+    )
+    .with_parameters_schema::<EditFileArgs>();
+
+    vec![Arc::new(read), Arc::new(list), Arc::new(write), Arc::new(shell), Arc::new(glob_files), Arc::new(grep_files), Arc::new(edit)]
 }
 
 pub fn cloud_tools(control: Arc<ControlPlane>) -> Vec<Arc<dyn Tool>> {
@@ -198,6 +436,46 @@ struct RunCommandArgs {
     command: String,
 }
 
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[allow(dead_code)]
+struct GlobFilesArgs {
+    pattern: String,
+    #[serde(default = "default_glob_limit")]
+    limit: usize,
+}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[allow(dead_code)]
+struct GrepFilesArgs {
+    pattern: String,
+    #[serde(default = "default_dot")]
+    path: String,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    case_insensitive: bool,
+    #[serde(default = "default_grep_limit")]
+    limit: usize,
+}
+
+fn default_glob_limit() -> usize {
+    100
+}
+
+fn default_grep_limit() -> usize {
+    50
+}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[allow(dead_code)]
+struct EditFileArgs {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +486,63 @@ mod tests {
         assert!(resolve_in_workspace(ws, "src/main.rs").is_ok());
         assert!(resolve_in_workspace(ws, "../secret.txt").is_err());
         assert!(resolve_in_workspace(ws, "C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn glob_regex_supports_star_star_and_question() {
+        let re = glob_regex("src/**/*.rs").unwrap();
+        assert!(re.is_match("src/main.rs"));
+        assert!(re.is_match("src/ui/panel.rs"));
+        assert!(!re.is_match("src/main.py"));
+        assert!(!re.is_match("docs/main.rs"));
+        assert!(glob_regex("a?.txt").unwrap().is_match("ab.txt"));
+    }
+
+    #[tokio::test]
+    async fn glob_grep_and_edit_tools_work_in_workspace() {
+        use adk_tool::SimpleToolContext;
+
+        let ws = std::env::temp_dir().join(format!("agenticos-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n// hello world\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        std::fs::write(ws.join("notes.txt"), "hello again\n").unwrap();
+
+        let tools = local_tools(ws.clone());
+        let ctx: Arc<dyn ToolContext> = Arc::new(SimpleToolContext::new("test"));
+        let by_name = |name: &str| tools.iter().find(|t| t.name() == name).unwrap().clone();
+
+        let globbed = by_name("glob_files")
+            .execute(ctx.clone(), json!({ "pattern": "src/*.rs" }))
+            .await
+            .unwrap();
+        assert_eq!(globbed["matches"].as_array().unwrap().len(), 2);
+
+        let grepped = by_name("grep_files")
+            .execute(ctx.clone(), json!({ "pattern": "hello", "glob": "*.rs" }))
+            .await
+            .unwrap();
+        assert_eq!(grepped["matches"].as_array().unwrap().len(), 2);
+
+        let edited = by_name("edit_file")
+            .execute(
+                ctx.clone(),
+                json!({ "path": "src/lib.rs", "old_text": "hello", "new_text": "goodbye" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited["replacements"], 1);
+        assert!(std::fs::read_to_string(ws.join("src/lib.rs")).unwrap().contains("goodbye"));
+
+        // Ambiguous non-replace_all edit must fail closed.
+        assert!(by_name("edit_file")
+            .execute(
+                ctx,
+                json!({ "path": "src/main.rs", "old_text": "n", "new_text": "X" }),
+            )
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

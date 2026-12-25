@@ -206,6 +206,7 @@ dependencies = [
  "adk-tool",
  "async-trait",
  "futures",
+ "regex",
  "reqwest",
  "schemars",
  "serde",

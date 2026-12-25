@@ -1420,7 +1420,12 @@ impl Workbench {
                         .child(detail.clone()),
                 )
                 .into_any_element(),
-            ItemKind::Artifact(file) => self.deliverable_row(file.clone(), cx).into_any_element(),
+            ItemKind::Artifact(file) => {
+                let index = self.state.library.iter().position(|d| {
+                    d.name == file.name && d.revision == file.revision
+                }).unwrap_or(0);
+                self.deliverable_row(file.clone(), index, cx).into_any_element()
+            }
             ItemKind::Approval(req) => self.inline_approval(req.clone(), cx).into_any_element(),
             ItemKind::Error(text) => div()
                 .flex()
@@ -1448,7 +1453,7 @@ impl Workbench {
         }
     }
 
-    fn deliverable_row(&self, file: crate::state::Deliverable, cx: &mut Context<Self>) -> impl IntoElement {
+    fn deliverable_row(&self, file: crate::state::Deliverable, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let rev = file.revision;
         let (bg, fg, short) = format_style(file.format);
         h()
@@ -1490,7 +1495,7 @@ impl Workbench {
                     .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(format!("{} · 版本 {}", file.label(), rev))),
             )
             .child(btn_secondary(format!("preview-{rev}"), "预览", Some(IconName::Eye), cx, move |this, _, _, cx| {
-                this.dialog = Some(Dialog::Preview { file: 0, revision: rev });
+                this.dialog = Some(Dialog::Preview { file: index, revision: rev });
                 cx.notify();
             }))
     }

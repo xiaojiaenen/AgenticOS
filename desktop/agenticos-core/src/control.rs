@@ -72,6 +72,40 @@ pub struct ModelResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub version: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl UpdateInfo {
+    /// Compare two dotted versions numerically; non-numeric segments compare as text.
+    pub fn is_newer_than(&self, current: &str) -> bool {
+        let Some(latest) = self.version.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let parse = |v: &str| -> Vec<u64> {
+            v.split('.')
+                .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                .map(|s| s.parse::<u64>().unwrap_or(0))
+                .collect()
+        };
+        let a = parse(latest);
+        let b = parse(current);
+        for i in 0..a.len().max(b.len()) {
+            match (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0)) {
+                (x, y) if x > y => return true,
+                (x, y) if x < y => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogSkill {
     pub id: i64,
     pub slug: String,
@@ -82,6 +116,52 @@ pub struct CatalogSkill {
     pub version: i64,
     pub runtime: String,
     pub permission: String,
+    /// SKILL.md body, sent by the server only for installed skills.
+    #[serde(default)]
+    pub instruction: Option<String>,
+}
+
+impl CatalogResponse {
+    /// Compose the system instruction from installed Skills only.
+    ///
+    /// The server sends ``SKILL.md`` bodies exclusively for skills the user has
+    /// installed, so uninstalling a skill removes its instruction on the next
+    /// catalog sync. Caps keep the prompt within a sane size.
+    pub fn skill_instruction(&self) -> String {
+        const MAX_SKILL_CHARS: usize = 32_000;
+        const MAX_TOTAL_CHARS: usize = 64_000;
+        let mut total = 0;
+        let mut sections = Vec::new();
+        for skill in &self.skills {
+            if !self.installed_skills.contains(&skill.id) {
+                continue;
+            }
+            let Some(body) = skill.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let remaining = MAX_TOTAL_CHARS.saturating_sub(total);
+            if remaining == 0 {
+                break;
+            }
+            let body = if body.chars().count() > MAX_SKILL_CHARS {
+                body.chars().take(MAX_SKILL_CHARS).collect::<String>()
+            } else {
+                body.to_string()
+            };
+            let body = if body.chars().count() > remaining {
+                body.chars().take(remaining).collect::<String>()
+            } else {
+                body
+            };
+            total += body.chars().count();
+            sections.push(format!("## Skill: {}\n{}", skill.name, body));
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nInstalled skills (follow them when relevant):\n\n{}", sections.join("\n\n"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +294,13 @@ impl ControlPlane {
             .map_err(|e| ControlError::Config(format!("malformed model response: {e}")))
     }
 
+    /// Optional desktop release advertised by the server.
+    pub async fn update(&self) -> Result<UpdateInfo, ControlError> {
+        let value = self.get("/api/v1/desktop/update").await?;
+        serde_json::from_value(value)
+            .map_err(|e| ControlError::Config(format!("malformed update response: {e}")))
+    }
+
     pub async fn install(&self, kind: &str, item_id: i64, installed: bool) -> Result<(), ControlError> {
         let value = self
             .post(
@@ -286,5 +373,69 @@ impl ControlPlane {
         }
         serde_json::from_str(&text)
             .map_err(|e| ControlError::Config(format!("malformed JSON from {path}: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(id: i64, name: &str, instruction: Option<&str>) -> CatalogSkill {
+        CatalogSkill {
+            id,
+            slug: name.to_lowercase(),
+            name: name.into(),
+            description: String::new(),
+            version: 1,
+            runtime: "local".into(),
+            permission: "desktop:skill_install".into(),
+            instruction: instruction.map(Into::into),
+        }
+    }
+
+    fn catalog(skills: Vec<CatalogSkill>, installed: Vec<i64>) -> CatalogResponse {
+        CatalogResponse {
+            skills,
+            mcp_servers: vec![],
+            can_install_skill: true,
+            can_install_mcp: true,
+            installed_skills: installed,
+            installed_mcp: vec![],
+            model: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn skill_instruction_only_includes_installed_skills() {
+        let cat = catalog(
+            vec![
+                skill(1, "Alpha", Some("Use alpha rules.")),
+                skill(2, "Beta", Some("Use beta rules.")),
+            ],
+            vec![1],
+        );
+        let text = cat.skill_instruction();
+        assert!(text.contains("Alpha") && text.contains("Use alpha rules."));
+        assert!(!text.contains("Beta") && !text.contains("beta rules"));
+    }
+
+    #[test]
+    fn skill_instruction_caps_total_size() {
+        let cat = catalog(
+            vec![skill(1, "Big", Some(&"x".repeat(100_000)))],
+            vec![1],
+        );
+        assert!(cat.skill_instruction().chars().count() <= 64_500);
+    }
+
+    #[test]
+    fn update_version_compares_numerically() {
+        let newer = UpdateInfo { version: Some("0.2.0".into()), download_url: None, notes: String::new() };
+        assert!(newer.is_newer_than("0.1.9"));
+        assert!(!newer.is_newer_than("0.2.0"));
+        assert!(!newer.is_newer_than("0.10.0"));
+        let none = UpdateInfo { version: None, download_url: None, notes: String::new() };
+        assert!(!none.is_newer_than("0.0.1"));
     }
 }

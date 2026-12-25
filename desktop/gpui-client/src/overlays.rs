@@ -14,6 +14,106 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
+fn render_code_block(lines: &[String]) -> Div {
+    let mut block = v()
+        .bg(rgb(SIDE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded(px(8.))
+        .p_3()
+        .gap_0p5();
+    for line in lines {
+        block = block.child(
+            div().text_size(px(11.5)).text_color(rgb(INK)).whitespace_nowrap().child(line.clone()),
+        );
+    }
+    block
+}
+
+/// Render artifact text as structured blocks instead of one raw text blob.
+fn render_rich_content(body: &str, format: &Format) -> Div {
+    let mut out = v().gap_2();
+    let mut in_code = false;
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut slide = 1;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_code {
+                out = out.child(render_code_block(&code_lines));
+                code_lines.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_lines.push(line.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            out = out.child(div().h(px(6.)));
+            continue;
+        }
+        if *format == Format::Ppt && trimmed == "---" {
+            slide += 1;
+            out = out.child(
+                h()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(24.)).h(px(2.)).rounded_full().bg(rgb(0xf97316)))
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(format!("第 {slide} 页"))),
+            );
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let size = if trimmed.starts_with("# ") { 16. } else if trimmed.starts_with("## ") { 14. } else { 12.5 };
+            out = out.child(
+                div()
+                    .text_size(px(size))
+                    .font_weight(semibold())
+                    .text_color(rgb(INK))
+                    .whitespace_normal()
+                    .child(heading.to_string()),
+            );
+            continue;
+        }
+        if let Some(bullet) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            out = out.child(
+                h()
+                    .gap_2()
+                    .child(div().text_color(rgb(ACCENT)).child("•"))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(rgb(TEXT2)).whitespace_normal().child(bullet.to_string())),
+            );
+            continue;
+        }
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() > 2 {
+            let cells: Vec<&str> = trimmed[1..trimmed.len() - 1].split('|').map(str::trim).collect();
+            if cells.iter().all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')) {
+                continue;
+            }
+            let mut row = h().gap_2().border_b_1().border_color(rgb(BORDER)).pb_1();
+            for cell in cells {
+                row = row.child(div().flex_1().min_w_0().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(cell.to_string()));
+            }
+            out = out.child(row);
+            continue;
+        }
+        out = out.child(
+            div().text_size(px(12.5)).text_color(rgb(TEXT2)).whitespace_normal().child(line.to_string()),
+        );
+    }
+    if in_code && !code_lines.is_empty() {
+        out = out.child(render_code_block(&code_lines));
+    }
+    out
+}
+
 fn section_label(text: &'static str) -> Div {
     div()
         .text_size(px(11.))
@@ -775,16 +875,18 @@ impl Workbench {
             )
     }
 
-    pub(crate) fn overlay(&self, dialog: Dialog, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn overlay(&mut self, dialog: Dialog, cx: &mut Context<Self>) -> impl IntoElement {
         let (glyph, title) = match dialog {
             Dialog::Preview { .. } => (IconName::Eye, "成果预览"),
+            Dialog::Update { .. } => (IconName::ArrowUpRight, "发现新版本"),
             Dialog::Settings => (IconName::Settings, "设置"),
             Dialog::Help => (IconName::BookOpen, "快速上手"),
             Dialog::EditApproval { .. } => (IconName::Pencil, "修改工具参数"),
             Dialog::RespondApproval { .. } => (IconName::MessageSquare, "人工代答"),
         };
         let body: Div = match dialog {
-            Dialog::Preview { file, revision } => self.preview(file, revision),
+            Dialog::Preview { file, revision } => self.preview(file, revision, cx),
+            Dialog::Update { version, url, notes } => self.update_dialog(&version, url.as_deref(), &notes, cx),
             Dialog::Settings => self.settings(cx),
             Dialog::Help => self.help(),
             Dialog::EditApproval { .. } => self.edit_approval_form(cx),
@@ -846,11 +948,76 @@ impl Workbench {
             )
     }
 
-    fn preview(&self, file: usize, revision: u32) -> Div {
-        let Some(d) = self.state.library.get(file).filter(|d| d.revision == revision) else {
+    fn update_dialog(
+        &mut self,
+        version: &str,
+        url: Option<&str>,
+        notes: &str,
+        cx: &mut Context<Workbench>,
+    ) -> Div {
+        let url_owned = url.map(ToOwned::to_owned);
+        v()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(TEXT2))
+                    .whitespace_normal()
+                    .child(format!(
+                        "服务端配置了桌面端新版本 {version}（当前 {}）。桌面端不会自动下载或安装未签名程序，请确认后手动更新。",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+            )
+            .child(if notes.trim().is_empty() {
+                div()
+            } else {
+                div()
+                    .bg(rgb(SIDE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(10.))
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT2))
+                    .whitespace_normal()
+                    .child(notes.to_string())
+            })
+            .child(
+                h()
+                    .gap_2()
+                    .child(btn_primary("update-dismiss", "稍后再说", None, cx, |this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))
+                    .child(if let Some(link) = url_owned {
+                        btn_secondary("update-download", "前往下载", Some(IconName::ExternalLink), cx, move |this, _, window, cx| {
+                            let result = if cfg!(windows) {
+                                let mut cmd = std::process::Command::new("cmd");
+                                cmd.arg("/C").arg("start").arg("").arg(&link);
+                                cmd.spawn().map(|_| ())
+                            } else if cfg!(target_os = "macos") {
+                                std::process::Command::new("open").arg(&link).spawn().map(|_| ())
+                            } else {
+                                std::process::Command::new("xdg-open").arg(&link).spawn().map(|_| ())
+                            };
+                            if result.is_err() {
+                                this.set_notice(&format!("无法打开下载链接：{link}"), window, cx);
+                            }
+                        }).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
+    }
+
+    fn preview(&mut self, file: usize, revision: u32, cx: &mut Context<Workbench>) -> Div {
+        let Some(d) = self.state.library.get(file).filter(|d| d.revision == revision).cloned() else {
             return div().text_size(px(12.)).text_color(rgb(MUTED)).child("没有找到这一版本的演示内容。");
         };
         let (bg, fg, short) = format_style(d.format);
+        let has_path = d.path.is_some();
+        let body_len = d.body.len();
+        let source = d.path.clone().unwrap_or_else(|| "仅存在于当前会话，尚未写入工作区".into());
         v()
             .gap_3()
             .child(
@@ -884,17 +1051,114 @@ impl Workbench {
                                     .text_size(px(10.5))
                                     .text_color(rgb(MUTED))
                                     .child(match d.format {
-                                        Format::Ppt => "演示文稿 · 第 1 页预览",
-                                        Format::Word => "文本文档 · 页面预览",
-                                        Format::Sheet => "电子表格 · 工作表预览",
+                                        Format::Ppt => "演示文稿 · 按 --- 分页渲染",
+                                        Format::Word => "文本文档 · Markdown 渲染",
+                                        Format::Sheet => "电子表格 · 表格 / 文本渲染",
                                     }),
                             )
                             .child(div().text_size(px(18.)).font_weight(semibold()).text_color(rgb(INK)).whitespace_normal().child(d.name.clone()))
                             .child(div().w(px(28.)).h(px(3.)).rounded_full().bg(rgb(fg)))
-                            .child(div().whitespace_normal().text_size(px(12.5)).text_color(rgb(TEXT2)).child(d.body.clone())),
+                            .child(render_rich_content(&d.body, &d.format)),
                     ),
             )
-            .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("预览展示当前内存中的版本内容，不会自动写入 Office 文件。"))
+            .child(
+                h()
+                    .gap_2()
+                    .items_center()
+                    .child(btn_secondary("export-deliverable", "导出到工作区", Some(IconName::Download), cx, move |this, _, window, cx| {
+                        this.export_deliverable(file, revision, window, cx);
+                    }))
+                    .child(if has_path {
+                        btn_secondary("open-deliverable", "用系统程序打开", Some(IconName::ExternalLink), cx, move |this, _, window, cx| {
+                            this.open_deliverable(file, revision, window, cx);
+                        }).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(div().flex_1())
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(format!("{body_len} 字节 · {source}"))),
+            )
+            .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(
+                "导出会写入工作区 artifacts/ 目录；PPTX/DOCX/XLSX 的二进制文件需由服务端生成，本地导出的是文本内容。"
+            ))
+    }
+
+    pub(crate) fn export_deliverable(
+        &mut self,
+        file: usize,
+        revision: u32,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let Some(d) = self.state.library.get(file).filter(|d| d.revision == revision).cloned() else {
+            return;
+        };
+        let root = self.workspace_root();
+        let dir = root.join("artifacts");
+        if std::fs::create_dir_all(&dir).is_err() {
+            self.set_notice("无法创建工作区 artifacts 目录", window, cx);
+            return;
+        }
+        let mut name: String = d.name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') || !c.is_ascii() { c } else { '_' })
+            .collect();
+        if name.trim().is_empty() || name == "." || name == ".." {
+            name = "artifact.txt".into();
+        }
+        let target = dir.join(format!("rev{revision}_{name}"));
+        if let Err(err) = std::fs::write(&target, &d.body) {
+            self.set_notice(&format!("导出失败：{err}"), window, cx);
+            return;
+        }
+        let rel = format!("artifacts/rev{revision}_{name}");
+        if let Some(item) = self.state.library.get_mut(file) {
+            item.path = Some(rel.clone());
+        }
+        self.persist_store();
+        self.set_notice(&format!("已导出到工作区：{rel}"), window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_deliverable(
+        &mut self,
+        file: usize,
+        revision: u32,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let Some(rel) = self.state.library.get(file).filter(|d| d.revision == revision).and_then(|d| d.path.clone()) else {
+            return;
+        };
+        let root = self.workspace_root();
+        let path = if std::path::Path::new(&rel).is_absolute() {
+            std::path::PathBuf::from(&rel)
+        } else {
+            root.join(&rel)
+        };
+        if !path.starts_with(&root) || !path.is_file() {
+            self.set_notice("成果文件不存在或不在当前工作区内", window, cx);
+            return;
+        }
+        let result = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.arg("/C").arg("start").arg("").arg(path.as_os_str());
+            cmd.spawn().map(|_| ())
+        } else if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(&path).spawn().map(|_| ())
+        } else {
+            std::process::Command::new("xdg-open").arg(&path).spawn().map(|_| ())
+        };
+        match result {
+            Ok(()) => self.set_notice(&format!("已用系统默认程序打开：{rel}"), window, cx),
+            Err(err) => self.set_notice(&format!("打开失败：{err}"), window, cx),
+        }
+    }
+
+    fn workspace_root(&self) -> std::path::PathBuf {
+        let index = self.state.composer.workspace.unwrap_or(0);
+        self.state.workspaces.get(index)
+            .map(|w| w.path.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
     }
 
     fn edit_approval_form(&self, cx: &mut Context<Self>) -> Div {

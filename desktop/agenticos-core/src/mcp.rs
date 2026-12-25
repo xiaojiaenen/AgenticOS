@@ -37,16 +37,20 @@ impl McpRegistry {
 
     /// Reconcile locally installed stdio MCP servers with the cloud catalog.
     /// Only entries the user's role can install are ever started.
-    pub async fn sync_from_catalog(&self, catalog: &CatalogResponse) -> Result<(), String> {
+    /// Returns ``true`` when the local MCP configuration changed.
+    pub async fn sync_from_catalog(&self, catalog: &CatalogResponse) -> Result<bool, String> {
         let current = self.manager.all_configs().await;
         if !catalog.can_install_mcp {
+            if current.is_empty() {
+                return Ok(false);
+            }
             for id in current.into_keys() {
                 self.manager
                     .remove_server(&id)
                     .await
                     .map_err(|e| format!("remove mcp {id}: {e}"))?;
             }
-            return Ok(());
+            return Ok(true);
         }
 
         let desired: HashMap<String, McpServerConfig> = catalog
@@ -70,12 +74,14 @@ impl McpRegistry {
             })
             .collect();
 
+        let mut changed = false;
         for id in current.into_keys() {
             if !desired.contains_key(&id) {
                 self.manager
                     .remove_server(&id)
                     .await
                     .map_err(|e| format!("remove mcp {id}: {e}"))?;
+                changed = true;
             }
         }
         for (id, config) in desired {
@@ -94,8 +100,9 @@ impl McpRegistry {
                 .enable_server(&id)
                 .await
                 .map_err(|e| format!("enable mcp {id}: {e}"))?;
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub async fn snapshot(&self) -> serde_json::Value {

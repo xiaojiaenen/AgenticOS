@@ -128,12 +128,15 @@ pub struct Deliverable {
     pub body: String,
     pub revision: u32,
     pub persisted: bool,
+    /// Workspace-relative path of the exported file, when available.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 impl Deliverable {
     #[cfg(test)]
     pub fn new(format: Format, name: impl Into<String>, body: impl Into<String>) -> Self {
-        Self { format, name: name.into(), body: body.into(), revision: 1, persisted: false }
+        Self { format, name: name.into(), body: body.into(), revision: 1, persisted: false, path: None }
     }
     pub fn label(&self) -> &'static str {
         match self.format {
@@ -291,6 +294,7 @@ impl Default for AppState {
             body: "先聚焦高频问题，减少不必要的重复说明。\n建议：明确答复和转接责任人，再安排一次跟进检查。".into(),
             revision: 1,
             persisted: true,
+            path: None,
         };
         let mut thread = Thread {
             id: "thread-1".into(),
@@ -809,5 +813,12 @@ mod tests {
         let j = state.new_thread("第二项".into()).unwrap();
         assert_ne!(state.draft_generation, generation);
         assert_eq!(state.threads_in(0), vec![j, i, 0]);
+    }
+
+    #[test]
+    fn legacy_deliverable_without_path_still_deserializes() {
+        let raw = r#"{"format":"Word","name":"a.docx","body":"hello","revision":1,"persisted":true}"#;
+        let d: Deliverable = serde_json::from_str(raw).unwrap();
+        assert_eq!(d.path, None);
     }
 }

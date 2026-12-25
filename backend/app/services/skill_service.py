@@ -424,6 +424,12 @@ class SkillService:
         return f"---\n{frontmatter}\n---\n\n{body}\n"
 
     @staticmethod
+    def read_instruction(root_dir: str | Path) -> str:
+        """Return the SKILL.md body (frontmatter stripped) for runtime injection."""
+        _, instruction = SkillService._read_skill_file(Path(root_dir) / "SKILL.md")
+        return instruction
+
+    @staticmethod
     def _read_skill_file(path: Path) -> tuple[dict[str, object], str]:
         if not path.is_file():
             return {}, ""

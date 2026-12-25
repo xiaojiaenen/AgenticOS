@@ -7,11 +7,12 @@
 mod overlays;
 mod state;
 mod store;
+mod tray;
 mod ui;
 mod web_login;
 
 use agenticos_core::{
-    ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, RuntimeConfig,
+    ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, RuntimeConfig,
     runtime::AgenticosRuntime,
 };
 use gpui_kit::component::input::TextareaState;
@@ -87,12 +88,14 @@ pub struct Workbench {
     pub(crate) user_email: String,
     workspace: std::path::PathBuf,
     store: Option<LocalStore>,
+    _tray: Option<tray::TrayGuard>,
     tasks: Vec<Task<()>>,
 }
 
 #[derive(Clone)]
 pub enum Dialog {
     Preview { file: usize, revision: u32 },
+    Update { version: String, url: Option<String>, notes: String },
     Settings,
     Help,
     EditApproval { remote_id: String, args: serde_json::Value },
@@ -186,6 +189,7 @@ impl Workbench {
             user_email: String::new(),
             workspace: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             store,
+            _tray: tray::spawn_tray(),
             tasks: vec![approval_pump],
         }
     }
@@ -489,6 +493,29 @@ impl Workbench {
         self.state.notice = "已登录，在线权限校验已生效".into();
         cx.notify();
         self.refresh_catalog(cx);
+        self.check_update(cx);
+    }
+
+    /// Non-blocking version check; never downloads or installs unsigned binaries.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else { return };
+        let Some(control) = runtime.try_lock().ok().map(|g| g.control().clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            let res = tokio_rt().spawn(async move { control.update().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Ok(info)) = res {
+                    if info.is_newer_than(env!("CARGO_PKG_VERSION")) {
+                        this.dialog = Some(Dialog::Update {
+                            version: info.version.unwrap_or_default(),
+                            url: info.download_url,
+                            notes: info.notes,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -535,6 +562,14 @@ impl Workbench {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(catalog)) => {
+                        let runtime_catalog = catalog.clone();
+                        let rt = runtime.clone();
+                        tokio_rt().spawn(async move {
+                            let mut guard = rt.lock().await;
+                            if let Err(err) = guard.apply_catalog(&runtime_catalog).await {
+                                tracing::warn!(%err, "catalog apply failed");
+                            }
+                        });
                         if let Some(server_model) = catalog.model.clone().filter(|m| !m.trim().is_empty()) {
                             if this.state.composer.model != server_model {
                                 this.state.composer.model = server_model;
@@ -545,7 +580,6 @@ impl Workbench {
                             }
                         }
                         this.catalog = Some(catalog);
-                        this.sync_mcp();
                     }
                     Ok(Err(err)) => this.state.notice = format!("目录加载失败：{err}"),
                     Err(err) => this.state.notice = format!("目录任务失败：{err}"),
@@ -579,7 +613,6 @@ impl Workbench {
                 match res {
                     Ok(Ok(())) => {
                         this.refresh_catalog(cx);
-                        this.sync_mcp();
                     }
                     Ok(Err(err)) => this.state.notice = format!("安装失败：{err}"),
                     Err(err) => this.state.notice = format!("安装任务失败：{err}"),
@@ -588,16 +621,6 @@ impl Workbench {
             });
         })
         .detach();
-    }
-
-    fn sync_mcp(&mut self) {
-        let Some(runtime) = self.runtime.clone() else { return };
-        tokio_rt().spawn(async move {
-            let guard = runtime.lock().await;
-            if let Ok(catalog) = guard.control().catalog().await {
-                guard.mcp().sync_from_catalog(&catalog).await.ok();
-            }
-        });
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,6 +692,31 @@ impl Workbench {
         self.submit_to_runtime(runtime, index, thread_id, prompt, cx);
     }
 
+    fn history_for_thread(&self, index: usize) -> Vec<HistoryTurn> {
+        let mut out = Vec::new();
+        let Some(thread) = self.state.threads.get(index) else { return out };
+        for turn in &thread.turns {
+            for item in &turn.items {
+                match &item.kind {
+                    ItemKind::UserMessage(text) => out.push(HistoryTurn {
+                        role: "user".into(),
+                        text: text.clone(),
+                    }),
+                    ItemKind::Text(text) => out.push(HistoryTurn {
+                        role: "assistant".into(),
+                        text: text.clone(),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        // The newest user message is appended by submit() itself.
+        if out.last().is_some_and(|t| t.role == "user") {
+            out.pop();
+        }
+        out
+    }
+
     fn submit_to_runtime(
         &mut self,
         runtime: Arc<tokio::sync::Mutex<AgenticosRuntime>>,
@@ -680,9 +728,13 @@ impl Workbench {
         let (tx, rx) = mpsc::unbounded_channel();
         let tid = thread_id.clone();
         let uid = self.user_id.clone().unwrap_or_else(|| "desktop-user".into());
+        let history = self.history_for_thread(index);
         tokio_rt().spawn(async move {
-            let res = runtime.lock().await.submit(uid, tid, prompt, tx).await;
-            if let Err(err) = res {
+            let guard = runtime.lock().await;
+            if let Err(err) = guard.restore_history(uid.clone(), tid.clone(), history).await {
+                tracing::warn!(%err, "restore history failed");
+            }
+            if let Err(err) = guard.submit(uid, tid, prompt, tx).await {
                 tracing::warn!(%err, "submit failed");
             }
         });
