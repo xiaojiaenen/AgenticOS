@@ -87,6 +87,13 @@ export default defineConfig(({ mode }) => {
           target: apiProxyTarget,
           changeOrigin: true,
         },
+        // AgenticOS Search 搜索门户（独立 Go 服务 :4433）挂在同源 /psearch 子路径下，
+        // 服务端 server.base_url 已带 /psearch 前缀，这里原样转发（含 WebSocket）。
+        '/psearch': {
+          target: 'http://127.0.0.1:4433',
+          changeOrigin: true,
+          ws: true,
+        },
       },
       hmr: process.env.DISABLE_HMR !== 'true',
     },

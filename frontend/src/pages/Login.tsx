@@ -249,7 +249,7 @@ export const Login = () => {
       // 生成站点（/sites/...、/s/... 短链）不是 SPA 路由：必须整页跳转，
       // 用 react-router navigate 会在 AgenticOS 内部匹配失败 → 404 页
       //（用户实测：从生成网站登录后进入的还是 AgenticOS）。
-      if (from && /^\/(sites|s|api)\//.test(from)) {
+      if (from && /^\/(sites|s|api|psearch)\//.test(from)) {
         window.location.assign(from);
         return;
       }

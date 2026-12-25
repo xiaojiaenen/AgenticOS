@@ -25,6 +25,10 @@ app:
 
 server:
   address: 127.0.0.1:4433
+  # 同源子路径挂载（如经平台前端 Vite 代理 / nginx 挂在 /psearch）时取消注释：
+  # base_url: http://127.0.0.1:3001/psearch
+  # 注意：挂子路径后，AgenticOS 后端的 NOGON_SERVER_URL 也要带该前缀
+  # （http://127.0.0.1:4433/psearch），Nogon 会按前缀提供页面与 /mcp、/api。
   database: db.sqlite3
   expose_version: false
   # AgenticOS 桌面端个人搜索（MCP /mcp）：后端校验 JWT 后注入该身份头，

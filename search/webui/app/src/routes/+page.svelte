@@ -3043,6 +3043,8 @@
       <span class="opacity-40">·</span>
       <a href={resolve('/admin')} class="hover:underline">公开语料管理</a>
       <span class="opacity-40">·</span>
+      <a href={resolve('/install')} class="hover:underline">安装浏览器扩展</a>
+      <span class="opacity-40">·</span>
       <span>© 2026 AgenticOS</span>
     </footer>
   </div>

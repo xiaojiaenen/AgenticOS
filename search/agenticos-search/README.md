@@ -96,3 +96,22 @@ python agenticos-search/test_desktop_personal.py  # 统一身份 + 桌面端个�
 ```
 
 覆盖：前端路由与品牌资源、`/api/config`、SSO 换会话（自动建号 + 管理员授权）、本地管理员登录、公开语料写入与匿名检索、dry-run 后删除；统一身份（proxy 写入 `aos_<id>` 与网页 SSO 同一账号）、桌面端 `scope=own` 严格只搜自己的、跨用户隔离。
+
+## 同源挂载 /psearch（开发联调）
+
+搜索服务可挂在 AgenticOS 前端同源子路径下（Vite 开发代理 / 生产 nginx）：
+
+1. `agenticos-search/config.yml` 的 `server.base_url` 设为 `http://127.0.0.1:3001/psearch`（Nogon 会按前缀提供页面、`/mcp`、`/api`）；
+2. `frontend/vite.config.ts` 增加 `/psearch` 代理到 `http://127.0.0.1:4433`（`ws: true`）；
+3. AgenticOS 后端 `.env` 的 `NOGON_SERVER_URL` 也要带前缀：`http://127.0.0.1:4433/psearch`；
+4. `frontend/src/pages/Login.tsx` 的整页回跳正则包含 `psearch`（SSO 登录后回 `/psearch/sso`）。
+
+访问 `http://127.0.0.1:3001/psearch/` 即可；SSO 登录走平台登录页，登录后同源回到 `/psearch/sso` 并自动读取 `localStorage.auth_token`。
+
+联调脚本：`python3 agenticos-search/test_fullstack.py`（WSL 内运行，覆盖门户/安装页/扩展包/后端网关/桌面写入与查询/SSO/扩展写入同一索引）。
+
+## 浏览器扩展安装引导
+
+- 门户新增 `/install` 页面（顶栏「安装扩展」与首页页脚入口）：下载 Chrome/Edge 与 Firefox 扩展 zip、安装步骤、Server URL 提示；
+- 扩展 content script 会在页面根节点写入 `data-aos-ext="1"`，门户据此提示「已检测到扩展」；
+- zip 包由 `webui/ext/dist` 打包到 `webui/app/static/ext/`，随前端构建嵌入 `server/static/app/ext/`，由搜索服务直接提供下载。

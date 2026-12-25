@@ -28,6 +28,20 @@ let started = false;
 let pageLeaving = false;
 let submissionNumber = 0;
 
+// Let the AgenticOS Search portal detect that the extension is installed.
+try {
+  document.documentElement.dataset.aosExt = '1';
+} catch (_) {
+  /* ignore */
+}
+
+// Let the AgenticOS Search portal detect that the extension is installed.
+try {
+  document.documentElement.dataset.aosExt = '1';
+} catch (_) {
+  /* ignore */
+}
+
 function isContextValid(): boolean {
   try {
     return !!chrome.runtime.id;

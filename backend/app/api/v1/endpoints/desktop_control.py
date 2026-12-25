@@ -693,7 +693,7 @@ def nogon_status(
                     url.rstrip("/") + "/api/config",
                     headers={settings.nogon_proxy_auth_header: _nogon_identity(current_user.id)},
                 )
-                reachable = resp.status_code < 500
+                reachable = 200 <= resp.status_code < 300
         except httpx.HTTPError:
             reachable = False
     return {

@@ -22,6 +22,7 @@
           { label: '添加', href: 'add', match: '/add' },
         ]),
     { label: '公开语料', href: 'admin', match: '/admin' },
+    { label: '安装扩展', href: 'install', match: '/install' },
   ]);
 
   const menuItems = $derived([
