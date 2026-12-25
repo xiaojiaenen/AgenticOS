@@ -276,6 +276,8 @@ pub struct Thread {
     #[serde(default)]
     pub queued: Vec<String>,
     #[serde(default)]
+    pub checkpoint_available: bool,
+    #[serde(default)]
     pub plan: Vec<PlanStep>,
 }
 
@@ -411,6 +413,7 @@ impl Default for AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            checkpoint_available: false,
             plan: Vec::new(),
         };
         let mut turn = Turn {
@@ -666,6 +669,7 @@ impl AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            checkpoint_available: false,
             plan: Vec::new(),
         });
         self.active = Some(index);
@@ -750,6 +754,7 @@ impl AppState {
         let dropped = thread.queued.len();
         thread.queued.clear();
         thread.stopped = true;
+        thread.checkpoint_available = true;
         thread.status = ThreadStatus::Done;
         if let Some(turn) = thread.current_turn_mut() {
             turn.status = ThreadStatus::Done;
@@ -977,6 +982,7 @@ impl AppState {
         }
         let dropped = thread.queued.len();
         thread.queued.clear();
+        thread.checkpoint_available = true;
         thread.status = ThreadStatus::Done;
         if let Some(turn) = thread.current_turn_mut() {
             turn.status = ThreadStatus::Done;
@@ -1029,6 +1035,7 @@ impl AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            checkpoint_available: false,
             plan: src.plan.clone(),
         });
         self.active = Some(new_index);
@@ -1075,6 +1082,7 @@ impl AppState {
         turn.push(id, ItemKind::UserMessage(prompt.to_string()));
         thread.turns.push(turn);
         thread.status = ThreadStatus::Running;
+        thread.checkpoint_available = false;
         Some(id)
     }
 
@@ -1100,6 +1108,7 @@ impl AppState {
             return false;
         }
         thread.status = ThreadStatus::Done;
+        thread.checkpoint_available = false;
         if let Some(turn) = thread.current_turn_mut() {
             turn.status = ThreadStatus::Done;
             turn.push(status_id, ItemKind::Status("本轮完成。".into()));

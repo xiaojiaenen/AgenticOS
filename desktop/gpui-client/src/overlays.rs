@@ -1232,6 +1232,8 @@ impl Workbench {
             Dialog::RespondApproval { .. } => (IconName::MessageSquare, "人工代答"),
             Dialog::RejectApproval => (IconName::CircleX, "拒绝并说明理由"),
             Dialog::RenameThread { .. } => (IconName::SquarePen, "重命名会话"),
+            Dialog::TranscriptViewer => (IconName::Eye, "本地运行轨迹回放与对比"),
+            Dialog::LocalChecks => (IconName::ShieldCheck, "本地验证闭环"),
         };
         let body: Div = match dialog {
             Dialog::Preview { file, revision } => self.preview(file, revision, cx),
@@ -1244,6 +1246,8 @@ impl Workbench {
             Dialog::RespondApproval { .. } => self.respond_approval_form(cx),
             Dialog::RejectApproval => self.reject_approval_form(cx),
             Dialog::RenameThread { index } => self.rename_thread_form(index, cx),
+            Dialog::TranscriptViewer => self.transcript_viewer(cx),
+            Dialog::LocalChecks => self.local_checks_dialog(cx),
         };
         div()
             .id("dialog-backdrop")
@@ -1507,7 +1511,196 @@ impl Workbench {
         }
     }
 
-    fn workspace_root(&self) -> std::path::PathBuf {
+    fn transcript_viewer(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = v()
+            .id("transcript-run-list")
+            .max_h(px(150.))
+            .overflow_y_scroll()
+            .gap_1();
+        if self.transcript_runs.is_empty() {
+            list = list.child(div().py_3().text_size(px(12.)).text_color(rgb(MUTED)).child("当前工作区还没有本地轨迹。与 Agent 对话一次后会自动生成 JSONL 轨迹。"));
+        }
+        for (i, run) in self.transcript_runs.iter().take(10).enumerate() {
+            let selected = i == self.transcript_selected;
+            list = list.child(
+                div()
+                    .id(format!("transcript-item-{i}"))
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(7.))
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(rgb(if selected { 0xeff6ff } else { SOFT_BG }))
+                    .border_1()
+                    .border_color(rgb(if selected { 0xbfdbfe } else { BORDER }))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_transcript(i, cx)))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(INK))
+                            .child(format!("{} · {} · 事件 {} / 工具 {} / 错误 {}", run.session, run.run, run.events, run.tool_calls, run.errors)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(if run.errors > 0 || run.interrupted { DANGER } else { SUCCESS }))
+                            .child(if run.errors > 0 || run.interrupted { "中断/错误" } else { "正常" }),
+                    ),
+            );
+        }
+
+        let detail: Div = if self.transcript_compare {
+            if let Some(diff) = &self.transcript_diff {
+                let mut d = v().gap_2().child(div().text_size(px(11.5)).font_weight(semibold()).text_color(rgb(INK)).child(diff.summary.clone()));
+                for s in &diff.removed_steps {
+                    d = d.child(div().text_size(px(11.)).text_color(rgb(DANGER)).whitespace_normal().child(format!("- 减少：{s}")));
+                }
+                for s in &diff.added_steps {
+                    d = d.child(div().text_size(px(11.)).text_color(rgb(SUCCESS)).whitespace_normal().child(format!("+ 新增：{s}")));
+                }
+                if diff.answer_changed {
+                    d = d
+                        .child(div().text_size(px(11.)).font_weight(semibold()).text_color(rgb(MUTED)).pt_1().child("上一次回复："))
+                        .child(div().text_size(px(11.)).text_color(rgb(TEXT2)).whitespace_normal().child(diff.answer_left.clone()))
+                        .child(div().text_size(px(11.)).font_weight(semibold()).text_color(rgb(MUTED)).pt_1().child("本次回复："))
+                        .child(div().text_size(px(11.)).text_color(rgb(INK)).whitespace_normal().child(diff.answer_right.clone()));
+                } else {
+                    d = d.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("两次最终回复一致。"));
+                }
+                d
+            } else {
+                v().child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child("没有更早的一次运行可用于对比。"))
+            }
+        } else if let Some(r) = &self.transcript_replay {
+            let mut d = v()
+                .gap_2()
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(format!("目标：{}（耗时 {}ms）", r.prompt, r.duration_ms)))
+                .child(div().text_size(px(11.5)).font_weight(semibold()).text_color(rgb(INK)).child(format!("工具调用 {} 步", r.steps.len())));
+            for step in &r.steps {
+                let (mark, color) = match step.ok {
+                    Some(true) => ("✓", SUCCESS),
+                    Some(false) => ("✗", DANGER),
+                    None => ("…", MUTED),
+                };
+                d = d.child(
+                    v().px_2().py_1p5().rounded(px(6.)).bg(rgb(SOFT_BG)).gap_0p5()
+                        .child(div().text_size(px(11.)).text_color(rgb(color)).child(format!("{mark} {}", step.tool)))
+                        .child(div().text_size(px(10.)).text_color(rgb(MUTED)).whitespace_normal().child(step.args_summary.clone()))
+                        .when(!step.output_summary.is_empty(), |v| v.child(div().text_size(px(10.)).text_color(rgb(TEXT2)).whitespace_normal().child(step.output_summary.clone()))),
+                );
+            }
+            for err in &r.errors {
+                d = d.child(div().text_size(px(11.)).text_color(rgb(DANGER)).whitespace_normal().child(format!("错误：{err}")));
+            }
+            if !r.answer.is_empty() {
+                d = d
+                    .child(div().text_size(px(11.)).font_weight(semibold()).text_color(rgb(MUTED)).pt_1().child("最终回复："))
+                    .child(div().text_size(px(11.)).text_color(rgb(INK)).whitespace_normal().child(r.answer.clone()));
+            }
+            d
+        } else {
+            v().child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child("未选中轨迹。"))
+        };
+
+        let has_earlier = self.transcript_selected + 1 < self.transcript_runs.len();
+        v()
+            .gap_3()
+            .text_size(px(12.))
+            .child(
+                h().justify_between().items_center()
+                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("选择一条历史运行查看回放；或开启对比查看它与上一次的工具链/回复差异。"))
+                    .when(has_earlier, |row| {
+                        row.child(btn_secondary(
+                            "toggle-transcript-compare",
+                            if self.transcript_compare { "关闭对比" } else { "与上一次对比" },
+                            None,
+                            cx,
+                            |this, _, _, cx| this.toggle_transcript_compare(cx),
+                        ))
+                    }),
+            )
+            .child(list)
+            .child(div().w_full().border_t_1().border_color(rgb(BORDER)).pt_2())
+            .child(v().id("transcript-detail-scroll").max_h(px(320.)).overflow_y_scroll().child(detail))
+    }
+
+    fn local_checks_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let running_now = self.state.active
+            .and_then(|i| self.state.threads.get(i))
+            .map(|t| t.running())
+            .unwrap_or(false);
+        let mut specs_box = v().gap_1();
+        if self.check_preview.is_empty() {
+            specs_box = specs_box.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child("当前工作区未检测到检查项。放入 Cargo.toml / package.json / pytest 测试或 Makefile 后即可自动识别。"));
+        } else {
+            for s in &self.check_preview {
+                specs_box = specs_box.child(div().text_size(px(11.)).text_color(rgb(TEXT2)).child(format!("• {s}")));
+            }
+        }
+
+        let mut results_box = v().gap_2();
+        if self.verifying {
+            results_box = results_box.child(div().text_size(px(12.)).text_color(rgb(ACCENT)).child("正在本地沙箱内执行检查…"));
+        }
+        if let Some(report) = &self.verify_report {
+            let summary_color = if report.failed == 0 { SUCCESS } else { DANGER };
+            results_box = results_box.child(
+                div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(summary_color))
+                    .child(format!("结果：通过 {} 项 / 失败 {} 项", report.passed, report.failed)),
+            );
+            for item in &report.results {
+                let (mark, color) = if item.passed { ("✓", SUCCESS) } else { ("✗", DANGER) };
+                let preview: String = item.output.chars().take(320).collect();
+                results_box = results_box.child(
+                    v().gap_1().p_2().rounded(px(8.)).bg(rgb(SOFT_BG))
+                        .child(div().text_size(px(11.5)).text_color(rgb(color)).child(format!("{mark} {} ({})", item.name, item.command)))
+                        .when(!preview.trim().is_empty(), |v| {
+                            v.child(div().text_size(px(10.)).text_color(rgb(TEXT2)).whitespace_normal().child(preview))
+                        }),
+                );
+            }
+        }
+
+        let run_enabled = !self.verifying && !running_now && !self.check_preview.is_empty();
+        v()
+            .gap_3()
+            .text_size(px(12.))
+            .child(
+                div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal()
+                    .child("所有检查命令均在本机桌面沙箱内执行，不调用云端沙箱。自动模式下，Agent 修改代码且本轮完成后会自动跑检查，发现失败时最多自动发起 2 轮修复。"),
+            )
+            .child(section_label("将执行的检查项"))
+            .child(specs_box)
+            .child(
+                h().gap_2().items_center()
+                    .child(if run_enabled {
+                        btn_primary("run-checks-now", "立即运行检查", Some(IconName::ShieldCheck), cx, |this, _, _, cx| this.run_local_checks(false, cx)).into_any_element()
+                    } else {
+                        btn_secondary("run-checks-disabled", if running_now { "会话运行中（稍后验证）" } else { "立即运行检查" }, None, cx, |this, _, _, cx| {
+                            if !this.verifying {
+                                this.schedule_notice("请等待当前会话完成后再手动运行检查，或开启自动验证", cx);
+                            }
+                        }).into_any_element()
+                    })
+                    .child(btn_secondary(
+                        "toggle-auto-verify",
+                        if self.auto_verify { "自动检查修复：已开启（点击关闭）" } else { "自动检查修复：已关闭（点击开启）" },
+                        None,
+                        cx,
+                        |this, _, _, cx| {
+                            let next = !this.auto_verify;
+                            this.set_auto_verify(next, cx);
+                        },
+                    )),
+            )
+            .child(div().w_full().border_t_1().border_color(rgb(BORDER)).pt_1())
+            .child(v().id("checks-results-scroll").max_h(px(300.)).overflow_y_scroll().child(results_box))
+    }
+
+    pub(crate) fn workspace_root(&self) -> std::path::PathBuf {
         let index = self.state.composer.workspace.unwrap_or(0);
         self.state.workspaces.get(index)
             .map(|w| w.path.clone())
@@ -1904,6 +2097,32 @@ impl Workbench {
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
                     .child("路径越界与符号链接逃逸、危险命令、单次写入与输出大小、命令超时均在桌面本地拦截；严格模式额外限制可执行文件白名单。"),
+            )
+            .child(section_label("模型容错 · 备选模型链"))
+            .child(
+                v()
+                    .gap_2()
+                    .child(
+                        div()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .rounded(px(10.))
+                            .p_2()
+                            .child(Textarea::new(&self.fallback_input).small().bordered(false).appearance(false).aria_label("备选模型")),
+                    )
+                    .child(
+                        h()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .whitespace_normal()
+                                    .child("主模型失败且尚未产生输出时自动切换备选模型（仍走服务端模型网关与配额）。逗号分隔，可用 /resume 断点续跑。"),
+                            )
+                            .child(btn_secondary("save-fallback-models", "保存备选模型", None, cx, |this, _, _, cx| this.save_fallback_models(cx))),
+                    ),
             )
             .child(section_label("模型与存储"))
             .child(info_card(

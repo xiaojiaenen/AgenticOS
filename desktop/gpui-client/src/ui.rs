@@ -225,10 +225,9 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &crate::StopTask, w, cx| this.stop(w, cx)))
             .on_action(cx.listener(|this, _: &crate::ToggleLibrary, w, cx| this.open_library(w, cx)))
-            .on_action(cx.listener(|this, _: &crate::OpenSettings, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::OpenSettings, w, cx| {
                 if this.authenticated() {
-                    this.dialog = Some(Dialog::Settings);
-                    cx.notify();
+                    this.open_settings(w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::OpenHelp, _, cx| {
@@ -819,9 +818,8 @@ impl Workbench {
                         .items_center()
                         .gap_2()
                         .hover(|s| s.bg(rgb(HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dialog = Some(Dialog::Settings);
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_settings(w, cx);
                         }))
                         .child(
                             div()
@@ -1451,6 +1449,9 @@ impl Workbench {
                     .child("停止"),
             );
         }
+        header_right = header_right
+            .child(btn_ghost("open-local-checks", "验证", Some(IconName::ShieldCheck), cx, |this, _, _, cx| this.open_local_checks(cx)))
+            .child(btn_ghost("open-transcripts", "轨迹", None, cx, |this, _, _, cx| this.open_transcripts(cx)));
         let review_on = self.state.review_open && thread.deliverable().is_some();
         header_right = header_right.child(
             div()
@@ -1555,6 +1556,32 @@ impl Workbench {
                 d.child(self.review_panel(index, cx))
             });
         let prefix_menu = self.prefix_menu_view(cx);
+        let resume_banner = if thread.checkpoint_available && !thread.running() {
+            Some(
+                h()
+                    .justify_between()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(rgb(0xfffbeb))
+                    .border_1()
+                    .border_color(rgb(0xfde68a))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(INK))
+                            .child("上次任务未完整结束（进度已保存在本地交接文件）"),
+                    )
+                    .child(
+                        h().gap_2()
+                            .child(btn_ghost("resume-now", "↻ 继续执行", None, cx, |this, _, w, cx| this.resume_interrupted(w, cx)))
+                            .child(btn_ghost("resume-dismiss", "忽略", None, cx, |this, _, _, cx| this.dismiss_checkpoint(cx))),
+                    ),
+            )
+        } else {
+            None
+        };
         let footer = h()
             .flex_shrink_0()
             .justify_center()
@@ -1563,6 +1590,7 @@ impl Workbench {
             .pb_4()
             .child(div().w_full().max_w(px(760.)).child(
                 v().gap_2()
+                    .when_some(resume_banner, |d, b| d.child(b))
                     .when_some(prefix_menu, |d, m| d.child(m))
                     .child(self.composer(false, cx)),
             ));

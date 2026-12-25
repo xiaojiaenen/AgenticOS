@@ -223,12 +223,22 @@ pub fn local_tools(sandbox: LocalSandbox) -> Vec<Arc<dyn Tool>> {
                 if !result.decision.allowed {
                     return Err(AdkError::tool(result.decision.reason));
                 }
+                let failed = result.timed_out || result.exit_code != Some(0);
+                let hint = if result.timed_out {
+                    "命令超时已被沙箱终止：请拆分任务或缩小范围，不要原样重跑。".to_string()
+                } else if failed {
+                    "命令退出码非 0：先阅读 stderr 定位原因，修正命令后再试；相同命令不要连续重跑超过两次。".to_string()
+                } else {
+                    String::new()
+                };
                 Ok(json!({
+                    "ok": !failed,
                     "exit_code": result.exit_code,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
                     "truncated": result.truncated,
                     "sandbox": result.decision.mode.as_str(),
+                    "hint": hint,
                 }))
             }
         },

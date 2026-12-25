@@ -11,9 +11,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
-use adk_core::{Content, Event, Part, RunConfig, SessionId, Tool, UserId};
+use adk_core::{Content, Event, Part, RetryBudget, RunConfig, SessionId, Tool, UserId};
 use adk_core::identity::{AdkIdentity, AppName, SessionId as IdentitySessionId, UserId as IdentityUserId};
-use adk_model::OpenAIClient;
+use adk_model::{OpenAIClient, RetryConfig};
 use adk_runner::Runner;
 use adk_session::{CreateRequest, GetRequest, InMemorySessionService};
 use futures::StreamExt;
@@ -29,11 +29,14 @@ use crate::context::{
 use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
 use crate::guard::RunGuard;
-use crate::handoff::{HandoffStore, handoff_tools};
+use crate::handoff::{
+    HandoffStore, MAX_CHECKPOINT_RESUMES, RunCheckpoint, handoff_tools, resume_prompt_for,
+};
 use crate::hooks::{HookPoint, HookRegistry, HookedToolPolicy};
 use crate::mcp::McpRegistry;
 use crate::plan::{PlanStore, plan_tools};
 use crate::policy::OnlineToolPolicy;
+use crate::recovery::{FailureTracker, tool_error_callback};
 use crate::sandbox::{LocalSandbox, SandboxMode};
 use crate::subagent::{SubAgentContext, subagent_tools};
 use crate::tools::{cloud_tools, local_tools, skill_tools};
@@ -46,6 +49,48 @@ const STARTUP_RETRY_DELAY_MS: u64 = 300;
 
 fn should_retry_startup(attempt: usize) -> bool {
     attempt < MAX_STARTUP_ATTEMPTS
+}
+
+/// Single-request retry policy: at most one in-place retry per model so a broken
+/// primary is handed over to a fallback model quickly instead of stalling on
+/// long provider Retry-After backoffs (429/503).
+fn model_retry_config() -> RetryConfig {
+    RetryConfig {
+        enabled: true,
+        max_retries: 1,
+        initial_delay: Duration::from_millis(200),
+        max_delay: Duration::from_secs(1),
+        max_server_delay: Duration::from_secs(2),
+        backoff_multiplier: 2.0,
+    }
+}
+
+/// Parse comma/space separated backup model names, deduplicated and trimmed.
+pub fn parse_fallback_models(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split([',', ';', '\n']) {
+        let name = part.trim();
+        if !name.is_empty() && !out.iter().any(|m| m == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Full failover chain: primary model first, then distinct backup models.
+pub fn build_model_chain(primary: &str, fallbacks: &[String]) -> Vec<String> {
+    let mut chain = Vec::new();
+    let primary = primary.trim();
+    if !primary.is_empty() {
+        chain.push(primary.to_string());
+    }
+    for f in fallbacks {
+        let f = f.trim();
+        if !f.is_empty() && !chain.iter().any(|m| m == f) {
+            chain.push(f.to_string());
+        }
+    }
+    chain
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +107,50 @@ pub struct RuntimeConfig {
     pub max_run_seconds: u64,
     /// Local desktop sandbox mode (never delegates to a cloud sandbox).
     pub sandbox_mode: SandboxMode,
+    /// Backup model names on the same server model endpoint, tried in order
+    /// when the primary model is unreachable before any output/tool side effect.
+    pub fallback_models: Vec<String>,
+}
+
+/// Build an agent runner for any model in the failover chain while reusing the
+/// exact same session service, tool policy and tools.
+#[derive(Clone)]
+pub(crate) struct RunnerFactory {
+    pub model_base_url: String,
+    pub api_key: String,
+    pub instruction: String,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub mcp: Arc<McpRegistry>,
+    pub run_config: RunConfig,
+    pub sessions: Arc<dyn adk_session::SessionService>,
+}
+
+impl RunnerFactory {
+    pub fn build_for_model(&self, model_name: &str) -> Result<Arc<Runner>, String> {
+        let model = Arc::new(
+            OpenAIClient::compatible(&self.api_key, &self.model_base_url, model_name)
+                .map_err(|e| e.to_string())?
+                .with_retry_config(model_retry_config()),
+        );
+        let mut builder = LlmAgentBuilder::new("agenticos")
+            .model(model)
+            .instruction(self.instruction.clone())
+            .on_tool_error(tool_error_callback(Arc::new(FailureTracker::new())))
+            .default_retry_budget(RetryBudget::new(1, Duration::from_millis(300)))
+            .toolset(self.mcp.manager());
+        for tool in &self.tools {
+            builder = builder.tool(tool.clone());
+        }
+        let agent = Arc::new(builder.build().map_err(|e| e.to_string())?);
+        let runner = Runner::builder()
+            .app_name("agenticos")
+            .agent(agent)
+            .session_service(self.sessions.clone())
+            .run_config(self.run_config.clone())
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(runner))
+    }
 }
 
 /// One prior conversation turn restored from the local SQLite history.
@@ -91,6 +180,9 @@ impl RuntimeConfig {
             max_steps: crate::guard::DEFAULT_MAX_STEPS,
             max_run_seconds: crate::guard::DEFAULT_MAX_RUN_SECONDS,
             sandbox_mode: SandboxMode::Standard,
+            fallback_models: parse_fallback_models(
+                &std::env::var("AGENTICOS_FALLBACK_MODELS").unwrap_or_default(),
+            ),
         }
     }
 }
@@ -109,6 +201,14 @@ pub enum RuntimeError {
     ModelNotConfigured,
     #[error("invalid workspace: {0}")]
     WorkspaceInvalid(String),
+    #[error("checkpoint error: {0}")]
+    Checkpoint(String),
+}
+
+enum RunFinish {
+    Completed,
+    Cancelled { notify: bool },
+    Failed(String),
 }
 
 pub struct AgenticosRuntime {
@@ -153,8 +253,28 @@ impl AgenticosRuntime {
         }
     }
 
+    /// Ordered model candidates: primary first, then configured backups.
+    pub fn model_chain(&self) -> Vec<String> {
+        build_model_chain(&self.config.model, &self.config.fallback_models)
+    }
+
+    pub fn fallback_models(&self) -> &[String] {
+        &self.config.fallback_models
+    }
+
+    pub fn set_fallback_models(&mut self, models: Vec<String>) {
+        self.config.fallback_models = build_model_chain("", &models);
+    }
+
     pub fn control(&self) -> &Arc<ControlPlane> {
         &self.control
+    }
+
+    /// Set an already-obtained access token locally without a network round-trip.
+    pub fn set_auth_token(&mut self, token: &str) {
+        if let Ok(plane) = ControlPlane::new(&self.config.control_url) {
+            self.control = Arc::new(plane.with_token(token));
+        }
     }
 
     pub fn approvals(&self) -> &Arc<ApprovalBridge> {
@@ -323,7 +443,7 @@ impl AgenticosRuntime {
         Ok(())
     }
 
-    fn build_runner(&mut self) -> Result<(), RuntimeError> {
+    pub(crate) fn build_runner(&mut self) -> Result<(), RuntimeError> {
         if self.config.model.trim().is_empty() {
             return Err(RuntimeError::ModelNotConfigured);
         }
@@ -338,7 +458,7 @@ impl AgenticosRuntime {
             api_key,
             &self.config.model_base_url,
             &self.config.model,
-        )?);
+        )?.with_retry_config(model_retry_config()));
         self.model_client = Some(model.clone());
 
         let sandbox = LocalSandbox::new(
@@ -378,6 +498,8 @@ impl AgenticosRuntime {
         let mut builder = LlmAgentBuilder::new("agenticos")
             .model(model)
             .instruction(self.config.instruction.clone())
+            .on_tool_error(tool_error_callback(Arc::new(FailureTracker::new())))
+            .default_retry_budget(RetryBudget::new(1, Duration::from_millis(300)))
             .toolset(self.mcp.manager());
         for tool in tools {
             builder = builder.tool(tool);
@@ -402,6 +524,54 @@ impl AgenticosRuntime {
             .build()?;
         self.runner = Some(Arc::new(runner));
         Ok(())
+    }
+
+    /// Snapshot a factory from the current runtime so a run can switch to a
+    /// backup model mid-flight without losing session history or policy.
+    pub(crate) fn runner_factory(&self, sessions: Arc<dyn adk_session::SessionService>) -> Result<RunnerFactory, RuntimeError> {
+        let runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?;
+        let _ = runner;
+        let api_key = if self.config.api_key.is_empty() {
+            self.control.token().unwrap_or_else(|| "desktop-client".into())
+        } else {
+            self.config.api_key.clone()
+        };
+        let policy = Arc::new(HookedToolPolicy::new(
+            OnlineToolPolicy::new(self.control.clone()),
+            self.hooks.clone(),
+        ));
+        let run_config = RunConfig::builder()
+            .tool_policy(policy)
+            .tool_confirmation_handler(self.approvals.clone())
+            .build();
+        let sandbox = self.sandbox.clone();
+        let mut tools: Vec<Arc<dyn Tool>> = local_tools(sandbox.clone());
+        tools.extend(cloud_tools(self.control.clone()));
+        tools.extend(skill_tools(self.skills.clone()));
+        tools.extend(plan_tools(self.plans.clone()));
+        tools.extend(handoff_tools(self.handoff.clone()));
+        tools.extend(verify_tools(sandbox.clone(), self.events.clone()));
+        if let Some(model_client) = &self.model_client {
+            tools.extend(subagent_tools(SubAgentContext {
+                model: model_client.clone(),
+                control: self.control.clone(),
+                approvals: self.approvals.clone(),
+                mcp: self.mcp.clone(),
+                skills: self.skills.clone(),
+                sandbox: sandbox.clone(),
+                hooks: self.hooks.clone(),
+                events: self.events.clone(),
+            }, self.events.clone()));
+        }
+        Ok(RunnerFactory {
+            model_base_url: self.config.model_base_url.clone(),
+            api_key,
+            instruction: self.config.instruction.clone(),
+            tools,
+            mcp: self.mcp.clone(),
+            run_config,
+            sessions,
+        })
     }
 
     async fn ensure_session(
@@ -500,7 +670,7 @@ impl AgenticosRuntime {
         // Keep the unused sender alive for the whole run: a dropped watch sender
         // is interpreted as cancellation by the event loop.
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.submit_inner(user_id, session_id, prompt, out, cancel_rx, Some(cancel_tx))
+        self.submit_inner(user_id, session_id, prompt, None, out, cancel_rx, Some(cancel_tx))
             .await
     }
 
@@ -515,19 +685,60 @@ impl AgenticosRuntime {
         out: mpsc::UnboundedSender<CoreEvent>,
         cancel: watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
-        self.submit_inner(user_id, session_id, prompt, out, cancel, None).await
+        self.submit_inner(user_id, session_id, prompt, None, out, cancel, None).await
     }
 
+    /// Resume an interrupted task from its persisted checkpoint on disk.
+    /// Safe across process restarts; bounded by `MAX_CHECKPOINT_RESUMES`.
+    pub async fn resume_checkpoint(
+        &self,
+        user_id: String,
+        session_id: String,
+        out: mpsc::UnboundedSender<CoreEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), RuntimeError> {
+        let Some(mut cp) = self.handoff.read_checkpoint(&session_id) else {
+            return Err(RuntimeError::Checkpoint("当前会话没有可续跑的中断检查点".into()));
+        };
+        if cp.resume_count >= MAX_CHECKPOINT_RESUMES {
+            return Err(RuntimeError::Checkpoint(format!(
+                "该任务已续跑 {} 次仍未完成，请先查看进度文件或调整要求",
+                cp.resume_count
+            )));
+        }
+        cp.resume_count += 1;
+        cp.updated_at_ms = crate::transcript::now_ms();
+        let _ = self.handoff.write_checkpoint(&cp);
+        let prompt = resume_prompt_for(&cp);
+        let origin = cp.prompt.clone();
+        self.submit_inner(user_id, session_id, prompt, Some(origin), out, cancel, None)
+            .await
+    }
+
+    pub fn has_checkpoint(&self, session_id: &str) -> bool {
+        self.handoff.read_checkpoint(session_id).is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn submit_inner(
         &self,
         user_id: String,
         session_id: String,
         prompt: String,
+        origin_prompt: Option<String>,
         out: mpsc::UnboundedSender<CoreEvent>,
         mut cancel: watch::Receiver<bool>,
         keepalive: Option<watch::Sender<bool>>,
     ) -> Result<(), RuntimeError> {
-        let runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?.clone();
+        let default_runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?.clone();
+        let sessions = default_runner.session_service().clone();
+        self.ensure_session(&sessions, &user_id, &session_id).await?;
+        let factory = self.runner_factory(sessions.clone())?;
+        let model_chain = self.model_chain();
+        if model_chain.is_empty() {
+            return Err(RuntimeError::ModelNotConfigured);
+        }
+
         let transcript = Arc::new(crate::transcript::TranscriptRecorder::new(
             &self.config.workspace,
             &session_id,
@@ -535,9 +746,6 @@ impl AgenticosRuntime {
         let user_message = CoreEvent::UserMessage { text: prompt.clone() };
         transcript.record(&user_message);
         let _ = out.send(user_message);
-
-        let sessions = runner.session_service();
-        self.ensure_session(&sessions, &user_id, &session_id).await?;
 
         let identity = AdkIdentity::new(
             AppName::try_from("agenticos").map_err(|e| RuntimeError::Identity(e.to_string()))?,
@@ -548,7 +756,7 @@ impl AgenticosRuntime {
             Ok(v) => v,
             Err(e) => return Err(RuntimeError::Identity(e.to_string())),
         };
-        let sid = match SessionId::new(session_id) {
+        let sid = match SessionId::new(session_id.clone()) {
             Ok(v) => v,
             Err(e) => return Err(RuntimeError::Identity(e.to_string())),
         };
@@ -558,10 +766,12 @@ impl AgenticosRuntime {
             DEFAULT_COMPACTION_THRESHOLD_CHARS,
             DEFAULT_KEEP_RECENT_EVENTS,
         ).await {
-            let _ = out.send(CoreEvent::ContextCompacted {
+            let compacted = CoreEvent::ContextCompacted {
                 saved_chars: stats.saved_chars,
                 removed_events: stats.removed_events,
-            });
+            };
+            transcript.record(&compacted);
+            let _ = out.send(compacted);
         }
 
         let max_steps = self.config.max_steps;
@@ -569,69 +779,115 @@ impl AgenticosRuntime {
         let hooks = self.hooks.clone();
         let plans = self.plans.clone();
         let handoff = self.handoff.clone();
-        let run_sessions = sessions.clone();
-        let run_identity = identity.clone();
+        let origin_goal = origin_prompt.unwrap_or_else(|| prompt.clone());
         tokio::spawn(async move {
             let _keepalive = keepalive;
-            let mut attempt = 0usize;
-            let mut stream = loop {
-                match runner.run_with_config(
-                    uid.clone(),
-                    sid.clone(),
-                    user_content(&prompt),
-                    None,
-                ).await {
-                    Ok(stream) => break stream,
-                    Err(err) => {
-                        attempt += 1;
-                        if !should_retry_startup(attempt) || *cancel.borrow() || cancel.changed().await.is_err() {
-                            let _ = hooks
-                                .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": true }))
-                                .await;
-                            handoff.on_stop(&plans.snapshot()).await;
-                            let error = CoreEvent::Error { message: err.to_string() };
-                            let completed = CoreEvent::TurnCompleted { interrupted: true };
-                            transcript.record(&error);
-                            transcript.record(&completed);
-                            let _ = out.send(error);
-                            let _ = out.send(completed);
-                            return;
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(STARTUP_RETRY_DELAY_MS)) => {}
-                            changed = cancel.changed() => {
-                                if changed.is_err() || *cancel.borrow() {
-                                    return;
+            let run_out = out.clone();
+            let run_transcript = transcript.clone();
+            let emit = |ev: CoreEvent| {
+                run_transcript.record(&ev);
+                run_out.send(ev)
+            };
+            let save_checkpoint = |reason: &str| {
+                let previous = handoff.read_checkpoint(&session_id);
+                let remaining = plans.snapshot().into_iter()
+                    .filter(|s| s.status != "done")
+                    .map(|s| s.step)
+                    .collect();
+                handoff.write_checkpoint(&RunCheckpoint {
+                    session_id: session_id.clone(),
+                    prompt: origin_goal.clone(),
+                    remaining_steps: remaining,
+                    reason: reason.to_string(),
+                    updated_at_ms: crate::transcript::now_ms(),
+                    resume_count: previous.map(|p| p.resume_count).unwrap_or(0),
+                });
+            };
+
+            let mut guard = RunGuard::new(max_steps, max_run_seconds);
+            let deadline = guard.deadline();
+            let timeout_message = guard.timeout_message();
+            let mut model_idx = 0usize;
+            let mut current_runner = match factory.build_for_model(&model_chain[0]) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = hooks.run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": true })).await;
+                    let _ = emit(CoreEvent::Error { message: format!("构建模型客户端失败：{e}") });
+                    let _ = emit(CoreEvent::TurnCompleted { interrupted: true });
+                    return;
+                }
+            };
+            let mut input = prompt.clone();
+            let mut projection = ProjectionState::default();
+            let mut emitted_user_visible = false;
+
+            let finish: RunFinish = 'model_loop: loop {
+                let mut stream = None;
+                let mut attempt = 0usize;
+                while stream.is_none() {
+                    if *cancel.borrow() {
+                        break 'model_loop RunFinish::Cancelled { notify: true };
+                    }
+                    match current_runner.run_with_config(
+                        uid.clone(),
+                        sid.clone(),
+                        user_content(&input),
+                        None,
+                    ).await {
+                        Ok(s) => stream = Some(s),
+                        Err(err) => {
+                            attempt += 1;
+                            if should_retry_startup(attempt) && !*cancel.borrow() {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(STARTUP_RETRY_DELAY_MS)) => {}
+                                    changed = cancel.changed() => {
+                                        if changed.is_err() || *cancel.borrow() {
+                                            break 'model_loop RunFinish::Cancelled { notify: true };
+                                        }
+                                    }
                                 }
+                                continue;
                             }
+                            // Startup failed repeatedly: move to the next backup model.
+                            if model_idx + 1 < model_chain.len() {
+                                let prev = model_chain[model_idx].clone();
+                                model_idx += 1;
+                                let next = model_chain[model_idx].clone();
+                                let reason = format!("模型 {prev} 启动失败（{err}），已切换至 {next}");
+                                match factory.build_for_model(&next) {
+                                    Ok(r) => current_runner = r,
+                                    Err(_) => continue,
+                                }
+                                input = format!(
+                                    "[自动切换至备用模型] 上一模型暂时不可用。请完成以下任务：{origin_goal}"
+                                );
+                                attempt = 0;
+                                let _ = emit(CoreEvent::ModelSwitched { from: prev, to: next, reason });
+                                continue;
+                            }
+                            break 'model_loop RunFinish::Failed(format!(
+                                "模型 {} 暂时不可用：{err}",
+                                model_chain[model_idx]
+                            ));
                         }
                     }
                 }
-            };
-            let guard = RunGuard::new(max_steps, max_run_seconds);
-            let deadline = guard.deadline();
-            let timeout_message = guard.timeout_message();
-            let run_out = out.clone();
-            let run_hooks = hooks.clone();
-            let run_transcript = transcript.clone();
-            let run = async move {
-                let mut guard = guard;
-                let mut projection = ProjectionState::default();
+                let mut stream = stream.unwrap();
                 loop {
                     let item = tokio::select! {
                         biased;
                         changed = cancel.changed() => {
                             if changed.is_err() || *cancel.borrow() {
-                                return Ok(());
+                                break 'model_loop RunFinish::Cancelled { notify: true };
                             }
                             continue;
                         }
                         _ = tokio::time::sleep_until(deadline.into()), if max_run_seconds > 0 => {
-                            return Err(timeout_message);
+                            break 'model_loop RunFinish::Failed(timeout_message.clone());
                         }
                         item = stream.next() => match item {
                             Some(item) => item,
-                            None => return Ok(()),
+                            None => break 'model_loop RunFinish::Completed,
                         },
                     };
                     match item {
@@ -640,24 +896,21 @@ impl AgenticosRuntime {
                                 .llm_response
                                 .content
                                 .as_ref()
-                                .map(|c| {
-                                    c.parts
-                                        .iter()
-                                        .filter(|p| matches!(p, Part::FunctionCall { .. }))
-                                        .count()
-                                })
+                                .map(|c| c.parts.iter().filter(|p| matches!(p, Part::FunctionCall { .. })).count())
                                 .unwrap_or(0);
                             if calls > 0 {
                                 if let Some(message) = guard.note_steps(calls) {
-                                    return Err(message);
+                                    break 'model_loop RunFinish::Failed(message);
                                 }
                             }
-                            for core in from_adk_event_stateful(&event, &mut projection) {
+                            let cores = from_adk_event_stateful(&event, &mut projection);
+                            let turn_done_ok = cores.iter().any(|c| matches!(c, CoreEvent::TurnCompleted { interrupted: false }));
+                            for core in cores {
                                 if let CoreEvent::ToolResult { tool, ok, output, .. } = &core {
                                     let hook_ctx = serde_json::json!({
                                         "tool": tool, "ok": ok, "output": output,
                                     });
-                                    let post_hooks = run_hooks.clone();
+                                    let post_hooks = hooks.clone();
                                     let tool_name = tool.clone();
                                     tokio::spawn(async move {
                                         let _ = post_hooks
@@ -665,47 +918,75 @@ impl AgenticosRuntime {
                                             .await;
                                     });
                                 }
-                                run_transcript.record(&core);
-                                if run_out.send(core).is_err() {
-                                    return Ok(());
+                                let visible = matches!(core, CoreEvent::TextDelta { .. } | CoreEvent::ToolCall { .. });
+                                if emit(core).is_err() {
+                                    break 'model_loop RunFinish::Cancelled { notify: false };
+                                }
+                                if visible {
+                                    emitted_user_visible = true;
                                 }
                             }
+                            if turn_done_ok {
+                                break 'model_loop RunFinish::Completed;
+                            }
                             if let Some(stats) = maybe_compact_after_turn(
-                                &run_sessions,
-                                &run_identity,
+                                &sessions,
+                                &identity,
                                 &event,
                                 DEFAULT_COMPACTION_THRESHOLD_CHARS,
                                 DEFAULT_KEEP_RECENT_EVENTS,
                             ).await {
-                                let compacted = CoreEvent::ContextCompacted {
+                                let _ = emit(CoreEvent::ContextCompacted {
                                     saved_chars: stats.saved_chars,
                                     removed_events: stats.removed_events,
-                                };
-                                run_transcript.record(&compacted);
-                                let _ = run_out.send(compacted);
+                                });
                             }
                         }
                         Err(err) => {
-                            return Err(format!("运行失败：{err}"));
+                            // Only fail over when nothing has been sent to the user yet,
+                            // so a mid-stream switch never duplicates text or tool effects.
+                            if !emitted_user_visible && model_idx + 1 < model_chain.len() && !*cancel.borrow() {
+                                let prev = model_chain[model_idx].clone();
+                                model_idx += 1;
+                                let next = model_chain[model_idx].clone();
+                                let reason = format!("模型 {prev} 请求失败（{err}），已自动切换至 {next}");
+                                match factory.build_for_model(&next) {
+                                    Ok(r) => {
+                                        current_runner = r;
+                                        projection = ProjectionState::default();
+                                        input = format!(
+                                            "[自动切换至备用模型] 主模型请求失败。请继续完成以下原始任务：{origin_goal}"
+                                        );
+                                        let _ = emit(CoreEvent::ModelSwitched { from: prev, to: next, reason });
+                                        continue 'model_loop;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            break 'model_loop RunFinish::Failed(format!("运行失败：{err}"));
                         }
                     }
                 }
             };
-            let abort = match run.await {
-                Ok(()) => None,
-                Err(message) => Some(message),
-            };
-            let _ = hooks
-                .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": abort.is_some() }))
-                .await;
+
+            let interrupted = !matches!(finish, RunFinish::Completed);
+            let _ = hooks.run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": interrupted })).await;
             handoff.on_stop(&plans.snapshot()).await;
-            if let Some(message) = abort {
-                let error = CoreEvent::Error { message };
-                let completed = CoreEvent::TurnCompleted { interrupted: true };
-                transcript.record(&error);
-                transcript.record(&completed);
-                let _ = out.send(error);
-                let _ = out.send(completed);
+            match finish {
+                RunFinish::Completed => {
+                    handoff.clear_checkpoint(&session_id);
+                }
+                RunFinish::Cancelled { notify } => {
+                    save_checkpoint("用户主动停止");
+                    if notify {
+                        let _ = emit(CoreEvent::TurnCompleted { interrupted: true });
+                    }
+                }
+                RunFinish::Failed(message) => {
+                    save_checkpoint(&message);
+                    let _ = emit(CoreEvent::Error { message });
+                    let _ = emit(CoreEvent::TurnCompleted { interrupted: true });
+                }
             }
         });
         Ok(())
@@ -798,7 +1079,10 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(CoreEvent::UserMessage { .. })));
         cancel_tx.send(true).unwrap();
         let next = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
-        assert!(matches!(next, Ok(None) | Err(_)), "cancelled run must not emit further events");
+        assert!(
+            matches!(next, Ok(Some(CoreEvent::TurnCompleted { interrupted: true })) | Ok(None) | Err(_)),
+            "cancelled run must close the turn without hanging or emitting content"
+        );
     }
 
     #[tokio::test]
@@ -840,5 +1124,141 @@ mod tests {
         assert!(collect.is_ok(), "run timeout must close the turn");
         assert!(events.iter().any(|e| matches!(e, CoreEvent::Error { message } if message.contains("超过 1 秒"))));
         assert!(matches!(events.last(), Some(CoreEvent::TurnCompleted { interrupted: true })));
+    }
+
+    #[tokio::test]
+    async fn tool_failure_self_recovery_feeds_hint_back_to_model() {
+        use crate::testkit::{MockReply, runtime_for_mock, start_mock_model};
+
+        let mock = start_mock_model(vec![
+            MockReply::ToolCall { name: "read_file".into(), args: serde_json::json!({ "path": "missing.txt" }) },
+            MockReply::ToolCall { name: "read_file".into(), args: serde_json::json!({ "path": "hello.txt" }) },
+            MockReply::Text("已找到 hello.txt 的内容。".into()),
+        ]).await;
+        let ws = std::env::temp_dir().join(format!("agenticos-recovery-{}", crate::transcript::now_ms()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "存在的内容-4242").unwrap();
+        let (rt, _rx) = runtime_for_mock(&mock, "mock-primary", ws.clone()).await;
+        let (collect_tx, mut collect_rx) = mpsc::unbounded_channel();
+        let rt_submit = rt.submit("u1".into(), "s-recover-e2e".into(), "读一下 missing.txt".into(), collect_tx).await;
+        assert!(rt_submit.is_ok());
+        let mut events = Vec::new();
+        let collect = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(event) = collect_rx.recv().await {
+                let done = matches!(&event, CoreEvent::TurnCompleted { .. });
+                events.push(event);
+                if done { break; }
+            }
+        }).await;
+        assert!(collect.is_ok(), "self-recovery run must finish");
+
+        let reqs = mock.requests.lock().unwrap();
+        assert!(reqs.len() >= 3, "model must be called again after each tool result");
+        let second = serde_json::to_string(&reqs[1]).unwrap();
+        assert!(second.contains("not_found"), "model must see error_kind: {second}");
+        assert!(second.contains("hint"), "model must see recovery hint");
+
+        let failed_tool_result = events.iter().any(|e| matches!(e, CoreEvent::ToolResult { ok: false, .. }));
+        assert!(failed_tool_result, "UI must see ToolResult ok=false");
+        let recovered_tool_result = events.iter().any(|e| matches!(e, CoreEvent::ToolResult { ok: true, output, .. } if output.contains("存在的内容-4242")));
+        assert!(recovered_tool_result, "model must succeed on the corrected call");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn interrupted_run_writes_checkpoint_and_resume_completes() {
+        use crate::testkit::{MockReply, runtime_for_mock, start_mock_model};
+
+        let mock = start_mock_model(vec![
+            MockReply::Status(503, "upstream overloaded".into()),
+            MockReply::Status(503, "upstream overloaded".into()),
+            MockReply::Text("续跑后已完成任务-7788".into()),
+        ]).await;
+        let ws = std::env::temp_dir().join(format!("agenticos-cp-e2e-{}", crate::transcript::now_ms()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let (rt, _rx) = runtime_for_mock(&mock, "mock-primary", ws.clone()).await;
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        rt.submit("u1".into(), "s-cp".into(), "写一份报告".into(), tx1).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut all = Vec::new();
+            while let Some(ev) = rx1.recv().await {
+                let done = matches!(ev, CoreEvent::TurnCompleted { .. });
+                all.push(ev);
+                if done { break; }
+            }
+            all
+        }).await.expect("first run must finish with interruption");
+        assert!(matches!(first.last(), Some(CoreEvent::TurnCompleted { interrupted: true })), "{first:?}");
+        assert!(rt.has_checkpoint("s-cp"), "interrupted run must persist a checkpoint");
+
+        // Resume from the checkpoint in a brand-new turn.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        rt.resume_checkpoint("u1".into(), "s-cp".into(), tx2, cancel_rx).await.unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut all = Vec::new();
+            while let Some(ev) = rx2.recv().await {
+                let done = matches!(ev, CoreEvent::TurnCompleted { .. });
+                all.push(ev);
+                if done { break; }
+            }
+            all
+        }).await.expect("resume run must finish");
+        drop(cancel_tx);
+        assert!(matches!(second.last(), Some(CoreEvent::TurnCompleted { interrupted: false })), "{second:?}");
+        assert!(!rt.has_checkpoint("s-cp"), "completed resume must clear checkpoint");
+        assert!(second.iter().any(|e| matches!(e, CoreEvent::TextDelta { text } if text.contains("续跑后已完成任务-7788"))));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn primary_503_fails_over_to_backup_model_without_losing_session() {
+        use crate::testkit::{MockReply, runtime_for_mock, start_mock_model};
+
+        let mock = start_mock_model(vec![
+            MockReply::Status(503, "primary down".into()),
+            MockReply::Status(503, "primary down".into()),
+            MockReply::Text("备用模型已接手-9900".into()),
+        ]).await;
+        let ws = std::env::temp_dir().join(format!("agenticos-fb-{}", crate::transcript::now_ms()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let (mut rt, _rx) = runtime_for_mock(&mock, "mock-primary", ws.clone()).await;
+        rt.set_fallback_models(vec!["mock-backup".into(), "mock-primary".into()]);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        rt.submit("u1".into(), "s-fb".into(), "你好".into(), tx).await.unwrap();
+        let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut all = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                let done = matches!(ev, CoreEvent::TurnCompleted { .. });
+                all.push(ev);
+                if done { break; }
+            }
+            all
+        }).await.expect("failover run must finish");
+
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::ModelSwitched { from, to, .. } if from == "mock-primary" && to == "mock-backup")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::TextDelta { text } if text.contains("备用模型已接手-9900"))));
+        assert!(matches!(events.last(), Some(CoreEvent::TurnCompleted { interrupted: false })));
+        {
+            let reqs = mock.requests.lock().unwrap();
+            assert_eq!(reqs[0]["model"], "mock-primary");
+            assert_eq!(reqs[2]["model"], "mock-backup");
+            // Session history must survive the model switch: the new model sees the original user prompt.
+            let body2 = serde_json::to_string(&reqs[2]).unwrap();
+            assert!(body2.contains("你好"), "session history lost across fallback: {body2}");
+        }
+        assert!(!rt.has_checkpoint("s-fb"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn model_chain_dedupes_and_orders_primary_first() {
+        assert_eq!(
+            build_model_chain("m1", &["m2".into(), "m1".into(), " m3 ".into(), "".into()]),
+            vec!["m1", "m2", "m3"]
+        );
+        assert_eq!(parse_fallback_models("a, b, a\n c"), vec!["a", "b", "c"]);
     }
 }

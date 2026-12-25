@@ -28,6 +28,7 @@ pub enum CoreEvent {
     ApprovalRequired { id: String, tool: String, args: Value, fingerprint: String },
     ApprovalResolved { id: String, decision: String },
     Error { message: String },
+    ModelSwitched { from: String, to: String, reason: String },
     TurnCompleted { interrupted: bool },
     /// Working plan updated by `update_plan` (also mirrored to handoff ledger).
     PlanUpdated { steps: Vec<PlanStep> },
@@ -122,10 +123,11 @@ pub fn from_adk_event_stateful(event: &Event, state: &mut ProjectionState) -> Ve
             }
             Part::FunctionResponse { id, function_response, .. } => {
                 let response = &function_response.response;
-                let ok = !response
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|e| !e.is_empty());
+                let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                    && !response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| !e.is_empty());
                 out.push(CoreEvent::ToolResult {
                     id: id.clone().unwrap_or_default(),
                     tool: function_response.name.clone(),

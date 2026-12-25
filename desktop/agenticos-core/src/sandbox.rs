@@ -296,9 +296,19 @@ impl LocalSandbox {
             }
         };
         let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/C")
-            .arg(command)
-            .current_dir(&dir)
+        cmd.arg("/D").arg("/S").arg("/C");
+        #[cfg(windows)]
+        {
+            // Pass the whole command verbatim inside one outer quote pair so cmd
+            // strips only the outer quotes. `.arg()` would escape inner quotes as
+            // `\"`, which cmd.exe passes literally and breaks quoted commands.
+            cmd.raw_arg(format!("\"{command}\""));
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.arg(command);
+        }
+        cmd.current_dir(&dir)
             .env_remove("AWS_SECRET_ACCESS_KEY")
             .env_remove("GITHUB_TOKEN")
             .env_remove("OPENAI_API_KEY")
@@ -466,6 +476,19 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[tokio::test]
+    async fn exec_preserves_inner_double_quotes_for_cmd() {
+        let root = std::env::temp_dir().join(format!("agenticos-quote-test-{}", uuid_like()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("answer.txt"), "value 42\n").unwrap();
+        let sb = LocalSandbox::new(root.clone(), SandboxMode::Standard);
+        let res = sb.exec("findstr /C:\"42\" answer.txt", 15).await;
+        assert!(res.decision.allowed);
+        assert_eq!(res.exit_code, Some(0), "stdout={} stderr={}", res.stdout, res.stderr);
+        assert!(res.stdout.contains("42"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn uuid_like() -> u128 {

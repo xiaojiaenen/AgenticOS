@@ -30,6 +30,39 @@ const LEDGER_FILE: &str = "task-ledger.json";
 const PROGRESS_FILE: &str = "PROGRESS.md";
 const MAX_PROGRESS_CHARS: usize = 8_000;
 const MAX_RESUME_CHARS: usize = 2_400;
+const CHECKPOINT_DIR: &str = "checkpoints";
+/// Max explicit resumes for one interrupted task before asking the user to intervene.
+pub const MAX_CHECKPOINT_RESUMES: u32 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunCheckpoint {
+    pub session_id: String,
+    pub prompt: String,
+    pub remaining_steps: Vec<String>,
+    pub reason: String,
+    pub updated_at_ms: u64,
+    pub resume_count: u32,
+}
+
+/// Compose the user-visible follow-up prompt that resumes an interrupted run.
+pub fn resume_prompt_for(cp: &RunCheckpoint) -> String {
+    let steps = if cp.remaining_steps.is_empty() {
+        "（暂无未完成的计划项，请根据交接文件自行核对剩余工作）".to_string()
+    } else {
+        cp.remaining_steps.join("；")
+    };
+    format!(
+        "[断点续跑 {}/{}] 上一次任务因「{}」中断。原始目标：{}\n\
+         未完成计划：{}\n\
+         请先查看 .agenticos/handoff/PROGRESS.md 与 task-ledger.json（如有）核对已完成进度，\
+         并检查工作区实际文件状态；不要重做已完成且已落盘的工作，直接从剩余步骤继续。",
+        cp.resume_count,
+        MAX_CHECKPOINT_RESUMES,
+        cp.reason,
+        cp.prompt.chars().take(400).collect::<String>(),
+        steps,
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskLedger {
@@ -170,6 +203,34 @@ impl HandoffStore {
             tracing::warn!(%err, "handoff ledger sync failed on stop");
         }
     }
+
+    pub fn checkpoint_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(CHECKPOINT_DIR)
+            .join(format!("{}.json", crate::transcript::sanitize_segment(session_id)))
+    }
+
+    pub fn write_checkpoint(&self, checkpoint: &RunCheckpoint) -> bool {
+        let Some(parent) = self.checkpoint_path(&checkpoint.session_id).parent().map(Path::to_path_buf) else {
+            return false;
+        };
+        if std::fs::create_dir_all(&parent).is_err() {
+            return false;
+        }
+        match serde_json::to_string_pretty(checkpoint) {
+            Ok(raw) => std::fs::write(self.checkpoint_path(&checkpoint.session_id), raw).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    pub fn read_checkpoint(&self, session_id: &str) -> Option<RunCheckpoint> {
+        let raw = std::fs::read_to_string(self.checkpoint_path(session_id)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn clear_checkpoint(&self, session_id: &str) {
+        let _ = std::fs::remove_file(self.checkpoint_path(session_id));
+    }
 }
 
 pub fn handoff_tools(store: Arc<HandoffStore>) -> Vec<Arc<dyn Tool>> {
@@ -263,5 +324,28 @@ mod tests {
         let store = HandoffStore::empty(root.clone());
         assert!(store.resume_context().await.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_roundtrip_and_resume_prompt() {
+        let base = std::env::temp_dir().join(format!("agenticos-cp-{}", crate::transcript::now_ms()));
+        let store = HandoffStore::empty(base.clone());
+        let cp = RunCheckpoint {
+            session_id: "s/../x".into(),
+            prompt: "整理 100 个文件".into(),
+            remaining_steps: vec!["处理剩余 60 个".into()],
+            reason: "用户主动停止".into(),
+            updated_at_ms: 1,
+            resume_count: 1,
+        };
+        assert!(store.write_checkpoint(&cp));
+        assert!(store.checkpoint_path(&cp.session_id).starts_with(&base));
+        assert_eq!(store.read_checkpoint("s/../x"), Some(cp.clone()));
+        let prompt = resume_prompt_for(&cp);
+        assert!(prompt.contains("整理 100 个文件") && prompt.contains("处理剩余 60 个"));
+        assert!(prompt.contains("断点续跑 1/5"));
+        store.clear_checkpoint("s/../x");
+        assert!(store.read_checkpoint("s/../x").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

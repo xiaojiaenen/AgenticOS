@@ -14,8 +14,10 @@ mod web_login;
 mod workbench;
 
 use agenticos_core::{
-    ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, RuntimeConfig,
-    SandboxMode, runtime::AgenticosRuntime,
+    ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, LocalSandbox,
+    RuntimeConfig, SandboxMode, TranscriptDiff, TranscriptReplay, TranscriptSummary, VerifyReport,
+    detect_checks, diff_transcripts, list_transcripts, parse_fallback_models, replay_transcript,
+    run_checks, runtime::AgenticosRuntime,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{AppContext as _, Context, Entity, *};
@@ -91,6 +93,7 @@ pub struct Workbench {
     login_password_mode: bool,
     approval_args: Entity<TextareaState>,
     approval_response: Entity<TextareaState>,
+    pub(crate) fallback_input: Entity<TextareaState>,
     rename_input: Entity<TextareaState>,
     pub(crate) prefix_menu: Option<PrefixMenu>,
     pub(crate) focus: FocusHandle,
@@ -103,6 +106,18 @@ pub struct Workbench {
     local_workbench: Option<workbench::LocalWorkbench>,
     pub(crate) catalog: Option<CatalogResponse>,
     pub(crate) sandbox_mode: SandboxMode,
+    pub(crate) fallback_models: Vec<String>,
+    pub(crate) auto_verify: bool,
+    pub(crate) verifying: bool,
+    pub(crate) verify_report: Option<std::sync::Arc<VerifyReport>>,
+    pub(crate) check_preview: Vec<String>,
+    turn_wrote_files: bool,
+    auto_fix_attempts: u32,
+    pub(crate) transcript_runs: Vec<TranscriptSummary>,
+    pub(crate) transcript_selected: usize,
+    pub(crate) transcript_compare: bool,
+    pub(crate) transcript_replay: Option<TranscriptReplay>,
+    pub(crate) transcript_diff: Option<TranscriptDiff>,
     pub(crate) dialog: Option<Dialog>,
     runtime: Option<Arc<tokio::sync::Mutex<AgenticosRuntime>>>,
     /// Cancellation signal for the currently running local agent loop.
@@ -129,6 +144,14 @@ pub enum Dialog {
     RespondApproval { remote_id: String },
     RejectApproval,
     RenameThread { index: usize },
+    TranscriptViewer,
+    LocalChecks,
+}
+
+/// Bounded verification auto-fix: only automatic runs with failures and at most
+/// two repair turns per user request are allowed to re-engage the model.
+pub(crate) fn should_auto_fix(automatic: bool, auto_verify: bool, has_failures: bool, attempts: u32) -> bool {
+    automatic && auto_verify && has_failures && attempts < 2
 }
 
 /// `/` suggestions list only installed Skills (the install catalog lives in
@@ -173,6 +196,7 @@ impl Workbench {
         let login_password = cx.new(|cx| TextareaState::new(window, cx).placeholder("密码"));
         let approval_args = cx.new(|cx| TextareaState::new(window, cx).placeholder("工具参数 JSON"));
         let approval_response = cx.new(|cx| TextareaState::new(window, cx).placeholder("输入你的答复，工具将不会执行"));
+        let fallback_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("备选模型名，逗号分隔，如 deepseek-chat, qwen-plus"));
         let rename_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("会话名称"));
 
         let input_subscription = cx.subscribe(
@@ -236,6 +260,7 @@ impl Workbench {
             login_password_mode: false,
             approval_args,
             approval_response,
+            fallback_input,
             rename_input,
             prefix_menu: None,
             focus: cx.focus_handle(),
@@ -249,6 +274,18 @@ impl Workbench {
             catalog: None,
             dialog: None,
             sandbox_mode: SandboxMode::Standard,
+            fallback_models: parse_fallback_models(&std::env::var("AGENTICOS_FALLBACK_MODELS").unwrap_or_default()),
+            auto_verify: false,
+            verifying: false,
+            verify_report: None,
+            check_preview: Vec::new(),
+            turn_wrote_files: false,
+            auto_fix_attempts: 0,
+            transcript_runs: Vec::new(),
+            transcript_selected: 0,
+            transcript_compare: false,
+            transcript_replay: None,
+            transcript_diff: None,
             runtime: None,
             run_cancel: None,
             approval_tx,
@@ -292,6 +329,8 @@ impl Workbench {
         let _ = store.save_setting(&uid, "workspace", &selected);
         let _ = store.save_setting(&uid, "verbosity", self.state.verbosity.code());
         let _ = store.save_setting(&uid, "sandbox_mode", self.sandbox_mode.as_str());
+        let _ = store.save_setting(&uid, "fallback_models", &self.fallback_models.join(", "));
+        let _ = store.save_setting(&uid, "auto_verify", if self.auto_verify { "1" } else { "0" });
     }
 
     pub(crate) fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,6 +378,7 @@ impl Workbench {
         self.web_login_pending = false;
         let mut config = RuntimeConfig::local(url, self.workspace.clone());
         config.sandbox_mode = self.sandbox_mode;
+        config.fallback_models = self.fallback_models.clone();
         let runtime = Arc::new(tokio::sync::Mutex::new(AgenticosRuntime::new(
             config,
             self.approval_tx.clone(),
@@ -416,6 +456,7 @@ impl Workbench {
         let listener = session.listener;
         let workspace = self.workspace.clone();
         let sandbox_mode = self.sandbox_mode;
+        let fallback_models = self.fallback_models.clone();
         let events_tx = self.approval_tx.clone();
         let window_handle = window.window_handle();
 
@@ -430,6 +471,7 @@ impl Workbench {
                     .map_err(|e| format!("本地回调任务异常：{e}"))??;
                     let mut config = RuntimeConfig::local(api_url, workspace);
                     config.sandbox_mode = sandbox_mode;
+                    config.fallback_models = fallback_models;
                     let runtime = Arc::new(tokio::sync::Mutex::new(AgenticosRuntime::new(
                         config,
                         events_tx,
@@ -558,6 +600,12 @@ impl Workbench {
             }
             if let Ok(Some(mode)) = store.load_setting(&uid, "sandbox_mode") {
                 self.sandbox_mode = SandboxMode::parse(&mode);
+            }
+            if let Ok(Some(raw)) = store.load_setting(&uid, "fallback_models") {
+                self.fallback_models = parse_fallback_models(&raw);
+            }
+            if let Ok(Some(raw)) = store.load_setting(&uid, "auto_verify") {
+                self.auto_verify = raw == "1" || raw == "true";
             }
         }
         self.user_email = user
@@ -811,6 +859,215 @@ impl Workbench {
         let label = if mode == SandboxMode::Strict { "严格（命令白名单）" } else { "标准（工作区 + 危险命令拦截）" };
         self.schedule_notice(&format!("本地沙箱已切换为：{label}"), cx);
         cx.notify();
+    }
+
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.fallback_models.join(", ");
+        self.fallback_input.update(cx, |s, cx| s.set_value(saved, window, cx));
+        self.dialog = Some(Dialog::Settings);
+        self.settle(cx);
+    }
+
+    pub(crate) fn save_fallback_models(&mut self, cx: &mut Context<Self>) {
+        let raw = self.fallback_input.read(cx).value().to_string();
+        let models = parse_fallback_models(&raw);
+        self.fallback_models = models.clone();
+        self.persist_prefs();
+        if let Some(runtime) = self.runtime.clone() {
+            tokio_rt().spawn(async move {
+                let mut guard = runtime.lock().await;
+                guard.set_fallback_models(models);
+            });
+        }
+        let label = if self.fallback_models.is_empty() {
+            "已清空备选模型".to_string()
+        } else {
+            format!("已保存 {} 个备选模型：{}", self.fallback_models.len(), self.fallback_models.join(" → "))
+        };
+        self.schedule_notice(&label, cx);
+    }
+
+    pub(crate) fn open_transcripts(&mut self, cx: &mut Context<Self>) {
+        self.transcript_selected = 0;
+        self.transcript_compare = false;
+        self.refresh_transcript_view();
+        self.dialog = Some(Dialog::TranscriptViewer);
+        self.settle(cx);
+    }
+
+    fn refresh_transcript_view(&mut self) {
+        let ws = self.workspace_root();
+        self.transcript_runs = list_transcripts(&ws);
+        self.transcript_replay = None;
+        self.transcript_diff = None;
+        if self.transcript_runs.is_empty() {
+            return;
+        }
+        self.transcript_selected = self.transcript_selected.min(self.transcript_runs.len() - 1);
+        let summary = &self.transcript_runs[self.transcript_selected];
+        let path = ws.join(".agenticos/transcripts").join(&summary.session).join(format!("{}.jsonl", summary.run));
+        self.transcript_replay = replay_transcript(&path);
+        if self.transcript_compare {
+            if let Some(other) = self.transcript_runs.get(self.transcript_selected + 1) {
+                let other_path = ws.join(".agenticos/transcripts").join(&other.session).join(format!("{}.jsonl", other.run));
+                if let (Some(cur), Some(prev)) = (&self.transcript_replay, replay_transcript(&other_path)) {
+                    self.transcript_diff = Some(diff_transcripts(&prev, cur));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn select_transcript(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.transcript_selected = index;
+        self.refresh_transcript_view();
+        self.settle(cx);
+    }
+
+    pub(crate) fn toggle_transcript_compare(&mut self, cx: &mut Context<Self>) {
+        self.transcript_compare = !self.transcript_compare;
+        self.refresh_transcript_view();
+        self.settle(cx);
+    }
+
+    pub(crate) fn open_local_checks(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace_root();
+        self.check_preview = detect_checks(&ws).into_iter().map(|s| format!("{} — {}", s.name, s.command)).collect();
+        self.dialog = Some(Dialog::LocalChecks);
+        self.settle(cx);
+    }
+
+    pub(crate) fn set_auto_verify(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_verify = enabled;
+        self.persist_prefs();
+        self.settle(cx);
+    }
+
+    /// Run deterministic local checks in the desktop sandbox and, when invoked
+    /// automatically after a completed turn that wrote files, hand failures back
+    /// to the model for bounded auto-fix (at most 2 attempts per user prompt).
+    pub(crate) fn run_local_checks(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if self.verifying {
+            return;
+        }
+        let ws = self.workspace_root();
+        if !ws.is_dir() {
+            self.schedule_notice("当前工作区目录不可用，无法运行检查", cx);
+            return;
+        }
+        let specs = detect_checks(&ws);
+        if specs.is_empty() {
+            self.schedule_notice("未检测到检查项（支持 Cargo.toml / package.json / pytest / Makefile）", cx);
+            return;
+        }
+        self.verifying = true;
+        self.verify_report = None;
+        self.settle(cx);
+        let mode = self.sandbox_mode;
+        let active_tid = self.state.active.and_then(|i| self.state.threads.get(i)).map(|t| t.id.clone());
+        let runtime = self.runtime.clone();
+        let auto_verify = self.auto_verify;
+        let auto_attempts = self.auto_fix_attempts;
+
+        cx.spawn(async move |this, cx| {
+            let handle = tokio_rt().spawn(async move {
+                let sandbox = LocalSandbox::new(ws, mode);
+                run_checks(&sandbox, &specs).await
+            });
+            let report = cx.background_spawn(handle).await.ok().map(std::sync::Arc::new);
+            let failed_details = report.as_ref().map(|r| {
+                r.results.iter().filter(|c| !c.passed).map(|c| {
+                    let tail: String = c.output.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+                    format!("- {}（命令 `{}`，退出码 {:?}）：\n{}", c.name, c.command, c.exit_code, tail)
+                }).collect::<Vec<_>>().join("\n")
+            }).unwrap_or_default();
+            let has_failures = report.as_ref().map(|r| r.failed > 0).unwrap_or(false);
+
+            let _ = this.update(cx, |this, cx| {
+                this.verifying = false;
+                this.verify_report = report.clone();
+                if should_auto_fix(automatic, auto_verify, has_failures, auto_attempts) {
+                    if let (Some(i), Some(tid)) = (this.state.active, active_tid.clone()) {
+                        let still_same = this.state.threads.get(i).map(|t| {
+                            t.id == tid && !t.running() && !t.approval().is_some_and(|a| a.pending())
+                        }).unwrap_or(false);
+                        if still_same {
+                            this.auto_fix_attempts += 1;
+                            let attempt_no = this.auto_fix_attempts;
+                            let prompt = format!(
+                                "【自动验证闭环 · 第 {attempt_no}/2 次自动修复】刚完成代码修改后自动运行本地检查未通过，请修复以下失败，并确保不破坏其他功能。修复完成后可调用 run_checks 复核：\n{failed_details}"
+                            );
+                            if this.state.begin_followup_turn(i, &tid, &prompt).is_some() {
+                                this.state.push_item(i, &tid, ItemKind::Status(format!("自动检查发现 {} 项失败，已交给 Agent 自动修复（{attempt_no}/2）", report.as_ref().map(|r| r.failed).unwrap_or(0))));
+                                this.persist_store();
+                                if let Some(runtime) = runtime.clone() {
+                                    this.submit_to_runtime(runtime, i, tid, prompt, cx);
+                                }
+                            }
+                        }
+                    }
+                }
+                this.settle(cx);
+            });
+        }).detach();
+    }
+
+    pub(crate) fn dismiss_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.state.active {
+            if let Some(thread) = self.state.threads.get_mut(index) {
+                thread.checkpoint_available = false;
+            }
+        }
+        self.settle(cx);
+    }
+
+    pub(crate) fn resume_interrupted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.set_notice("请先登录后再续跑任务", window, cx);
+            return;
+        };
+        let Some(index) = self.state.active else { return };
+        let thread_id = self.state.threads[index].id.clone();
+        if self.state.threads[index].running() {
+            return;
+        }
+        if self.state.threads[index].approval().is_some_and(|a| a.pending()) {
+            self.set_notice("先处理当前的审批，再继续修改", window, cx);
+            return;
+        }
+        if self.state.begin_followup_turn(index, &thread_id, "↻ 继续上次未完成的任务").is_none() {
+            return;
+        }
+        self.persist_store();
+        self.settle(cx);
+
+        if let Some(cancel) = self.run_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.run_cancel = Some(cancel_tx);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tid = thread_id.clone();
+        let uid = self.user_id.clone().unwrap_or_else(|| "desktop-user".into());
+        let history = self.history_for_thread(index);
+        tokio_rt().spawn(async move {
+            let guard = runtime.lock().await;
+            // A user-initiated stop writes the checkpoint asynchronously; allow a
+            // brief flush window so clicking "resume" immediately never races it.
+            for _ in 0..8 {
+                if guard.has_checkpoint(&tid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            if let Err(err) = guard.restore_history(uid.clone(), tid.clone(), history).await {
+                tracing::warn!(%err, "restore history failed");
+            }
+            if let Err(err) = guard.resume_checkpoint(uid, tid, tx.clone(), cancel_rx).await {
+                let _ = tx.send(CoreEvent::Error { message: format!("无法续跑：{err}") });
+                let _ = tx.send(CoreEvent::TurnCompleted { interrupted: true });
+            }
+        });
+        self.pump(index, thread_id, rx, cx);
     }
 
     pub(crate) fn set_review_tab(&mut self, tab: state::ReviewTab, cx: &mut Context<Self>) {
@@ -1230,6 +1487,7 @@ impl Workbench {
             return;
         };
         let thread_id = self.state.threads[index].id.clone();
+        self.auto_fix_attempts = 0;
         self.persist_store();
         self.draft.update(cx, |s, cx| s.set_value("", window, cx));
         self.settle(cx);
@@ -1248,6 +1506,14 @@ impl Workbench {
         let thread_id = self.state.threads[index].id.clone();
         if self.state.threads[index].approval().is_some_and(|a| a.pending()) {
             self.set_notice("先处理当前的审批，再继续修改", window, cx);
+            return;
+        }
+        if !prompt.starts_with("/btw") {
+            self.auto_fix_attempts = 0;
+        }
+        if prompt == "/resume" {
+            self.followup.update(cx, |s, cx| s.set_value("", window, cx));
+            self.resume_interrupted(window, cx);
             return;
         }
         if let Some(body) = prompt.strip_prefix("/btw") {
@@ -1320,6 +1586,7 @@ impl Workbench {
     ) {
         // Cancel any stale run before starting a new one (e.g. queued follow-up
         // after a previous stop) and wire a fresh cancellation channel.
+        self.turn_wrote_files = false;
         if let Some(cancel) = self.run_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -1381,6 +1648,9 @@ impl Workbench {
                 self.state.append_text(index, thread_id, &text);
             }
             CoreEvent::ToolCall { tool, args, .. } => {
+                if tool == "write_file" || tool == "edit_file" {
+                    self.turn_wrote_files = true;
+                }
                 let detail = compact_json(&args, 180);
                 self.state.push_item(index, thread_id, ItemKind::ToolCall { tool, detail });
             }
@@ -1426,8 +1696,15 @@ impl Workbench {
                                 self.submit_to_runtime(runtime, index, tid, next, cx);
                             }
                         }
+                    } else if self.auto_verify && self.turn_wrote_files {
+                        self.turn_wrote_files = false;
+                        self.run_local_checks(true, cx);
                     }
                 }
+            }
+            CoreEvent::ModelSwitched { from: _, to: _, reason } => {
+                self.state.push_item(index, thread_id, ItemKind::Status(format!("↻ {reason}")));
+                self.schedule_notice(&reason, cx);
             }
             CoreEvent::PlanUpdated { steps } => {
                 self.state.set_plan(index, thread_id, steps);
@@ -1753,5 +2030,16 @@ mod skill_suggestions_tests {
         assert_eq!(items[0].insert, "/pdf-processing");
         assert_eq!(items[0].hint, "已装技能");
         assert!(skill_suggestions(&catalog(), "not-installed").is_empty());
+    }
+
+    #[test]
+    fn auto_fix_is_bounded_and_opt_in() {
+        use super::should_auto_fix;
+        assert!(should_auto_fix(true, true, true, 0));
+        assert!(should_auto_fix(true, true, true, 1));
+        assert!(!should_auto_fix(true, true, true, 2), "must stop after 2 auto-fix turns");
+        assert!(!should_auto_fix(false, true, true, 0), "manual runs must never auto-fix");
+        assert!(!should_auto_fix(true, false, true, 0), "switch must be opt-in");
+        assert!(!should_auto_fix(true, true, false, 0), "passing checks never trigger a fix");
     }
 }
