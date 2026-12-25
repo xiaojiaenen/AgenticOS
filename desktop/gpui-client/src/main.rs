@@ -4,12 +4,14 @@
 //! cloud tools). This client runs the ADK-Rust 3.0 agent loop locally via
 //! `agenticos-core`, with an online policy gate on every tool call.
 
+mod folder_picker;
 mod overlays;
 mod state;
 mod store;
 mod tray;
 mod ui;
 mod web_login;
+mod workbench;
 
 use agenticos_core::{
     ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, RuntimeConfig,
@@ -17,7 +19,7 @@ use agenticos_core::{
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{AppContext as _, Context, Entity, *};
-use state::{AppState, ApprovalDecision, ApprovalPolicy, ItemKind};
+use state::{AppState, ApprovalDecision, ApprovalPolicy, ItemKind, Verbosity};
 use store::LocalStore;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +62,20 @@ pub const DANGER: u32 = 0xdc2626;
 pub const SUCCESS: u32 = 0x16a34a;
 pub const ACCENT: u32 = 0x2563eb;
 
+#[derive(Clone, Debug)]
+pub(crate) struct PrefixSuggestion {
+    pub label: String,
+    pub insert: String,
+    pub hint: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PrefixMenu {
+    pub prefix: char,
+    pub query: String,
+    pub items: Vec<PrefixSuggestion>,
+}
+
 pub struct Workbench {
     pub(crate) state: AppState,
     draft: Entity<TextareaState>,
@@ -75,10 +91,16 @@ pub struct Workbench {
     login_password_mode: bool,
     approval_args: Entity<TextareaState>,
     approval_response: Entity<TextareaState>,
+    rename_input: Entity<TextareaState>,
+    pub(crate) prefix_menu: Option<PrefixMenu>,
     pub(crate) focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     pub(crate) sidebar: bool,
     pub(crate) plugins_page: bool,
+    pub(crate) workbench_page: bool,
+    pub(crate) workbench_items: Vec<workbench::WorkbenchEntry>,
+    pub(crate) workbench_notice: Option<String>,
+    local_workbench: Option<workbench::LocalWorkbench>,
     pub(crate) catalog: Option<CatalogResponse>,
     pub(crate) dialog: Option<Dialog>,
     runtime: Option<Arc<tokio::sync::Mutex<AgenticosRuntime>>>,
@@ -98,8 +120,12 @@ pub enum Dialog {
     Update { version: String, url: Option<String>, notes: String },
     Settings,
     Help,
+    WorkspacePicker,
+    NewWorkbench,
     EditApproval { remote_id: String, args: serde_json::Value },
     RespondApproval { remote_id: String },
+    RejectApproval,
+    RenameThread { index: usize },
 }
 
 impl Workbench {
@@ -127,6 +153,7 @@ impl Workbench {
         let login_password = cx.new(|cx| TextareaState::new(window, cx).placeholder("密码"));
         let approval_args = cx.new(|cx| TextareaState::new(window, cx).placeholder("工具参数 JSON"));
         let approval_response = cx.new(|cx| TextareaState::new(window, cx).placeholder("输入你的答复，工具将不会执行"));
+        let rename_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("会话名称"));
 
         let input_subscription = cx.subscribe(
             &search,
@@ -137,12 +164,25 @@ impl Workbench {
                 }
             },
         );
+        let mut subscriptions = vec![input_subscription];
+        for (entity, home) in [(&draft, true), (&followup, false)] {
+            let entity = entity.clone();
+            subscriptions.push(cx.subscribe(
+                &entity,
+                move |this: &mut Self, input: Entity<TextareaState>, event: &gpui_kit::component::input::InputEvent, cx| {
+                    if let gpui_kit::component::input::InputEvent::Change = event {
+                        this.update_prefix_menu(&input.read(cx).value(), home, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         let (approval_tx, mut approval_rx) = mpsc::unbounded_channel();
         let approval_pump = cx.spawn(async move |this, cx| {
             while let Some(event) = approval_rx.recv().await {
                 let ok = this
                     .update(cx, |this, cx| {
-                        this.apply_core_event_active(event);
+                        this.apply_core_event_active(event, cx);
                         this.settle(cx);
                     })
                     .is_ok();
@@ -176,10 +216,16 @@ impl Workbench {
             login_password_mode: false,
             approval_args,
             approval_response,
+            rename_input,
+            prefix_menu: None,
             focus: cx.focus_handle(),
-            _subscriptions: vec![input_subscription],
+            _subscriptions: subscriptions,
             sidebar: true,
             plugins_page: false,
+            workbench_page: false,
+            workbench_items: Vec::new(),
+            workbench_notice: None,
+            local_workbench: None,
             catalog: None,
             dialog: None,
             runtime: None,
@@ -222,6 +268,7 @@ impl Workbench {
             .map(|i| i.to_string())
             .unwrap_or_default();
         let _ = store.save_setting(&uid, "workspace", &selected);
+        let _ = store.save_setting(&uid, "verbosity", self.state.verbosity.code());
     }
 
     pub(crate) fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,7 +280,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn set_notice(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_notice(&mut self, text: &str, cx: &mut Context<Self>) {
         self.state.notice = text.into();
         cx.notify();
         let note = self.state.notice.clone();
@@ -248,6 +295,10 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn set_notice(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_notice(text, cx);
         self.take_focus(window, cx);
     }
 
@@ -474,6 +525,11 @@ impl Workbench {
                     }
                 }
             }
+            if let Ok(Some(code)) = store.load_setting(&uid, "verbosity") {
+                if let Some(verbosity) = Verbosity::from_code(&code) {
+                    self.state.verbosity = verbosity;
+                }
+            }
         }
         self.user_email = user
             .get("email")
@@ -490,8 +546,7 @@ impl Workbench {
         self.runtime = Some(runtime);
         self.user_id = Some(uid);
         self.state.composer.model = model;
-        self.state.notice = "已登录，在线权限校验已生效".into();
-        cx.notify();
+        self.schedule_notice("已登录，在线权限校验已生效", cx);
         self.refresh_catalog(cx);
         self.check_update(cx);
     }
@@ -530,6 +585,8 @@ impl Workbench {
         self.user_email.clear();
         self.catalog = None;
         self.plugins_page = false;
+        self.workbench_page = false;
+        self.local_workbench = None;
         self.dialog = None;
         self.login_password_mode = false;
         self.login_password.update(cx, |s, cx| s.set_value("", window, cx));
@@ -539,6 +596,8 @@ impl Workbench {
 
     pub(crate) fn open_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.library_page = false;
+        self.workbench_page = false;
+        self.local_workbench = None;
         self.plugins_page = !self.plugins_page;
         self.dialog = None;
         if self.plugins_page {
@@ -626,6 +685,8 @@ impl Workbench {
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.home();
         self.plugins_page = false;
+        self.workbench_page = false;
+        self.local_workbench = None;
         self.dialog = None;
         self.draft.update(cx, |s, cx| s.set_value("", window, cx));
         self.settle(cx);
@@ -635,6 +696,8 @@ impl Workbench {
     pub(crate) fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.library();
         self.plugins_page = false;
+        self.workbench_page = false;
+        self.local_workbench = None;
         self.dialog = None;
         self.settle(cx);
         self.take_focus(window, cx);
@@ -643,9 +706,471 @@ impl Workbench {
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.state.switch(index);
         self.plugins_page = false;
+        self.workbench_page = false;
+        self.local_workbench = None;
         self.dialog = None;
         self.settle(cx);
         self.take_focus(window, cx);
+    }
+
+    pub(crate) fn open_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.library_page = false;
+        self.plugins_page = false;
+        self.workbench_page = !self.workbench_page;
+        self.local_workbench = None;
+        self.dialog = None;
+        if self.workbench_page {
+            self.workbench_items = workbench::scan_workbenches(&self.workspace);
+            self.workbench_notice = None;
+        }
+        self.settle(cx);
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn refresh_workbenches(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench_items = workbench::scan_workbenches(&self.workspace);
+        self.workbench_notice = Some("已刷新本机工作台列表".into());
+        cx.notify();
+    }
+
+    pub(crate) fn open_workspace_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::WorkspacePicker);
+        cx.notify();
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn open_rename_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.state.threads.get(index).map(|t| t.title.clone()).unwrap_or_default();
+        self.rename_input.update(cx, |s, cx| s.set_value(title, window, cx));
+        self.dialog = Some(Dialog::RenameThread { index });
+        cx.notify();
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn commit_rename_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.rename_input.read(cx).value().to_string();
+        if self.state.rename_thread(index, &title) {
+            self.dialog = None;
+            self.persist_store();
+            self.set_notice("会话已重命名", window, cx);
+        } else {
+            self.set_notice("名称不能为空，且不超过 80 字", window, cx);
+        }
+    }
+
+    pub(crate) fn set_verbosity(&mut self, verbosity: Verbosity, cx: &mut Context<Self>) {
+        self.state.verbosity = verbosity;
+        self.persist_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_tab(&mut self, tab: state::ReviewTab, cx: &mut Context<Self>) {
+        self.state.review_tab = tab;
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_review_width(&mut self, cx: &mut Context<Self>) {
+        self.state.review_width = match self.state.review_width as u32 {
+            0..=330 => 420.,
+            331..=430 => 520.,
+            _ => 320.,
+        };
+        cx.notify();
+    }
+
+    fn active_workspace_path(&self) -> std::path::PathBuf {
+        self.state
+            .composer
+            .workspace
+            .and_then(|i| self.state.workspaces.get(i))
+            .map(|w| w.path.clone())
+            .unwrap_or_else(|| self.workspace.clone())
+    }
+
+    fn is_home_composer(&self) -> bool {
+        self.state.active.is_none() || self.state.home
+    }
+
+    pub(crate) fn attach_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = folder_picker::pick_file() else { return };
+        let root = self.active_workspace_path();
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = if self.is_home_composer() { &self.draft } else { &self.followup };
+        let cur = text.read(cx).value().to_string();
+        let sep = if cur.is_empty() { "" } else { " " };
+        text.update(cx, |s, cx| s.set_value(format!("{cur}{sep}@{rel} "), window, cx));
+        self.set_notice("已插入文件引用", window, cx);
+    }
+
+    pub(crate) fn update_prefix_menu(&mut self, text: &str, home: bool, cx: &mut Context<Self>) {
+        let Some(line) = text.lines().last() else {
+            self.prefix_menu = None;
+            return;
+        };
+        let Some(first) = line.chars().next() else {
+            self.prefix_menu = None;
+            return;
+        };
+        if !matches!(first, '@' | '/' | '!') || line.chars().count() > 80 {
+            self.prefix_menu = None;
+            return;
+        }
+        let query = line[1..].to_lowercase();
+        let mut items = Vec::new();
+        match first {
+            '@' => {
+                let root = self.active_workspace_path();
+                if let Ok(entries) = std::fs::read_dir(&root) {
+                    let mut names: Vec<String> = entries
+                        .filter_map(|e| e.ok())
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if name.starts_with('.')
+                                || matches!(name.as_str(), "target" | "node_modules" | "__pycache__" | "data")
+                            {
+                                return None;
+                            }
+                            let rel = if e.path().is_dir() { format!("{name}/") } else { name };
+                            Some(rel)
+                        })
+                        .collect();
+                    names.sort();
+                    for name in names.into_iter().take(60) {
+                        if name.to_lowercase().contains(&query) {
+                            items.push(PrefixSuggestion {
+                                label: name.clone(),
+                                insert: format!("@{name}"),
+                                hint: "工作区文件".into(),
+                            });
+                        }
+                    }
+                }
+            }
+            '/' => {
+                if let Some(catalog) = self.catalog.as_ref() {
+                    for skill in &catalog.skills {
+                        if skill.slug.to_lowercase().contains(&query)
+                            || skill.name.to_lowercase().contains(&query)
+                        {
+                            items.push(PrefixSuggestion {
+                                label: skill.name.clone(),
+                                insert: format!("/{}", skill.slug),
+                                hint: "技能".into(),
+                            });
+                        }
+                    }
+                }
+            }
+            '!' => {
+                for (cmd, desc) in [
+                    ("!列出工作区文件", "查看当前目录"),
+                    ("!生成工作台", "在工作区生成 HTML"),
+                    ("!运行测试", "执行项目测试"),
+                    ("!总结本轮改动", "汇总本轮变更"),
+                ] {
+                    if query.is_empty() || cmd.contains(&query) || desc.contains(&query) {
+                        items.push(PrefixSuggestion {
+                            label: desc.into(),
+                            insert: cmd.into(),
+                            hint: "快捷指令".into(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        items.truncate(8);
+        self.prefix_menu = if items.is_empty() && !query.is_empty() {
+            None
+        } else {
+            Some(PrefixMenu { prefix: first, query, items })
+        };
+        let _ = home;
+        let _ = cx;
+    }
+
+    pub(crate) fn apply_prefix_suggestion(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(insert) = self
+            .prefix_menu
+            .as_ref()
+            .and_then(|m| m.items.get(index))
+            .map(|s| s.insert.clone())
+        else {
+            return;
+        };
+        let target = if self.is_home_composer() { &self.draft } else { &self.followup };
+        let cur = target.read(cx).value().to_string();
+        let next = match cur.rfind(['@', '/', '!']) {
+            Some(pos) => format!("{}{} ", &cur[..pos], insert),
+            None => format!("{insert} "),
+        };
+        target.update(cx, |s, cx| s.set_value(next, window, cx));
+        self.prefix_menu = None;
+        cx.notify();
+    }
+
+    fn apply_runtime_workspace(&self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let result = tokio_rt()
+                .spawn(async move {
+                    let mut guard = runtime.lock().await;
+                    guard.set_workspace(path).map_err(|e| e.to_string())
+                })
+                .await;
+            if let Ok(Err(err)) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.state.notice = format!("切换工作区失败：{err}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_workspace(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.state.workspaces.get(index).cloned() else { return };
+        if !ws.path.is_dir() {
+            self.set_notice(
+                &format!("工作区目录不存在：{}", ws.path.display()),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.state.composer.workspace = Some(index);
+        self.workspace = ws.path.clone();
+        self.workbench_items = workbench::scan_workbenches(&self.workspace);
+        self.local_workbench = None;
+        self.workbench_notice = None;
+        self.dialog = None;
+        self.persist_prefs();
+        self.persist_store();
+        self.set_notice(&format!("已切换工作区：{}", ws.path.display()), window, cx);
+        self.apply_runtime_workspace(ws.path, cx);
+        cx.notify();
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn pick_workspace_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = tokio_rt()
+                .spawn_blocking(folder_picker::pick_folder)
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(path) = picked {
+                    this.add_or_select_workspace(path, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_or_select_workspace(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(canonical) = path.canonicalize() else {
+            self.schedule_notice("无法读取所选目录，请重试", cx);
+            return;
+        };
+        if let Some(index) = self
+            .state
+            .workspaces
+            .iter()
+            .position(|ws| ws.path == canonical)
+        {
+            let name = self.state.workspaces[index].name.clone();
+            self.state.composer.workspace = Some(index);
+            self.workspace = canonical.clone();
+            self.workbench_items = workbench::scan_workbenches(&canonical);
+            self.local_workbench = None;
+            self.dialog = None;
+            self.persist_prefs();
+            self.persist_store();
+            self.schedule_notice(&format!("已切换工作区：{name}"), cx);
+            self.apply_runtime_workspace(canonical, cx);
+            cx.notify();
+            return;
+        }
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("自定义工作区")
+            .to_string();
+        let _index = self.state.add_workspace(name.clone(), canonical.clone());
+        self.workspace = canonical.clone();
+        self.workbench_items = workbench::scan_workbenches(&canonical);
+        self.local_workbench = None;
+        self.dialog = None;
+        self.persist_prefs();
+        self.persist_store();
+        self.schedule_notice(&format!("已添加并切换工作区：{name}"), cx);
+        self.apply_runtime_workspace(canonical, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dedicated empty scratch root: local tools stay confined and cannot
+        // accidentally touch the app's own source tree or personal folders.
+        let scratch = std::env::temp_dir().join("agenticos-no-workspace");
+        let _ = std::fs::create_dir_all(&scratch);
+        self.workspace = scratch.clone();
+        self.state.composer.workspace = None;
+        self.workbench_items = workbench::scan_workbenches(&scratch);
+        self.local_workbench = None;
+        self.dialog = None;
+        self.persist_prefs();
+        self.apply_runtime_workspace(scratch, cx);
+        self.set_notice(
+            "已切换为纯对话模式（不选择工作区），本地文件工具已隔离；选择工作区后恢复文件操作",
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn open_new_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::NewWorkbench);
+        self.settle(cx);
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn create_new_workbench(
+        &mut self,
+        template: workbench::WorkbenchTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match workbench::create_workbench(&self.workspace, template) {
+            Ok(path) => {
+                self.workbench_items = workbench::scan_workbenches(&self.workspace);
+                self.workbench_notice = Some(format!(
+                    "已创建工作台：{}（仅本机 127.0.0.1 打开，可直接编辑或让 Agent 继续补全）",
+                    path.display()
+                ));
+                self.dialog = None;
+                self.settle(cx);
+                self.take_focus(window, cx);
+            }
+            Err(err) => self.set_notice(&err, window, cx),
+        }
+    }
+
+    pub(crate) fn launch_workbench(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.workbench_items.get(index).cloned() else { return };
+        let root = item
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.workspace.clone());
+        let rel = item
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index.html")
+            .to_string();
+        match workbench::LocalWorkbench::start(root) {
+            Ok(server) => {
+                let url = server.url_for(&rel);
+                let opened = workbench::open_workbench_app(&url);
+                self.workbench_notice = Some(match opened {
+                    Ok(()) => format!(
+                        "已在本机 {} 打开：{url}（仅 127.0.0.1 可访问，局域网设备无法连接）",
+                        workbench::LOOPBACK_HOST
+                    ),
+                    Err(err) => format!("本地服务已启动，但打开浏览器失败：{err}；请手动访问 {url}"),
+                });
+                self.local_workbench = Some(server);
+            }
+            Err(err) => self.workbench_notice = Some(err),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn share_workbench(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.workbench_items.get(index).cloned() else { return };
+        let Some(runtime) = self.runtime.clone() else {
+            self.workbench_notice = Some("请先登录 AgenticOS 账号，再发布共享".into());
+            cx.notify();
+            return;
+        };
+        let Some(control) = runtime.try_lock().ok().map(|guard| guard.control().clone()) else {
+            self.workbench_notice = Some("运行时忙，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        let html = match std::fs::read_to_string(&item.path) {
+            Ok(html) => html,
+            Err(err) => {
+                self.workbench_notice = Some(format!("读取工作台 HTML 失败：{err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let session_id = self
+            .state
+            .active
+            .and_then(|i| self.state.threads.get(i))
+            .and_then(|t| safe_session_id(&t.id))
+            .unwrap_or_else(|| format!("wb{}", uuid::Uuid::new_v4().simple()));
+        let title = item
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&item.name)
+            .trim_end_matches(".html")
+            .to_string();
+        let payload = serde_json::json!({
+            "session_id": session_id,
+            "html": html,
+            "title": title,
+            "description": "桌面端本地工作台",
+            "visibility": "private",
+            "stack": "workbench",
+        });
+        self.workbench_notice = Some("正在提交共享申请（与网页端作品库同一审批流程）…".into());
+        cx.spawn(async move |this, cx| {
+            let res = tokio_rt()
+                .spawn(async move {
+                    control
+                        .post_json("/api/v1/website/workbench/import", &payload)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.workbench_notice = Some(match res {
+                    Ok(Ok(value)) => {
+                        let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+                        let slug = value.get("project_slug").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("已提交共享申请（{status}），审批与访问链接在网页端「作品库」查看：{slug}")
+                    }
+                    Ok(Err(err)) => format!("共享发布失败：{err}"),
+                    Err(err) => format!("共享发布任务失败：{err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn begin_task(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -673,7 +1198,8 @@ impl Workbench {
     }
 
     pub(crate) fn followup(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        if prompt.trim().is_empty() {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() {
             return;
         }
         let Some(runtime) = self.runtime.clone() else {
@@ -685,11 +1211,39 @@ impl Workbench {
             self.set_notice("先处理当前的审批，再继续修改", window, cx);
             return;
         }
-        self.state.push_item(index, &thread_id, ItemKind::UserMessage(prompt.clone()));
+        if let Some(body) = prompt.strip_prefix("/btw") {
+            let body = body.trim();
+            if !body.is_empty() {
+                self.state.side_note(index, &thread_id, body);
+                self.persist_store();
+                self.followup.update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_notice("已记录旁聊，不会进入 Agent 上下文", window, cx);
+            }
+            return;
+        }
+        if self.state.threads[index].running() {
+            self.state.queue_prompt(index, &thread_id, &prompt);
+            self.persist_store();
+            self.followup.update(cx, |s, cx| s.set_value("", window, cx));
+            let count = self.state.threads[index].queued.len();
+            self.set_notice(&format!("已排队，当前任务完成后自动发送（队列 {count} 条）"), window, cx);
+            return;
+        }
+        if self.state.begin_followup_turn(index, &thread_id, &prompt).is_none() {
+            return;
+        }
         self.persist_store();
         self.followup.update(cx, |s, cx| s.set_value("", window, cx));
         self.settle(cx);
         self.submit_to_runtime(runtime, index, thread_id, prompt, cx);
+    }
+
+    pub(crate) fn fork_from_item(&mut self, item_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.state.active else { return };
+        if self.state.fork_thread(index, item_id).is_some() {
+            self.persist_store();
+            self.set_notice("已从该回复分叉出新会话，原会话保持不变", window, cx);
+        }
     }
 
     fn history_for_thread(&self, index: usize) -> Vec<HistoryTurn> {
@@ -752,7 +1306,7 @@ impl Workbench {
             while let Some(event) = rx.recv().await {
                 let ok = this
                     .update(cx, |this, cx| {
-                        this.apply_core_event(index, &thread_id, event);
+                        this.apply_core_event(index, &thread_id, event, cx);
                         this.settle(cx);
                     })
                     .is_ok();
@@ -763,19 +1317,19 @@ impl Workbench {
         }));
     }
 
-    fn apply_core_event_active(&mut self, event: CoreEvent) {
+    fn apply_core_event_active(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         if let Some(index) = self.state.active {
             let thread_id = self.state.threads[index].id.clone();
-            self.apply_core_event(index, &thread_id, event);
+            self.apply_core_event(index, &thread_id, event, cx);
         }
     }
 
-    fn apply_core_event(&mut self, index: usize, thread_id: &str, event: CoreEvent) {
+    fn apply_core_event(&mut self, index: usize, thread_id: &str, event: CoreEvent, cx: &mut Context<Self>) {
         let streaming = matches!(event, CoreEvent::TextDelta { .. });
         match event {
             CoreEvent::UserMessage { .. } => {}
             CoreEvent::Reasoning { text } => {
-                self.state.push_item(index, thread_id, ItemKind::Reasoning(text));
+                self.state.append_reasoning(index, thread_id, &text);
             }
             CoreEvent::TextDelta { text } => {
                 self.state.append_text(index, thread_id, &text);
@@ -800,8 +1354,19 @@ impl Workbench {
                 self.state.push_item(index, thread_id, ItemKind::Error(message));
                 self.state.fail_turn(index, thread_id);
             }
-            CoreEvent::TurnCompleted { .. } => {
+            CoreEvent::TurnCompleted { interrupted } => {
                 self.state.complete_turn(index, thread_id);
+                if !interrupted {
+                    if let Some(next) = self.state.take_queued_prompt(index, thread_id) {
+                        if let Some(runtime) = self.runtime.clone() {
+                            if self.state.resume_queued_turn(index, thread_id, &next) {
+                                self.persist_store();
+                                let tid = thread_id.to_string();
+                                self.submit_to_runtime(runtime, index, tid, next, cx);
+                            }
+                        }
+                    }
+                }
             }
         }
         // Streaming deltas are flushed with the next durable event or on completion.
@@ -827,6 +1392,39 @@ impl Workbench {
 
     pub(crate) fn reject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.decide_remote(false, window, cx);
+    }
+
+    pub(crate) fn open_reject_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.approval_response.update(cx, |s, cx| s.set_value("", window, cx));
+        self.dialog = Some(Dialog::RejectApproval);
+        self.settle(cx);
+        self.take_focus(window, cx);
+    }
+
+    pub(crate) fn commit_reject_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reason = self.approval_response.read(cx).value().trim().to_string();
+        let Some(index) = self.state.active else { return };
+        let id = self.state.threads[index].id.clone();
+        let Some(approval) = self.state.threads[index].approval().cloned() else { return };
+        if !approval.pending() {
+            return;
+        }
+        let opt_reason = if reason.is_empty() { None } else { Some(reason.clone()) };
+        if let Some(remote_id) = approval.remote_id.clone() {
+            self.send_core_decision(&remote_id, CoreApprovalDecision::Deny { message: opt_reason.clone() });
+            self.state.resolve_remote_approval(index, &id, &remote_id, false);
+            if let Some(current) = self.state.threads.get_mut(index) {
+                if let Some(req) = current.current_turn_mut().and_then(|t| t.approval_mut()) {
+                    req.reason = opt_reason;
+                }
+            }
+        } else {
+            self.state.reject_with_reason(index, &id, approval.id, opt_reason);
+        }
+        self.dialog = None;
+        self.persist_store();
+        self.settle(cx);
+        self.set_notice("已拒绝，工具未执行。", window, cx);
     }
 
     fn decide_remote(&mut self, approved: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -945,12 +1543,41 @@ impl Workbench {
     }
 }
 
+fn safe_session_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    (cleaned.len() >= 4).then_some(cleaned)
+}
+
 fn compact_json(value: &serde_json::Value, max: usize) -> String {
     let s = value.to_string();
     if s.len() <= max {
-        s
-    } else {
-        format!("{}…", &s[..max])
+        return s;
+    }
+    // Never slice at a raw byte offset: JSON strings may contain multi-byte UTF-8.
+    let cut = s
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|end| *end <= max)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &s[..cut])
+}
+
+#[cfg(test)]
+mod compact_json_tests {
+    use super::compact_json;
+
+    #[test]
+    fn truncates_chinese_json_on_char_boundary() {
+        let value = serde_json::json!({"entries": [{"name": "当前工作区里可以读写文件，并查看目录内容"}]});
+        for max in 1..=120 {
+            let out = compact_json(&value, max);
+            assert!(out.ends_with('…') || out == value.to_string());
+        }
     }
 }
 

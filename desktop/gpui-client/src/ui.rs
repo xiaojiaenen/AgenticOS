@@ -3,7 +3,7 @@
 use crate::{
     ACCENT, ACTION, BORDER, BORDER_STRONG, DANGER, Dialog, HOVER, INK, MUTED, SELECTED,
     SIDE, SOFT_BG, SUCCESS, TEXT2, WARNING, Workbench,
-    state::{ApprovalPolicy, Format, Item, ItemKind, RunMode, ThreadStatus},
+    state::{ApprovalPolicy, Format, Item, ItemKind, RunMode, ThreadFilter, ThreadStatus, Verbosity},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
@@ -187,15 +187,6 @@ fn next_policy(current: ApprovalPolicy) -> ApprovalPolicy {
     }
 }
 
-fn next_workspace(state: &crate::state::AppState) -> Option<usize> {
-    let count = state.workspaces.len() + 1;
-    match state.composer.workspace {
-        None => Some(0),
-        Some(i) if i + 1 < count => Some(i + 1),
-        Some(_) => None,
-    }
-}
-
 fn policy_style(policy: ApprovalPolicy) -> (IconName, u32, u32, u32) {
     // (icon, pill bg, text/icon color, hover bg)
     match policy {
@@ -256,10 +247,8 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &crate::ToggleModel, w, cx| {
                 this.set_notice("主模型由服务端统一配置，客户端自动同步", w, cx);
             }))
-            .on_action(cx.listener(|this, _: &crate::ToggleWorkspace, _, cx| {
-                this.state.composer.workspace = next_workspace(&this.state);
-                this.persist_prefs();
-                cx.notify();
+            .on_action(cx.listener(|this, _: &crate::ToggleWorkspace, w, cx| {
+                this.open_workspace_picker(w, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::ToggleReview, _, cx| {
                 this.state.review_open = !this.state.review_open;
@@ -374,6 +363,8 @@ impl Workbench {
         if logged_in {
             let crumb = if self.plugins_page {
                 "插件与技能".to_string()
+            } else if self.workbench_page {
+                "工作台".to_string()
             } else if self.state.library_page {
                 "成果与最近".to_string()
             } else if let Some(t) = self.state.current_thread() {
@@ -510,6 +501,28 @@ impl Workbench {
         row
     }
 
+    fn filter_chip(
+        &self,
+        id: &'static str,
+        label: impl Into<String>,
+        active: bool,
+        cx: &mut Context<Self>,
+        listener: impl Fn(&mut Workbench, &gpui_kit::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .px_2()
+            .py_0p5()
+            .rounded(px(6.))
+            .text_size(px(10.5))
+            .cursor_pointer()
+            .text_color(rgb(if active { ACCENT } else { MUTED }))
+            .bg(rgb(if active { 0xeff6ff } else { SIDE }))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .on_click(cx.listener(listener))
+            .child(label.into())
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let workspaces = self.state.workspaces.clone();
         let mut column = v()
@@ -528,7 +541,10 @@ impl Workbench {
             IconName::SquarePen,
             "新对话",
             Some("Ctrl N"),
-            self.state.active.is_none() && !self.plugins_page && !self.state.library_page,
+            self.state.active.is_none()
+                && !self.plugins_page
+                && !self.workbench_page
+                && !self.state.library_page,
             cx,
             |this, _, w, cx| this.home(w, cx),
         ));
@@ -555,22 +571,77 @@ impl Workbench {
                 ),
         );
 
+        // Filter bar: all / active / approvals / archived
+        let filter = self.state.sidebar_filter;
+        let pending = self.state.pending_approval_count();
+        top = top.child(
+            h()
+                .mx(px(2.))
+                .my_1()
+                .gap_1()
+                .child(self.filter_chip("filter-all", "全部", filter == ThreadFilter::All, cx, |this, _, _, cx| {
+                    this.state.sidebar_filter = ThreadFilter::All;
+                    cx.notify();
+                }))
+                .child(self.filter_chip("filter-active", "进行中", filter == ThreadFilter::Active, cx, |this, _, _, cx| {
+                    this.state.sidebar_filter = ThreadFilter::Active;
+                    cx.notify();
+                }))
+                .child(self.filter_chip(
+                    "filter-approval",
+                    if pending > 0 { format!("待审批 {pending}") } else { "待审批".into() },
+                    filter == ThreadFilter::Approval,
+                    cx,
+                    |this, _, _, cx| {
+                        this.state.sidebar_filter = ThreadFilter::Approval;
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .id("filter-archived")
+                        .ml_auto()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .text_size(px(10.))
+                        .cursor_pointer()
+                        .text_color(rgb(if self.state.show_archived { ACCENT } else { MUTED }))
+                        .bg(rgb(if self.state.show_archived { 0xeff6ff } else { SIDE }))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.show_archived = !this.state.show_archived;
+                            cx.notify();
+                        }))
+                        .child("归档"),
+                ),
+        );
+
         top = top
             .child(self.nav_row(
                 "nav-plugins",
                 IconName::Blocks,
                 "插件与技能",
                 None,
-                self.plugins_page,
+                self.plugins_page && !self.workbench_page,
                 cx,
                 |this, _, w, cx| this.open_plugins(w, cx),
+            ))
+            .child(self.nav_row(
+                "nav-workbench",
+                IconName::LayoutDashboard,
+                "工作台",
+                None,
+                self.workbench_page,
+                cx,
+                |this, _, w, cx| this.open_workbench(w, cx),
             ))
             .child(self.nav_row(
                 "nav-library",
                 IconName::Layers,
                 "成果与最近",
                 None,
-                self.state.library_page && !self.plugins_page,
+                self.state.library_page && !self.plugins_page && !self.workbench_page,
                 cx,
                 |this, _, w, cx| this.open_library(w, cx),
             ))
@@ -595,12 +666,8 @@ impl Workbench {
                 .pt(px(16.))
                 .pb(px(5.))
                 .child(div().text_size(px(11.)).font_weight(semibold()).text_color(rgb(MUTED)).child("项目"))
-                .child(icon_btn("workspace-add", IconName::Plus, cx, |this, _, _, cx| {
-                    let idx = this.state.workspaces.len() + 1;
-                    let path = this.workspace.clone();
-                    this.state.add_workspace(format!("工作区 {idx}"), path);
-                    this.persist_store();
-                    cx.notify();
+                .child(icon_btn("workspace-add", IconName::Plus, cx, |this, _, w, cx| {
+                    this.open_workspace_picker(w, cx);
                 })),
         );
 
@@ -673,7 +740,15 @@ impl Workbench {
                 }
                 for index in list {
                     let thread = &self.state.threads[index];
-                    mid = mid.child(self.thread_row(index, thread.title.clone(), thread.status, true, cx));
+                    mid = mid.child(self.thread_row(
+                        index,
+                        thread.title.clone(),
+                        thread.status,
+                        thread.pinned,
+                        thread.archived,
+                        true,
+                        cx,
+                    ));
                 }
             }
         }
@@ -705,7 +780,15 @@ impl Workbench {
         }
         for index in ungrouped {
             let thread = &self.state.threads[index];
-            mid = mid.child(self.thread_row(index, thread.title.clone(), thread.status, false, cx));
+            mid = mid.child(self.thread_row(
+                index,
+                thread.title.clone(),
+                thread.status,
+                thread.pinned,
+                thread.archived,
+                false,
+                cx,
+            ));
         }
         column = column.child(mid);
 
@@ -787,6 +870,8 @@ impl Workbench {
         index: usize,
         title: String,
         status: ThreadStatus,
+        pinned: bool,
+        archived: bool,
         indent: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -837,17 +922,87 @@ impl Workbench {
                 .text_color(rgb(if picked { INK } else { 0x3f3f46 }))
                 .child(title),
         )
+        .when(pinned, |d| d.child(icon(IconName::ArrowUp, 10., ACCENT)))
+        .when(archived, |d| d.child(div().text_size(px(9.)).text_color(rgb(MUTED)).child("归档")))
+        .child(
+            h()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id(format!("thread-pin-{index}"))
+                        .w(px(17.))
+                        .h(px(17.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_pin(index);
+                            this.persist_store();
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::ArrowUp, 10., if pinned { ACCENT } else { MUTED })),
+                )
+                .child(
+                    div()
+                        .id(format!("thread-rename-{index}"))
+                        .w(px(17.))
+                        .h(px(17.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.open_rename_thread(index, w, cx);
+                        }))
+                        .child(icon(IconName::SquarePen, 10., MUTED)),
+                )
+                .child(
+                    div()
+                        .id(format!("thread-archive-{index}"))
+                        .w(px(17.))
+                        .h(px(17.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_archive(index);
+                            this.persist_store();
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::Clock, 10., MUTED)),
+                ),
+        )
     }
 
     fn content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.plugins_page {
             return div().flex_1().min_w_0().min_h_0().child(self.plugins_view(cx));
         }
+        if self.workbench_page {
+            return div().flex_1().min_w_0().min_h_0().child(self.workbench_view(cx));
+        }
         if self.state.library_page {
             return div().flex_1().min_w_0().min_h_0().child(self.library_view(cx));
         }
         if let Some(index) = self.state.active {
-            return div().flex_1().min_w_0().min_h_0().child(self.thread(index, cx));
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.thread(index, cx));
         }
         div()
             .flex_1()
@@ -1087,6 +1242,61 @@ impl Workbench {
             .child(div().max_w(px(130.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(model))
             .child(icon(IconName::Lock, 10., MUTED));
 
+        let prefix_menu = self.prefix_menu.clone().map(|menu| {
+            let mut list = v()
+                .gap_0p5()
+                .px_2()
+                .py_2()
+                .bg(rgb(0xffffff))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div().px_2().pb_1().text_size(px(10.)).text_color(rgb(MUTED)).child(
+                        if menu.query.is_empty() {
+                            format!("{} 建议", menu.prefix)
+                        } else {
+                            format!("{} 匹配「{}」", menu.prefix, menu.query)
+                        },
+                    ),
+                );
+            if menu.items.is_empty() {
+                list = list.child(
+                    div().px_2().py_1().text_size(px(11.)).text_color(rgb(MUTED))
+                        .child(format!("没有匹配的{}建议", menu.prefix)),
+                );
+            }
+            for (i, item) in menu.items.iter().enumerate() {
+                let label = item.label.clone();
+                let hint = item.hint.clone();
+                list = list.child(
+                    div()
+                        .id(format!("prefix-item-{i}"))
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.apply_prefix_suggestion(i, w, cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(rgb(INK))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(label),
+                        )
+                        .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(hint)),
+                );
+            }
+            list
+        });
+
         div()
             .w_full()
             .rounded(px(16.))
@@ -1095,6 +1305,7 @@ impl Workbench {
             .border_color(rgb(BORDER_STRONG))
             .shadow_sm()
             .overflow_hidden()
+            .when_some(prefix_menu, |d, menu| d.child(menu))
             .child(v().px_3().pt_3().pb_2().child(input).child(
                 h()
                     .justify_between()
@@ -1113,18 +1324,25 @@ impl Workbench {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(HOVER)))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.set_notice("附加本地文件在服务端接入后开放", w, cx);
-                                    }))
+                                    .on_click(cx.listener(|this, _, w, cx| this.attach_file(w, cx)))
                                     .child(icon(IconName::Plus, 16., TEXT2)),
                             )
-                            .child(policy_pill),
+                            .child(
+                                div().text_size(px(10.5)).text_color(rgb(MUTED)).child({
+                                    let queued = self.state.current_thread().map(|t| t.queued.len()).unwrap_or(0);
+                                    if queued > 0 {
+                                        format!("@ 文件   / 技能   ! 指令   已排队 {queued} 条")
+                                    } else {
+                                        "@ 文件   / 技能   ! 指令   /btw 旁聊".into()
+                                    }
+                                }),
+                            ),
                     )
-                    .child(h().gap_2().child(model_pill).child(send)),
+                    .child(send),
             ))
             .child(
                 h()
-                    .justify_between()
+                    .gap_1p5()
                     .px(px(10.))
                     .py(px(6.))
                     .bg(rgb(SOFT_BG))
@@ -1133,7 +1351,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("workspace-pick")
-                            .h(px(24.))
+                            .h(px(26.))
                             .px_2()
                             .rounded(px(6.))
                             .flex()
@@ -1143,19 +1361,17 @@ impl Workbench {
                             .text_size(px(11.))
                             .text_color(rgb(TEXT2))
                             .hover(|s| s.bg(rgb(HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.composer.workspace = next_workspace(&this.state);
-                                this.persist_prefs();
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.open_workspace_picker(w, cx);
                             }))
                             .child(icon(IconName::Folder, 12., MUTED))
-                            .child(div().max_w(px(200.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(workspace))
+                            .child(div().max_w(px(130.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(workspace))
                             .child(icon(IconName::ChevronDown, 11., MUTED)),
                     )
                     .child(
                         div()
                             .id("mode-pick")
-                            .h(px(24.))
+                            .h(px(26.))
                             .px_2()
                             .rounded(px(6.))
                             .flex()
@@ -1174,9 +1390,11 @@ impl Workbench {
                                 cx.notify();
                             }))
                             .child(icon(mode_icon(mode), 12., MUTED))
-                            .child(mode.label())
-                            .child(icon(IconName::ChevronDown, 11., MUTED)),
-                    ),
+                            .child(mode.label()),
+                    )
+                    .child(model_pill)
+                    .child(div().flex_1())
+                    .child(policy_pill),
             )
     }
 
@@ -1281,36 +1499,166 @@ impl Workbench {
 
         let mut entries: Vec<AnyElement> = Vec::new();
         for turn in &thread.turns {
-            for item in &turn.items {
+            let mut cursor = 0;
+            while cursor < turn.items.len() {
+                let item = &turn.items[cursor];
+                if self.state.verbosity == Verbosity::Compact
+                    && matches!(item.kind, ItemKind::Reasoning(_) | ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
+                {
+                    cursor += 1;
+                    continue;
+                }
+                if matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) {
+                    let mut group = Vec::new();
+                    while cursor < turn.items.len()
+                        && matches!(turn.items[cursor].kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
+                    {
+                        group.push(&turn.items[cursor]);
+                        cursor += 1;
+                    }
+                    entries.push(self.tool_group_view(&group, cx));
+                    continue;
+                }
                 entries.push(self.item_view(item, cx));
+                cursor += 1;
             }
         }
         let flow = v().gap_3().pb_6().children(entries);
         let scroller = h()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .items_stretch()
             .child(
                 div()
                     .id("activity-scroll")
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .flex()
-                    .justify_center()
                     .px_5()
-                    .child(v().w_full().max_w(px(760.)).pt_6().child(flow)),
+                    .child(v().w_full().max_w(px(760.)).mx_auto().pt_6().child(flow)),
             )
             .when(self.state.review_open && thread.deliverable().is_some(), |d| {
                 d.child(self.review_panel(index, cx))
             });
         let footer = h()
+            .flex_shrink_0()
             .justify_center()
             .px_5()
             .pt_2()
             .pb_4()
             .child(div().w_full().max_w(px(760.)).child(self.composer(false, cx)));
-        v().flex_1().min_w_0().min_h_0().bg(rgb(0xffffff)).child(header).child(scroller).child(footer)
+        v().flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(0xffffff))
+            .child(header.flex_shrink_0())
+            .child(scroller)
+            .child(footer)
+    }
+
+    /// Progressive disclosure for consecutive tool calls/results: one compact
+    /// summary line by default; failures force expansion so errors are never
+    /// hidden. Matches the folding behavior of the web client's ToolGroup.
+    fn tool_group_view(&self, group: &[&Item], cx: &mut Context<Self>) -> AnyElement {
+        let head_id = group[0].id;
+        let mut calls = 0usize;
+        let mut failures = 0usize;
+        let mut first_tool = String::new();
+        for item in group {
+            match &item.kind {
+                ItemKind::ToolCall { tool, .. } => {
+                    calls += 1;
+                    if first_tool.is_empty() {
+                        first_tool = tool.clone();
+                    }
+                }
+                ItemKind::ToolResult { tool, ok, .. } => {
+                    if first_tool.is_empty() {
+                        first_tool = tool.clone();
+                    }
+                    if !ok {
+                        failures += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let expanded = failures > 0
+            || self.state.verbosity == Verbosity::Detailed
+            || self.state.is_item_expanded(head_id);
+        let title = if calls > 1 || group.len() > 3 {
+            format!("工具调用 ×{}", calls.max(1))
+        } else {
+            first_tool.clone()
+        };
+        let summary = if failures > 0 {
+            format!("{failures} 项失败")
+        } else if calls > 0 && calls == group.len() {
+            "执行中".into()
+        } else {
+            "已完成".into()
+        };
+        let mut details: Vec<AnyElement> = Vec::new();
+        for item in group {
+            details.push(self.item_view(item, cx));
+        }
+        v()
+            .mx_1()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(if failures > 0 { 0xfecaca } else { 0xf0efeb }))
+            .bg(rgb(if failures > 0 { 0xfef2f2 } else { SOFT_BG }))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(format!("tool-group-{head_id}"))
+                    .px_3()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_item(head_id);
+                        cx.notify();
+                    }))
+                    .child(icon(IconName::SquareTerminal, 12., if failures > 0 { DANGER } else { TEXT2 }))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(INK))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if failures > 0 { DANGER } else { MUTED }))
+                            .child(summary),
+                    )
+                    .child(div().flex_1())
+                    .child(icon(
+                        if expanded { IconName::ChevronDown } else { IconName::ChevronRight },
+                        12.,
+                        MUTED,
+                    )),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    v()
+                        .gap_1()
+                        .px_2p5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(if failures > 0 { 0xfecaca } else { BORDER }))
+                        .bg(rgb(0xffffff))
+                        .children(details),
+                )
+            })
+            .into_any_element()
     }
 
     fn item_view(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
@@ -1331,36 +1679,92 @@ impl Workbench {
                         .child(text.clone()),
                 )
                 .into_any_element(),
-            ItemKind::Reasoning(text) => h()
-                .items_start()
-                .gap_2p5()
-                .pl_1()
-                .child(div().pt_0p5().child(icon(IconName::Sparkles, 12., MUTED)))
-                .child(
-                    v()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child("思考过程"))
-                        .child(
+            ItemKind::Reasoning(text) => {
+                let expanded = self.state.verbosity == Verbosity::Detailed
+                    || self.state.is_item_expanded(item.id);
+                let running = self.state.current_thread().is_some_and(|t| t.running());
+                let id = item.id;
+                let chars = text.chars().count();
+                v()
+                    .mx_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SOFT_BG))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(format!("reasoning-toggle-{id}"))
+                            .px_3()
+                            .py_1p5()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.toggle_item(id);
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::Sparkles, 12., MUTED))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(MUTED))
+                                    .child(if running { "正在思考" } else { "思考过程" }),
+                            )
+                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(format!("· {chars} 字")))
+                            .child(div().flex_1())
+                            .child(icon(
+                                if expanded { IconName::ChevronDown } else { IconName::ChevronRight },
+                                12.,
+                                MUTED,
+                            )),
+                    )
+                    .when(expanded, |d| {
+                        d.child(
                             div()
-                                .pl_2()
-                                .border_l_2()
+                                .px_3()
+                                .py_2p5()
+                                .border_t_1()
                                 .border_color(rgb(BORDER))
                                 .text_size(px(11.5))
                                 .text_color(rgb(0x71717a))
                                 .whitespace_normal()
                                 .child(text.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
+            ItemKind::Text(text) => {
+                let item_id = item.id;
+                // GPUI's TextView renders Markdown (bold, lists, code blocks,
+                // tables, links) with selection and without raw HTML/MDX.
+                v()
+                    .gap_1()
+                    .child(
+                        gpui_kit::base::TextView::markdown(format!("md-{}", item_id), text.clone())
+                            .px_1()
+                            .text_size(px(13.5))
+                            .text_color(rgb(INK)),
+                    )
+                    .child(
+                        h().justify_end().child(
+                            div()
+                                .id(format!("fork-{item_id}"))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .on_click(cx.listener(move |this, _, w, cx| this.fork_from_item(item_id, w, cx)))
+                                .child(icon(IconName::GitBranch, 10., MUTED))
+                                .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("从此分叉")),
                         ),
-                )
-                .into_any_element(),
-            ItemKind::Text(text) => div()
-                .px_1()
-                .text_size(px(13.5))
-                .text_color(rgb(INK))
-                .whitespace_normal()
-                .child(text.clone())
-                .into_any_element(),
+                    )
+                    .into_any_element()
+            }
             ItemKind::ToolCall { tool, detail } => h()
                 .mx_1()
                 .gap_2()

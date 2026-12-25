@@ -355,6 +355,11 @@ impl ControlPlane {
             .map_err(|e| ControlError::Config(format!("malformed JSON from {path}: {e}")))
     }
 
+    /// Authenticated JSON POST to any control-plane endpoint (reuses the session token).
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value, ControlError> {
+        self.post(path, body).await
+    }
+
     async fn post(&self, path: &str, body: &Value) -> Result<Value, ControlError> {
         let url = format!("{}{}", self.base_url, path);
         let mut req = self.client.post(url).json(body);

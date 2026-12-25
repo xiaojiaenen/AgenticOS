@@ -296,6 +296,7 @@ mod tests {
             args: serde_json::json!({"path": "a.txt"}),
             state: crate::state::ApprovalState::Pending,
             decision: None,
+            reason: None,
         }));
         state.threads[index].status = crate::state::ThreadStatus::Running;
         store.save_threads("carol", &state.threads[index..].to_vec()).unwrap();

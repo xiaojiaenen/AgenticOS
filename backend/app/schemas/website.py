@@ -20,3 +20,14 @@ class DeployRequest(BaseModel):
 class DeployDecisionRequest(BaseModel):
     status: str = Field(..., pattern="^(approved|rejected)$")
     reason: str | None = None
+
+
+class WorkbenchImportRequest(BaseModel):
+    """桌面端本地工作台 HTML 导入，走网页端同一套发布/审批流程。"""
+
+    session_id: str = Field(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    html: str = Field(..., min_length=1, max_length=2_000_000)
+    visibility: str = Field(default="private", pattern="^(public|private)$")
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    stack: str = Field(default="workbench", max_length=40)

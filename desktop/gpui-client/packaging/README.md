@@ -39,6 +39,12 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1
 
 客户端**不会自动下载或安装未签名二进制**，只提示并引导用户打开下载页。
 
+## 工作台 HTML 的本机隔离与共享
+
+用户生成的 HTML 工作台通过侧栏「工作台 → 本机打开」启动：本地 HTTP 服务**硬编码绑定 `127.0.0.1:0`**，并附加随机访问令牌、`Host` 白名单与路径穿越防护，局域网内其他设备无法连接；窗口由 Chromium `--app=<url>` 独立打开（不引入 WebView2）。透明加密环境下 Excel 等文件仍由浏览器进程读写。
+
+需要把工作台共享给他人时，点「发布共享」：HTML 上传到服务端后走网页端完全相同的 `POST /api/v1/website/deploy` 审批/作品库流程（默认私密、管理员审批后可生成签名访问链接），不另建一套共享机制。
+
 ## 代码签名
 
 当前分发包未做 Authenticode 签名，首次运行可能触发 Windows SmartScreen 提示。正式发布需使用代码签名证书对 `workbench-desktop.exe` 执行 `signtool sign`，再重新打包。

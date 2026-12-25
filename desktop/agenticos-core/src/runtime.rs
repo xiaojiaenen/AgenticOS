@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::approval::{ApprovalBridge, ApprovalDecision};
 use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
-use crate::events::{CoreEvent, from_adk_event, user_content};
+use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
 use crate::mcp::McpRegistry;
 use crate::policy::OnlineToolPolicy;
 use crate::tools::{cloud_tools, local_tools};
@@ -76,6 +76,8 @@ pub enum RuntimeError {
     Identity(String),
     #[error("server primary chat model is not configured")]
     ModelNotConfigured,
+    #[error("invalid workspace: {0}")]
+    WorkspaceInvalid(String),
 }
 
 pub struct AgenticosRuntime {
@@ -212,6 +214,24 @@ impl AgenticosRuntime {
         self.config.model.clear();
         self.config.instruction = self.base_instruction.clone();
         self.runner = None;
+    }
+
+    /// Switch the sandbox root used by local tools without dropping the session.
+    pub fn set_workspace(&mut self, workspace: PathBuf) -> Result<(), RuntimeError> {
+        if !workspace.is_dir() {
+            return Err(RuntimeError::WorkspaceInvalid(format!(
+                "目录不存在：{}",
+                workspace.display()
+            )));
+        }
+        if self.config.workspace == workspace {
+            return Ok(());
+        }
+        self.config.workspace = workspace;
+        if !self.config.model.is_empty() {
+            self.build_runner()?;
+        }
+        Ok(())
     }
 
     fn build_runner(&mut self) -> Result<(), RuntimeError> {
@@ -368,10 +388,11 @@ impl AgenticosRuntime {
                 None,
             ).await {
                 Ok(mut stream) => {
+                    let mut projection = ProjectionState::default();
                     while let Some(item) = stream.next().await {
                         match item {
                             Ok(event) => {
-                                for core in from_adk_event(&event) {
+                                for core in from_adk_event_stateful(&event, &mut projection) {
                                     if out.send(core).is_err() {
                                         return;
                                     }

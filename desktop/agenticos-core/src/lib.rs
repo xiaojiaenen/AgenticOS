@@ -17,7 +17,7 @@ pub mod tools;
 
 pub use approval::{ApprovalBridge, ApprovalDecision};
 pub use control::{AuthResponse, CatalogMcp, CatalogResponse, CatalogSkill, ControlPlane, ControlError, UpdateInfo};
-pub use events::{CoreEvent, from_adk_event, user_content};
+pub use events::{CoreEvent, ProjectionState, from_adk_event, from_adk_event_stateful, user_content};
 pub use mcp::McpRegistry;
 pub use policy::OnlineToolPolicy;
 pub use runtime::{AgenticosRuntime, HistoryTurn, RuntimeConfig, RuntimeError};

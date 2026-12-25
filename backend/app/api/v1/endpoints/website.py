@@ -14,7 +14,7 @@ from pathlib import Path
 from app.core.data_path import WEBSITES_DIR as _WEBSITES_DIR, _parse_dir_name
 from app.core.config import get_settings
 from app.db.models import UserModel
-from app.schemas.website import DeployDecisionRequest, DeployRequest
+from app.schemas.website import DeployDecisionRequest, DeployRequest, WorkbenchImportRequest
 from app.services import audit_service
 from app.services.website_deploy_service import WebsiteDeployService
 
@@ -151,6 +151,70 @@ async def request_deploy(
         resource_id=deploy.get("id") if isinstance(deploy, dict) else None,
         detail={"project_slug": body.project_slug, "stack": body.stack,
                 "target_domain": body.target_domain},
+    )
+    return deploy
+
+
+@router.post("/workbench/import")
+async def import_workbench(
+    body: WorkbenchImportRequest,
+    http_request: Request,
+    user: UserModel = Depends(require_feature("write", "deploy_website")),
+    db: Session = Depends(get_db),
+):
+    """把桌面端用户生成的工作台 HTML 接入网页端同一条发布链路。
+
+    桌面端本地打开工作台时只监听 ``127.0.0.1``（由客户端保证，局域网设备
+    无法访问）。只有用户主动点「发布共享」才调用本接口上传 HTML：
+
+    - 项目 slug 由服务端按 ``u<uid>_s<session>_v<N>`` 生成，客户端不能
+      指定或越权部署他人项目；
+    - 落盘后**直接调用 ``_service.request_deploy``**，与网页端「发布网站」
+      共用同一套可见性、管理员审批、作品库、私密签名链接、取消发布与
+      重置访问链接流程，不另建一套共享体系。
+    """
+    import shutil
+
+    from app.core.data_path import next_version_dir
+
+    target_dir = next_version_dir(_WEBSITES_DIR, user.id, body.session_id)
+    dist_dir = target_dir / "dist"
+    try:
+        dist_dir.mkdir(parents=True)
+        (dist_dir / "index.html").write_text(body.html, encoding="utf-8")
+    except FileExistsError:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="工作台版本冲突，请重试") from None
+
+    slug = target_dir.name
+    title = (body.title or "").strip()
+    if not title:
+        title = await _generate_title_for_project(
+            project_slug=slug,
+            session_id=body.session_id,
+            stack=body.stack,
+            description=body.description,
+        ) or ""
+    try:
+        deploy = _service.request_deploy(
+            session_id=body.session_id,
+            project_slug=slug,
+            stack=body.stack,
+            requested_by=user.id,
+            visibility=body.visibility,
+            title=title or None,
+            description=body.description,
+        )
+    except Exception:
+        # 登记失败就清掉刚落盘的目录，避免作品库/审阅包看到孤立产物
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
+
+    audit_service.record_request(
+        db, http_request, action="website.workbench_import", actor=user,
+        resource_type="website_deploy",
+        resource_id=deploy.get("id") if isinstance(deploy, dict) else None,
+        detail={"project_slug": slug, "session_id": body.session_id,
+                "visibility": body.visibility, "stack": body.stack},
     )
     return deploy
 

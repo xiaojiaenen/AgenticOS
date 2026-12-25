@@ -2,7 +2,7 @@
 use crate::{
     ACCENT, BORDER, BORDER_STRONG, DANGER, Dialog, HOVER, INK, MUTED, PANEL, SIDE, SOFT_BG, SUCCESS,
     TEXT2, WARNING, Workbench,
-    state::{ApprovalRequest, ApprovalState, Format},
+    state::{ApprovalRequest, ApprovalState, Format, ReviewTab, Verbosity},
     ui::{
         brand_mark, btn_ghost, btn_primary, btn_secondary, format_style, h, icon, icon_btn,
         semibold, tag, v,
@@ -13,6 +13,23 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+
+fn context_row(label: &'static str, value: String) -> Div {
+    h()
+        .justify_between()
+        .gap_2()
+        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .max_w(px(170.))
+                .text_size(px(11.))
+                .text_color(rgb(INK))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(value),
+        )
+}
 
 fn render_code_block(lines: &[String]) -> Div {
     let mut block = v()
@@ -270,7 +287,10 @@ impl Workbench {
                                 .child(btn_ghost("approval-respond", "代答回复", Some(IconName::MessageSquare), cx, |this, _, w, cx| {
                                     this.open_approval_response(w, cx);
                                 }))
-                                .child(btn_danger_ghost("approval-reject", "拒绝", IconName::X, cx, |this, _, w, cx| this.reject(w, cx))),
+                                .child(btn_danger_ghost("approval-reject", "拒绝", IconName::X, cx, |this, _, w, cx| this.reject(w, cx)))
+                                .child(btn_ghost("approval-reject-reason", "拒绝并说明理由", Some(IconName::MessageSquare), cx, |this, _, w, cx| {
+                                    this.open_reject_approval(w, cx);
+                                })),
                         )
                     })
                     .when(saving, |d| {
@@ -281,18 +301,58 @@ impl Workbench {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child(if approved { "权限已在线复核通过，结果已写入。" } else { "已拒绝本次调用，工具未执行。" }),
+                                .child(if approved {
+                                    "权限已在线复核通过，结果已写入。".to_string()
+                                } else if let Some(reason) = req.reason.as_deref() {
+                                    format!("已拒绝：{reason}。工具未执行。")
+                                } else {
+                                    "已拒绝本次调用，工具未执行。".to_string()
+                                }),
                         )
                     }),
             )
     }
 
     pub(crate) fn review_panel(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let thread = &self.state.threads[index];
-        let file = thread.deliverable().cloned();
-        let approval = thread.approval().cloned();
+        let tab = self.state.review_tab;
+        let width = self.state.review_width;
+        let mut tab_row = h()
+            .h(px(36.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(BORDER));
+        for (id, label, target) in [
+            ("review-tab-changes", "审阅", ReviewTab::Changes),
+            ("review-tab-context", "上下文", ReviewTab::Context),
+            ("review-tab-artifacts", "产物", ReviewTab::Artifacts),
+        ] {
+            let active = tab == target;
+            tab_row = tab_row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py_2()
+                    .text_align(TextAlign::Center)
+                    .text_size(px(11.5))
+                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(rgb(if active { INK } else { MUTED }))
+                    .border_b_2()
+                    .border_color(rgb(if active { crate::ACTION } else { BORDER }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_review_tab(target, cx)))
+                    .child(label),
+            );
+        }
+        let body: AnyElement = match tab {
+            ReviewTab::Changes => self.review_changes_body(index, cx),
+            ReviewTab::Context => self.review_context_body(index),
+            ReviewTab::Artifacts => self.review_artifacts_body(index, cx),
+        };
         v()
-            .w(px(292.))
+            .w(px(width))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -311,13 +371,31 @@ impl Workbench {
                         h()
                             .gap_2()
                             .child(icon(IconName::PanelRight, 14., TEXT2))
-                            .child(div().font_weight(semibold()).text_size(px(12.)).child("变更审阅")),
+                            .child(div().font_weight(semibold()).text_size(px(12.)).child("会话面板")),
                     )
-                    .child(icon_btn("close-review", IconName::X, cx, |this, _, _, cx| {
-                        this.state.review_open = false;
-                        cx.notify();
-                    })),
+                    .child(
+                        h()
+                            .gap_1()
+                            .child(icon_btn("review-width", IconName::Minus, cx, |this, _, _, cx| this.cycle_review_width(cx)))
+                            .child(icon_btn("close-review", IconName::X, cx, |this, _, _, cx| {
+                                this.state.review_open = false;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .child(tab_row)
+            .child(body)
+    }
+
+    fn review_changes_body(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let thread = &self.state.threads[index];
+        let file = thread.deliverable().cloned();
+        let approval = thread.approval().cloned();
+        v()
+            .flex_1()
+            .min_h_0()
+            .id("review-changes-scroll")
+            .overflow_y_scroll()
             .child(
                 h()
                     .px_4()
@@ -386,6 +464,120 @@ impl Workbench {
                         }),
                 )
             })
+            .into_any_element()
+    }
+
+    fn review_context_body(&self, index: usize) -> AnyElement {
+        let thread = &self.state.threads[index];
+        let tokens = thread.estimated_context_tokens();
+        const REFERENCE_LIMIT: usize = 128_000;
+        let pct = (tokens * 100 / REFERENCE_LIMIT).min(100) as f32 / 100.;
+        let warn = pct > 0.7;
+        let workspace = thread
+            .workspace
+            .and_then(|i| self.state.workspaces.get(i))
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "无项目对话".into());
+        let skills = self.catalog.as_ref().map(|c| c.installed_skills.len()).unwrap_or(0);
+        v()
+            .flex_1()
+            .min_h_0()
+            .id("review-context-scroll")
+            .overflow_y_scroll()
+            .p_4()
+            .gap_4()
+            .child(section_label("上下文用量（本地估算）"))
+            .child(
+                v()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(px(11.))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        h()
+                            .justify_between()
+                            .child(div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(INK)).child(format!("约 {tokens} tokens")))
+                            .child(div().text_size(px(10.5)).text_color(rgb(if warn { WARNING } else { MUTED })).child(format!("{:.0}% / 128k", pct * 100.))),
+                    )
+                    .child(
+                        div().h(px(6.)).rounded_full().bg(rgb(SIDE)).overflow_hidden()
+                            .child(div().h_full().w(relative(pct.max(0.01))).rounded_full().bg(rgb(if warn { WARNING } else { ACCENT }))),
+                    )
+                    .child(
+                        div().text_size(px(10.5)).text_color(rgb(MUTED)).whitespace_normal().child(
+                            "真实计费与自动压缩由服务端执行；此处仅按当前会话文本估算，方便观察上下文增长。",
+                        ),
+                    )
+                    .when(warn, |d| {
+                        d.child(
+                            div().text_size(px(10.5)).text_color(rgb(WARNING)).whitespace_normal()
+                                .child("已接近参考上限，服务端会自动压缩历史并回填工具配对。"),
+                        )
+                    }),
+            )
+            .child(section_label("当前会话"))
+            .child(
+                v()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(px(11.))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(context_row("工作区", workspace))
+                    .child(context_row("模型", self.state.composer.model.clone()))
+                    .child(context_row("对话轮数", format!("{}", thread.turns.len())))
+                    .child(context_row("已装技能", format!("{skills} 个")))
+                    .child(context_row("显示密度", self.state.verbosity.label().into())),
+            )
+            .into_any_element()
+    }
+
+    fn review_artifacts_body(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let thread = &self.state.threads[index];
+        let artifacts = thread.session_artifacts();
+        let mut list = v().gap_3();
+        list = list.child(section_label("本会话产物"));
+        if artifacts.is_empty() {
+            list = list.child(
+                div().p_3().rounded(px(10.)).bg(rgb(0xffffff)).border_1().border_color(rgb(BORDER))
+                    .text_size(px(11.)).text_color(rgb(MUTED)).child("本会话还没有生成文档或表格产物。"),
+            );
+        } else {
+            for (i, file) in artifacts.iter().enumerate() {
+                let name = file.name.clone();
+                let label = file.label().to_string();
+                let revision = file.revision;
+                let global = self.state.library.iter().position(|d| d.name == name && d.revision == revision).unwrap_or(0);
+                list = list.child(
+                    h().gap_2().p_3().rounded(px(10.)).bg(rgb(0xffffff)).border_1().border_color(rgb(BORDER))
+                        .child(v().flex_1().min_w_0().gap_0p5()
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK))
+                                .overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(format!("{label} · 版本 {revision}"))))
+                        .child(btn_secondary(format!("panel-preview-{i}-{revision}"), "预览", Some(IconName::Eye), cx,
+                            move |this, _, _, cx| {
+                                this.dialog = Some(Dialog::Preview { file: global, revision });
+                                cx.notify();
+                            })),
+                );
+            }
+        }
+        list = list.child(section_label("本机工作台 HTML"));
+        for (i, item) in self.workbench_items.iter().take(8).enumerate() {
+            let name = item.name.clone();
+            list = list.child(
+                h().gap_2().p_2p5().rounded(px(9.)).bg(rgb(0xffffff)).border_1().border_color(rgb(BORDER))
+                    .child(icon(IconName::LayoutDashboard, 13., MUTED))
+                    .child(div().flex_1().min_w_0().text_size(px(11.5)).text_color(rgb(INK))
+                        .overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                    .child(btn_ghost(format!("panel-wb-{i}"), "打开", Some(IconName::ExternalLink), cx,
+                        move |this, _, w, cx| this.launch_workbench(i, w, cx))),
+            );
+        }
+        v().flex_1().min_h_0().id("review-artifacts-scroll").overflow_y_scroll().p_4().child(list).into_any_element()
     }
 
     pub(crate) fn library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -687,6 +879,158 @@ impl Workbench {
             .child(div().id("plugins-scroll").flex_1().min_h_0().overflow_y_scroll().px_8().py_7().child(body))
     }
 
+    /// Local HTML workbenches: loopback-only launch + shared web publish flow.
+    pub(crate) fn workbench_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = h()
+            .justify_between()
+            .items_start()
+            .mb_4()
+            .child(page_header(
+                IconName::LayoutDashboard,
+                "工作台",
+                "用户生成的 HTML 工作台只在本机 127.0.0.1 打开；共享时接入网页端同一发布与审批流程。",
+            ))
+            .child(
+                h()
+                    .gap_2()
+                    .child(btn_secondary(
+                        "workbench-refresh",
+                        "刷新列表",
+                        Some(IconName::RefreshCw),
+                        cx,
+                        |this, _, w, cx| this.refresh_workbenches(w, cx),
+                    ))
+                    .child(btn_primary(
+                        "workbench-new",
+                        "新建工作台",
+                        Some(IconName::Plus),
+                        cx,
+                        |this, _, w, cx| this.open_new_workbench(w, cx),
+                    )),
+            );
+
+        let notice = self.workbench_notice.clone().unwrap_or_else(|| {
+            "本机服务只绑定 127.0.0.1，局域网内其他设备无法访问；「发布共享」需经管理员审批后进入作品库。"
+                .to_string()
+        });
+        let banner = h()
+            .gap_2()
+            .items_center()
+            .px_3p5()
+            .py_2p5()
+            .mb_4()
+            .rounded(px(10.))
+            .bg(rgb(SOFT_BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(icon(IconName::ShieldCheck, 14., SUCCESS))
+            .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(notice));
+
+        let mut list = v().gap_2p5();
+        if self.workbench_items.is_empty() {
+            list = list.child(empty_state(
+                IconName::LayoutDashboard,
+                "还没有生成的工作台 HTML",
+                "点右上角「新建工作台」从模板创建，或在对话里让 Agent 将 HTML 保存到 workbenches/ 目录",
+            ));
+        } else {
+            for (i, item) in self.workbench_items.iter().enumerate() {
+                let path = item.path.to_string_lossy().into_owned();
+                list = list.child(
+                    h()
+                        .gap_3()
+                        .px_4()
+                        .py_3p5()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded(px(12.))
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .rounded(px(9.))
+                                .bg(rgb(0xeff6ff))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(icon(IconName::AppWindow, 17., ACCENT)),
+                        )
+                        .child(
+                            v()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(semibold())
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(INK))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(MUTED))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(path),
+                                ),
+                        )
+                        .child(
+                            h()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(btn_secondary(
+                                    format!("workbench-open-{i}"),
+                                    "本机打开",
+                                    Some(IconName::ExternalLink),
+                                    cx,
+                                    move |this, _, w, cx| this.launch_workbench(i, w, cx),
+                                ))
+                                .child(btn_ghost(
+                                    format!("workbench-share-{i}"),
+                                    "发布共享",
+                                    Some(IconName::Share2),
+                                    cx,
+                                    move |this, _, w, cx| this.share_workbench(i, w, cx),
+                                )),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .child(
+                div()
+                    .id("workbench-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_8()
+                    .py_7()
+                    .child(
+                        v()
+                            .w_full()
+                            .max_w(px(820.))
+                            .mx_auto()
+                            .child(header)
+                            .child(banner)
+                            .child(list),
+                    ),
+            )
+    }
+
     /// Full-window login gate shown whenever the client has no session.
     pub(crate) fn login_gate(&self, cx: &mut Context<Self>) -> impl IntoElement {
         fn field(glyph: IconName, textarea: Textarea, label: &'static str) -> Div {
@@ -881,16 +1225,24 @@ impl Workbench {
             Dialog::Update { .. } => (IconName::ArrowUpRight, "发现新版本"),
             Dialog::Settings => (IconName::Settings, "设置"),
             Dialog::Help => (IconName::BookOpen, "快速上手"),
+            Dialog::WorkspacePicker => (IconName::Folder, "选择工作区"),
+            Dialog::NewWorkbench => (IconName::LayoutDashboard, "新建工作台"),
             Dialog::EditApproval { .. } => (IconName::Pencil, "修改工具参数"),
             Dialog::RespondApproval { .. } => (IconName::MessageSquare, "人工代答"),
+            Dialog::RejectApproval => (IconName::CircleX, "拒绝并说明理由"),
+            Dialog::RenameThread { .. } => (IconName::SquarePen, "重命名会话"),
         };
         let body: Div = match dialog {
             Dialog::Preview { file, revision } => self.preview(file, revision, cx),
             Dialog::Update { version, url, notes } => self.update_dialog(&version, url.as_deref(), &notes, cx),
             Dialog::Settings => self.settings(cx),
             Dialog::Help => self.help(),
+            Dialog::WorkspacePicker => self.workspace_picker(cx),
+            Dialog::NewWorkbench => self.new_workbench_form(cx),
             Dialog::EditApproval { .. } => self.edit_approval_form(cx),
             Dialog::RespondApproval { .. } => self.respond_approval_form(cx),
+            Dialog::RejectApproval => self.reject_approval_form(cx),
+            Dialog::RenameThread { index } => self.rename_thread_form(index, cx),
         };
         div()
             .id("dialog-backdrop")
@@ -1198,6 +1550,45 @@ impl Workbench {
             )
     }
 
+    fn reject_approval_form(&self, cx: &mut Context<Self>) -> Div {
+        v()
+            .gap_4()
+            .text_size(px(12.))
+            .child(
+                h()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(icon(IconName::ShieldAlert, 14., WARNING))
+                    .child(div().flex_1().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(
+                        "说明拒绝原因（可选），例如「只改配置文件，不要删文件」。理由会附在在线审批审计中。",
+                    )),
+            )
+            .child(
+                div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(10.))
+                    .p_3()
+                    .child(Textarea::new(&self.approval_response).small().bordered(false).appearance(false).aria_label("拒绝理由")),
+            )
+            .child(
+                h()
+                    .justify_end()
+                    .gap_2()
+                    .child(btn_secondary("reject-cancel", "取消", None, cx, |this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))
+                    .child(btn_primary("reject-confirm", "确认拒绝", None, cx, |this, _, w, cx| {
+                        this.commit_reject_approval(w, cx);
+                    })),
+            )
+    }
+
     fn respond_approval_form(&self, cx: &mut Context<Self>) -> Div {
         v()
             .gap_4()
@@ -1231,6 +1622,139 @@ impl Workbench {
                     }))
                     .child(btn_primary("approval-respond-submit", "发送答复", Some(IconName::ArrowUp), cx, |this, _, w, cx| this.submit_approval_response(w, cx))),
             )
+    }
+
+    fn workspace_picker(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = v().gap_2();
+        for (i, ws) in self.state.workspaces.iter().enumerate() {
+            let current = self.state.composer.workspace == Some(i);
+            let name = ws.name.clone();
+            let path = ws.path.to_string_lossy().into_owned();
+            list = list.child(
+                h()
+                    .gap_3()
+                    .items_center()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded(px(10.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        v()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(INK)).child(name))
+                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(path)),
+                    )
+                    .child(if current {
+                        div().text_size(px(11.)).text_color(rgb(SUCCESS)).child("当前").into_any_element()
+                    } else {
+                        btn_secondary(
+                            format!("workspace-use-{i}"),
+                            "切换",
+                            None,
+                            cx,
+                            move |this, _, w, cx| this.select_workspace(i, w, cx),
+                        )
+                        .into_any_element()
+                    }),
+            );
+        }
+        v()
+            .gap_3()
+            .child(section_label("选择工作方式"))
+            .child(
+                h()
+                    .gap_2()
+                    .items_center()
+                    .child(btn_primary(
+                        "workspace-pick-folder",
+                        "选择文件夹…",
+                        Some(IconName::FolderOpen),
+                        cx,
+                        |this, _, w, cx| this.pick_workspace_folder(w, cx),
+                    ))
+                    .child(btn_secondary(
+                        "workspace-clear",
+                        "不选择工作区（纯对话）",
+                        None,
+                        cx,
+                        |this, _, w, cx| this.clear_workspace(w, cx),
+                    )),
+            )
+            .child(section_label("已保存的工作区"))
+            .child(list)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("选择文件夹后本地工具只在该目录内读写，每次调用仍由服务端在线鉴权；纯对话模式下本地文件工具被隔离，当前会话历史不受影响。"),
+            )
+    }
+
+    fn rename_thread_form(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        v()
+            .gap_3()
+            .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child("给这个会话起个更容易找回的名字："))
+            .child(
+                div()
+                    .child(Textarea::new(&self.rename_input).small().bordered(true).aria_label("会话名称")),
+            )
+            .child(
+                h()
+                    .justify_end()
+                    .gap_2()
+                    .child(btn_secondary("rename-cancel", "取消", None, cx, |this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))
+                    .child(btn_primary("rename-save", "保存", None, cx, move |this, _, w, cx| {
+                        this.commit_rename_thread(index, w, cx);
+                    })),
+            )
+    }
+
+    fn new_workbench_form(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = v().gap_2p5();
+        for template in crate::workbench::WorkbenchTemplate::ALL {
+            let label = template.label().to_string();
+            let desc = template.description().to_string();
+            list = list.child(
+                h()
+                    .gap_3()
+                    .items_center()
+                    .px_3p5()
+                    .py_3()
+                    .rounded(px(11.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        v()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_size(px(12.5)).font_weight(semibold()).text_color(rgb(INK)).child(label))
+                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal().child(desc)),
+                    )
+                    .child(btn_primary(
+                        format!("workbench-create-{template:?}"),
+                        "创建",
+                        None,
+                        cx,
+                        move |this, _, w, cx| this.create_new_workbench(template, w, cx),
+                    )),
+            );
+        }
+        v()
+            .gap_3()
+            .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(
+                "选择模板后会在当前工作区的 workbenches/ 目录生成独立 HTML；创建后可用「本机打开」以浏览器独立窗口运行（仅 127.0.0.1），也可在对话中让 Agent 继续补全，或用「发布共享」提交到网页端审批流程。",
+            ))
+            .child(list)
     }
 
     fn settings(&self, cx: &mut Context<Self>) -> Div {
@@ -1317,6 +1841,37 @@ impl Workbench {
                         .child(btn_danger_ghost("do-logout", "退出当前账号", IconName::LogOut, cx, |this, _, w, cx| this.logout(w, cx))),
                 )
             })
+            .child(section_label("显示密度"))
+            .child(
+                h()
+                    .gap_2()
+                    .children([Verbosity::Compact, Verbosity::Standard, Verbosity::Detailed].into_iter().map(|mode| {
+                        let active = self.state.verbosity == mode;
+                        div()
+                            .id(format!("verbosity-{:?}", mode))
+                            .flex_1()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .text_align(TextAlign::Center)
+                            .text_size(px(11.5))
+                            .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(rgb(if active { ACCENT } else { TEXT2 }))
+                            .bg(rgb(if active { 0xeff6ff } else { SOFT_BG }))
+                            .border_1()
+                            .border_color(rgb(if active { 0xbfdbfe } else { BORDER }))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_verbosity(mode, cx)))
+                            .child(mode.label())
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("精简只显示结论；标准把思考与工具收成可展开摘要；详细默认展开全部细节。"),
+            )
             .child(section_label("模型与存储"))
             .child(info_card(
                 IconName::Cpu,
