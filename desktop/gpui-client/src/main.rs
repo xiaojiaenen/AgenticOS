@@ -1145,9 +1145,10 @@ impl Workbench {
             let _ = this.update(cx, |this, cx| {
                 this.saving_skill = false;
                 match outcome {
-                    Ok(Ok(path)) => {
-                        this.pending_skill_prefill = Some(format!("/{name_keep} "));
-                        this.schedule_notice(&format!("技能已沉淀并启用（{}），输入框已填入 /{} 可直接回车试用", path.display(), name_keep), cx);
+                    Ok(Ok(outcome)) => {
+                        let slug = outcome.slug.clone();
+                        this.pending_skill_prefill = Some(format!("/{slug} "));
+                        this.schedule_notice(&format!("{}（本地文件：{}）", outcome.message, outcome.local_path.display()), cx);
                     }
                     Ok(Err(err)) => {
                         this.schedule_notice(&format!("保存技能失败：{err}"), cx);

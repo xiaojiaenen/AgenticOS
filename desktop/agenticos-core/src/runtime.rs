@@ -179,7 +179,8 @@ impl RuntimeConfig {
                  explain the missing permission and do not try to bypass it.{}\
                  Personal search: when the user asks about their own previously visited, saved or indexed pages \
                  ('我之前看过/收藏过的...'), call nogon_search (and nogon_get_preview for full text). It queries ONLY \
-                 this user's own server-side personal index.\n",
+                 this user's own server-side personal index. When the user asks to remember/save a page or note, \
+                 call nogon_add to write it into that same personal index (private to this user, never public).\n",
                 crate::browser::BROWSER_INSTRUCTION
             ),
             max_steps: crate::guard::DEFAULT_MAX_STEPS,
@@ -294,15 +295,21 @@ impl AgenticosRuntime {
         name: &str,
         description: &str,
         body: &str,
-    ) -> Result<PathBuf, String> {
-        if let Ok(c) = self.cloud_catalog.read() {
-            if c.skills.iter().any(|s| s.slug == name || s.name.eq_ignore_ascii_case(name)) {
-                return Err(format!("技能标识 {name} 与云端目录中的技能冲突，请换一个名称"));
-            }
-        }
-        let path = crate::skill_forge::save_local_skill(&self.config.workspace, scope, name, description, body)?;
-        self.sync_local_skills().map_err(|e| e.to_string())?;
-        Ok(path)
+    ) -> Result<crate::skill_forge::PublishSkillOutcome, String> {
+        let outcome = crate::skill_forge::publish_and_activate_skill(
+            &self.control,
+            &self.config.workspace.clone(),
+            &self.cloud_catalog,
+            &self.skills,
+            scope,
+            name,
+            description,
+            body,
+        )
+        .await?;
+        // Update Level-1 metadata in the system instruction for subsequent turns.
+        let _ = self.sync_local_skills();
+        Ok(outcome)
     }
 
     pub fn browser_manager(&self) -> crate::browser::BrowserManager {
@@ -537,7 +544,7 @@ impl AgenticosRuntime {
         tools.extend(crate::nogon::nogon_tools(self.control.clone()));
         tools.extend(skill_tools(self.skills.clone()));
         tools.extend(crate::skill_forge::skill_forge_tools(
-            self.config.workspace.clone(), self.cloud_catalog.clone(), self.skills.clone(),
+            self.config.workspace.clone(), self.control.clone(), self.cloud_catalog.clone(), self.skills.clone(),
         ));
         tools.extend(plan_tools(self.plans.clone()));
         tools.extend(handoff_tools(self.handoff.clone()));
@@ -610,7 +617,7 @@ impl AgenticosRuntime {
         tools.extend(crate::nogon::nogon_tools(self.control.clone()));
         tools.extend(skill_tools(self.skills.clone()));
         tools.extend(crate::skill_forge::skill_forge_tools(
-            self.config.workspace.clone(), self.cloud_catalog.clone(), self.skills.clone(),
+            self.config.workspace.clone(), self.control.clone(), self.cloud_catalog.clone(), self.skills.clone(),
         ));
         tools.extend(plan_tools(self.plans.clone()));
         tools.extend(handoff_tools(self.handoff.clone()));

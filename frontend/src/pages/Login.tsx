@@ -19,7 +19,7 @@ import {
   loginWithCode,
   sendVerificationCode,
 } from '../services/authService';
-import { canEnterAdmin } from '../services/authTokenStore';
+import { canEnterAdmin, getAuthToken } from '../services/authTokenStore';
 import { cn } from '../lib/utils';
 
 const EMAIL_SUFFIXES = [
@@ -252,6 +252,19 @@ export const Login = () => {
       if (from && /^\/(sites|s|api)\//.test(from)) {
         window.location.assign(from);
         return;
+      }
+      // 可信外部站点（独立部署的 AgenticOS Search 门户）：整页回跳并带上平台 token，
+      // 由对方 /sso 页面调用 /api/sso/agenticos 换取本地会话。
+      if (from && /^https?:\/\//.test(from)) {
+        try {
+          const target = new URL(from);
+          const token = getAuthToken();
+          if (token) target.searchParams.set('token', token);
+          window.location.assign(target.toString());
+          return;
+        } catch {
+          /* 非法目标：回退到工作台 */
+        }
       }
       navigate(from || (canEnterAdmin() ? '/admin' : '/chat'), { replace: true });
     } catch (err) {

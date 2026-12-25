@@ -127,7 +127,7 @@ def test_nogon_user_isolation_and_argument_sanitization(client, fake_nogon, monk
 
     user_a, auth_a = _register_named(client, "ua", str, monkeypatch)
     user_b, auth_b = _register_named(client, "ub", str, monkeypatch)
-    key_a, key_b = str(user_a["id"]), str(user_b["id"])
+    key_a, key_b = f"aos_{user_a['id']}", f"aos_{user_b['id']}"
     FAKE_DOCS[key_a] = [{"title": "A专属报告", "text": f"secret-of-{key_a}", "url": "https://example.com/a"}]
     FAKE_DOCS[key_b] = [{"title": "B专属机密", "text": f"secret-of-{key_b}", "url": "https://example.com/b"}]
 
@@ -207,3 +207,4 @@ def test_new_tool_permission_mappings():
     assert _permission_for_tool("browser_snapshot", "local") == "desktop:local_read"
     assert _permission_for_tool("nogon_search", "local") == "desktop:local_read"
     assert _permission_for_tool("save_skill", "local") == "desktop:local_write"
+    assert _permission_for_tool("browser_import_cookies", "local") == "desktop:local_write"

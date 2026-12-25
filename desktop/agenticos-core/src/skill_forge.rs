@@ -23,7 +23,7 @@ use adk_core::{AdkError, Tool, ToolContext};
 use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 
-use crate::control::{CatalogResponse, CatalogSkill, frontmatter_field};
+use crate::control::{CatalogResponse, CatalogSkill, ControlPlane, frontmatter_field};
 
 const MAX_BODY_CHARS: usize = 60_000;
 const USER_SKILLS_SUBDIR: &str = ".agents/skills";
@@ -285,53 +285,148 @@ pub fn draft_from_history(
     (slug, description.chars().take(1024).collect(), body)
 }
 
+/// Result of saving a skill locally and attempting personal-cloud upload.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PublishSkillOutcome {
+    pub local_path: PathBuf,
+    pub cloud_synced: bool,
+    pub cloud_skill_id: Option<i64>,
+    pub slug: String,
+    pub message: String,
+}
+
+fn upsert_cloud_skill(target: &mut CatalogResponse, skill: CatalogSkill) {
+    target.skills.retain(|s| s.id != skill.id && s.slug != skill.slug);
+    target.installed_skills.retain(|id| *id != skill.id);
+    let id = skill.id;
+    target.skills.push(skill);
+    if !target.installed_skills.contains(&id) {
+        target.installed_skills.push(id);
+    }
+}
+
+/// Persist `SKILL.md` locally AND upload it to the server as the user's personal
+/// skill (`visibility="personal"`, auto-installed). Local files are never deleted
+/// on failure, and user-initiated delete/uninstall never removes local files either.
+pub async fn publish_and_activate_skill(
+    control: &Arc<ControlPlane>,
+    workspace: &Path,
+    cloud: &Arc<RwLock<CatalogResponse>>,
+    live: &Arc<RwLock<CatalogResponse>>,
+    scope: SkillScope,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<PublishSkillOutcome, String> {
+    validate_skill_name(name)?;
+    validate_skill_description(description)?;
+    if body.trim().is_empty() {
+        return Err("SKILL.md 正文不能为空".into());
+    }
+
+    // 1. Always write the local SKILL.md first. It survives any cloud failure.
+    let local_path = save_local_skill(workspace, scope, name, description, body)?;
+    if let Ok(c) = cloud.read() {
+        if let Ok(mut l) = live.write() {
+            *l = merge_local_skills(c.clone(), workspace);
+        }
+    }
+
+    // 2. Upload to the server as a personal skill (server auto-installs it).
+    let upload = control
+        .post_json(
+            "/api/v1/desktop/personal-skills",
+            &json!({ "slug": name, "description": description.trim(), "instruction": body.trim() }),
+        )
+        .await;
+
+    match upload {
+        Ok(resp) => {
+            let cloud_id = resp.get("id").and_then(Value::as_i64);
+            let cloud_slug = resp
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_string();
+            if cloud_slug != name {
+                save_local_skill(workspace, scope, &cloud_slug, description, body)?;
+            }
+            let md_text = render_skill_md(&cloud_slug, description.trim(), body)?;
+            let skill_entry = CatalogSkill {
+                id: cloud_id.unwrap_or(-1),
+                slug: cloud_slug.clone(),
+                name: cloud_slug.clone(),
+                description: description.trim().to_string(),
+                version: resp.get("version").and_then(Value::as_i64).unwrap_or(1),
+                runtime: "local".into(),
+                permission: "desktop:skill_install".into(),
+                instruction: Some(md_text),
+            };
+            if let Ok(mut g) = cloud.write() {
+                upsert_cloud_skill(&mut g, skill_entry.clone());
+            }
+            if let Ok(mut l) = live.write() {
+                upsert_cloud_skill(&mut l, skill_entry);
+            }
+            Ok(PublishSkillOutcome {
+                local_path,
+                cloud_synced: true,
+                cloud_skill_id: cloud_id,
+                slug: cloud_slug.clone(),
+                message: format!(
+                    "已保存本地 SKILL.md 并同步为服务端个人技能（已自动安装，可用 /{cloud_slug} 调用或由 AI 按描述自动触发）。"
+                ),
+            })
+        }
+        Err(err) => Ok(PublishSkillOutcome {
+            local_path,
+            cloud_synced: false,
+            cloud_skill_id: None,
+            slug: name.to_string(),
+            message: format!(
+                "已保存本地 SKILL.md（文件已保留并立即可用 /{name}）；同步服务端个人技能未完成：{err}"
+            ),
+        }),
+    }
+}
+
 /// Tools exposed to the model: let the agent itself persist a reusable skill
-/// after finishing a repeatable workflow (`save_skill`).
+/// after finishing a repeatable workflow (`save_skill`), including cloud sync.
 pub fn skill_forge_tools(
     workspace: PathBuf,
+    control: Arc<ControlPlane>,
     cloud: Arc<RwLock<CatalogResponse>>,
     live: Arc<RwLock<CatalogResponse>>,
 ) -> Vec<Arc<dyn Tool>> {
     let save = FunctionTool::new(
         "save_skill",
-        "Save a reusable workflow as a local Agent Skill (SKILL.md). Call ONLY when the user asks to \
-         remember/distill a repeatable workflow ('把这套流程沉淀成技能/以后照这个做'). The skill name \
-         must be 1-64 lowercase letters/digits/hyphens. Saved skills are immediately available via load_skill.",
+        "Save a reusable workflow as an Agent Skill (local SKILL.md + personal cloud skill). \
+         Call ONLY when the user asks to remember/distill a repeatable workflow \
+         ('把这套流程沉淀成技能/以后照这个做'). The skill name must be 1-64 lowercase letters/digits/hyphens. \
+         Saved skills are immediately available via load_skill and synced to the user's cloud personal skills.",
         move |_ctx: Arc<dyn ToolContext>, args: Value| {
             let ws = workspace.clone();
+            let control = control.clone();
             let cloud = cloud.clone();
             let live = live.clone();
             async move {
-                let name = args.get("name").and_then(Value::as_str).unwrap_or("").trim();
-                let description = args.get("description").and_then(Value::as_str).unwrap_or("").trim();
-                let body = args.get("body").and_then(Value::as_str).unwrap_or("");
-                validate_skill_name(name).map_err(AdkError::tool)?;
-                validate_skill_description(description).map_err(AdkError::tool)?;
-                if body.trim().is_empty() {
-                    return Err(AdkError::tool("body must not be empty"));
-                }
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let description = args.get("description").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let body = args.get("body").and_then(Value::as_str).unwrap_or("").to_string();
                 let scope = if args.get("scope").and_then(Value::as_str) == Some("user") {
                     SkillScope::User
                 } else {
                     SkillScope::Workspace
                 };
-                // Protect cloud-installed skill names from being shadowed.
-                if let Ok(c) = cloud.read() {
-                    if c.skills.iter().any(|s| s.slug == name || s.name.eq_ignore_ascii_case(name)) {
-                        return Err(AdkError::tool(format!("技能名 {name} 与云端技能冲突，请换一个名称")));
-                    }
-                }
-                let path = save_local_skill(&ws, scope, name, description, body).map_err(AdkError::tool)?;
-                if let Ok(c) = cloud.read() {
-                    if let Ok(mut l) = live.write() {
-                        *l = merge_local_skills(c.clone(), &ws);
-                    }
-                }
+                let outcome = publish_and_activate_skill(
+                    &control, &ws, &cloud, &live, scope, &name, &description, &body,
+                ).await.map_err(AdkError::tool)?;
                 Ok(json!({
                     "ok": true,
-                    "slug": name,
-                    "path": path.to_string_lossy(),
-                    "message": format!("技能 {name} 已保存并可立即使用（输入 /{name} 或下次对话自动匹配）。"),
+                    "slug": outcome.slug,
+                    "path": outcome.local_path.to_string_lossy(),
+                    "cloud_synced": outcome.cloud_synced,
+                    "message": outcome.message,
                 }))
             }
         },

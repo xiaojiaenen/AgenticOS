@@ -33,7 +33,9 @@ pub fn nogon_tools(control: Arc<ControlPlane>) -> Vec<Arc<dyn Tool>> {
                 if query.is_empty() {
                     return Err(AdkError::tool("query must not be empty"));
                 }
-                let mut req_args = json!({ "query": query });
+                // scope=own: personal search only returns this user's own documents,
+                // never the shared public corpus.
+                let mut req_args = json!({ "query": query, "scope": "own" });
                 if let Some(l) = args.get("limit").and_then(Value::as_u64) {
                     req_args["limit"] = json!(l.clamp(1, 50));
                 }
@@ -93,7 +95,44 @@ pub fn nogon_tools(control: Arc<ControlPlane>) -> Vec<Arc<dyn Tool>> {
     )
     .with_parameters_schema::<NogonPreviewArgs>();
 
-    vec![Arc::new(search), Arc::new(preview)]
+    let c_add = control.clone();
+    let add = FunctionTool::new(
+        "nogon_add",
+        "Save a page or note into the CURRENT signed-in user's personal search index on the \
+         AgenticOS server (private to this user; never written to the public corpus). Use when the \
+         user asks to remember/save a page or after browsing something they want to recall later. \
+         Provide the http(s) URL plus optional title, text and label.",
+        move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let c = c_add.clone();
+            async move {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(AdkError::tool("url must be an http(s) URL"));
+                }
+                let mut payload = json!({ "url": url });
+                for key in ["title", "text", "label"] {
+                    if let Some(v) = args.get(key).and_then(Value::as_str) {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            payload[key] = json!(trimmed);
+                        }
+                    }
+                }
+                let resp = c.post_json("/api/v1/desktop/nogon/add", &payload).await.map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("503") {
+                        AdkError::tool(format!("service not configured (503): {msg}"))
+                    } else {
+                        AdkError::tool(msg)
+                    }
+                })?;
+                Ok(compact_result(resp))
+            }
+        },
+    )
+    .with_parameters_schema::<NogonAddArgs>();
+
+    vec![Arc::new(search), Arc::new(preview), Arc::new(add)]
 }
 
 fn compact_result(resp: Value) -> Value {
@@ -126,6 +165,15 @@ struct NogonSearchArgs {
 struct NogonPreviewArgs {
     url: String,
     max_chars: Option<u64>,
+}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[allow(dead_code)]
+struct NogonAddArgs {
+    url: String,
+    title: Option<String>,
+    text: Option<String>,
+    label: Option<String>,
 }
 
 #[cfg(test)]
