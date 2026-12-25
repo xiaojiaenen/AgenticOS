@@ -1,0 +1,257 @@
+<script lang="ts">
+  import { Button } from '@nogon/components/ui/button';
+  import { Input } from '@nogon/components/ui/input';
+  import { Label } from '@nogon/components/ui/label';
+  import { Switch } from '@nogon/components/ui/switch';
+  import * as Card from '@nogon/components/ui/card';
+  import SettingsInput from './SettingsInput.svelte';
+  import { Plus, Trash2, Sun, Moon } from '@lucide/svelte';
+  import { ModeWatcher, toggleMode, mode } from 'mode-watcher';
+  import { syncServerCookies } from '../modules/network';
+  import {
+    createProfileSettings,
+    DEFAULT_SERVER_URL,
+    ensureDefaultServerURL,
+    profileMessages,
+    saveConnection,
+  } from '../modules/settings';
+
+  let url = $state(DEFAULT_SERVER_URL);
+  let accessToken = $state('');
+  let customHeaders: { name: string; value: string }[] = $state([]);
+  const profile = createProfileSettings();
+  let message = $state('');
+  let messageType: 'success' | 'error' = $state('success');
+
+  chrome.storage.local.get(['histerURL', 'histerToken', 'histerCustomHeaders'], (data) => {
+    if (!data['histerURL']) {
+      chrome.storage.local.set({ histerURL: DEFAULT_SERVER_URL });
+    }
+    url = data['histerURL'] || DEFAULT_SERVER_URL;
+    accessToken = data['histerToken'] || '';
+    customHeaders = Array.isArray(data['histerCustomHeaders']) ? data['histerCustomHeaders'] : [];
+    void profile.check();
+  });
+
+  function addHeader() {
+    customHeaders.push({ name: '', value: '' });
+  }
+
+  function removeHeader(index: number) {
+    customHeaders.splice(index, 1);
+  }
+
+  async function save(e: Event) {
+    e.preventDefault();
+    const headersToSave = customHeaders.filter((h) => h.name.trim() !== '');
+    const tokenToSave = accessToken.trim();
+    await saveConnection(url, tokenToSave, $state.snapshot(headersToSave));
+    customHeaders = headersToSave;
+    accessToken = tokenToSave;
+    const status = await profile.check();
+    if (tokenToSave && status === 'rejected') {
+      message = 'Settings saved, but the access token was rejected.';
+      messageType = 'error';
+    } else {
+      message = 'Settings saved';
+      messageType = 'success';
+    }
+  }
+
+  async function authenticate() {
+    try {
+      const cookieHeader = await syncServerCookies(await ensureDefaultServerURL());
+      if (!cookieHeader) {
+        message =
+          'No cookies found for server URL. Make sure you are logged in to the AgenticOS Search web app.';
+        messageType = 'error';
+        return;
+      }
+      const status = await profile.check();
+      if (status === 'connected') {
+        message = 'Authentication successful';
+        messageType = 'success';
+      } else if (status === 'rejected') {
+        message = 'Authentication failed. Make sure you are logged in to the AgenticOS Search web app.';
+        messageType = 'error';
+      }
+    } catch (error) {
+      message = (error as Error).message ?? 'Failed to read browser cookies.';
+      messageType = 'error';
+    }
+  }
+</script>
+
+<ModeWatcher />
+
+<div class="bg-page-bg min-h-screen">
+  <!-- Page header -->
+  <div
+    class="bg-brutal-bg border-brutal-border flex items-center justify-between border-b-[3px] px-8 py-5"
+  >
+    <span class="font-outfit text-text-brand-muted text-sm font-bold tracking-widest uppercase">
+      AgenticOS Search <span class="mx-1">/</span> 设置
+    </span>
+    <button
+      onclick={toggleMode}
+      class="text-text-brand-muted hover:text-nogon-coral cursor-pointer border-0 bg-transparent p-0 transition-colors"
+      aria-label="Toggle theme"
+    >
+      {#if mode.current === 'light'}
+        <Moon size={18} />
+      {:else}
+        <Sun size={18} />
+      {/if}
+    </button>
+  </div>
+
+  <div class="mx-auto max-w-2xl space-y-8 px-8 py-10">
+    <!-- Connection settings card -->
+    <Card.Root
+      class="bg-card-surface border-nogon-indigo gap-0 overflow-hidden rounded-none border-[3px] py-0 shadow-[6px_6px_0_var(--nogon-indigo)]"
+    >
+      <Card.Header class="bg-nogon-indigo px-7 py-5">
+        <Card.Title class="font-outfit text-xl font-black tracking-wide text-white">
+          Connection Settings
+        </Card.Title>
+        <Card.Description class="font-inter text-sm text-white/70">
+          Configure how the extension connects to your AgenticOS Search server.
+        </Card.Description>
+      </Card.Header>
+
+      <Card.Content class="space-y-6 p-7">
+        {#if message}
+          <div
+            class="font-inter border-l-[4px] px-4 py-3 text-sm {messageType === 'success'
+              ? 'border-l-nogon-teal bg-nogon-teal/10 text-nogon-teal'
+              : 'border-l-nogon-rose bg-nogon-rose/10 text-nogon-rose'}"
+          >
+            {message}
+          </div>
+        {/if}
+
+        {#if $profile && $profile.status !== 'connected'}
+          <div class="font-inter flex items-center justify-between gap-3 px-5 py-3 text-sm">
+            <span role="status">{profileMessages[$profile.status]}</span>
+            {#if $profile.status !== 'rejected'}
+              <Button variant="outline" size="sm" onclick={() => profile.check()}>Retry</Button>
+            {/if}
+          </div>
+        {/if}
+        <form onsubmit={save} class="space-y-6">
+          <SettingsInput
+            label="Server URL"
+            bind:value={url}
+            placeholder="Server URL..."
+            description="The full URL of your AgenticOS Search server, including the port number."
+          />
+
+          <SettingsInput
+            label="Access Token"
+            bind:value={accessToken}
+            type="password"
+            placeholder="Optional access token..."
+            description="Authenticate with a global or personal access token. Leave blank to use browser cookies."
+          />
+
+          <!-- Custom Headers -->
+          <div class="space-y-3">
+            <div>
+              <Label class="font-outfit text-text-brand text-sm font-bold">Custom Headers</Label>
+              <p class="text-text-brand-muted font-inter mt-1 text-xs">
+                Add custom HTTP headers sent with every request. Useful for reverse proxy
+                authentication.
+              </p>
+            </div>
+            {#each customHeaders as header, i}
+              <div class="flex items-center gap-2">
+                <Input
+                  bind:value={header.name}
+                  placeholder="Header name"
+                  class="bg-page-bg border-nogon-indigo font-fira text-text-brand placeholder:text-text-brand-muted focus-visible:border-nogon-coral h-10 border-[3px] px-3 text-sm shadow-none transition-colors focus-visible:ring-0"
+                />
+                <Input
+                  bind:value={header.value}
+                  placeholder="Header value"
+                  class="bg-page-bg border-nogon-indigo font-fira text-text-brand placeholder:text-text-brand-muted focus-visible:border-nogon-coral h-10 border-[3px] px-3 text-sm shadow-none transition-colors focus-visible:ring-0"
+                />
+                <button
+                  type="button"
+                  onclick={() => removeHeader(i)}
+                  class="text-text-brand-muted hover:text-nogon-rose h-10 shrink-0 cursor-pointer border-0 bg-transparent p-2 transition-colors"
+                  aria-label="Remove header"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            {/each}
+            <Button
+              type="button"
+              variant="outline"
+              onclick={addHeader}
+              class="border-brutal-border font-outfit hover:border-nogon-indigo h-9 border-[3px] text-sm font-bold tracking-wide transition-all"
+            >
+              <Plus size={16} class="mr-1" />
+              Add Header
+            </Button>
+          </div>
+
+          {#if $profile?.status === 'connected' && $profile.userID > 0}
+            <div class="flex items-center justify-between">
+              <div>
+                <Label
+                  for="submit-public-documents"
+                  class="font-outfit text-text-brand cursor-pointer text-sm font-bold"
+                >
+                  Submit as public documents
+                </Label>
+                <p class="text-text-brand-muted font-inter mt-1 text-xs">
+                  Store newly indexed documents as public results with user id 0.
+                </p>
+              </div>
+              <Switch
+                id="submit-public-documents"
+                checked={$profile.submitPublicDocuments}
+                onCheckedChange={profile.setPublicDocuments}
+              />
+            </div>
+          {/if}
+
+          <Button
+            type="submit"
+            size="lg"
+            class="bg-nogon-coral border-brutal-border font-outfit h-12 w-full border-[3px] text-base font-bold tracking-wide text-white shadow-[4px_4px_0_var(--brutal-shadow)] transition-all hover:translate-x-px hover:translate-y-px hover:shadow-[2px_2px_0_var(--brutal-shadow)]"
+          >
+            Save Settings
+          </Button>
+
+          {#if $profile?.status === 'connected' || $profile?.status === 'rejected'}
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              onclick={authenticate}
+              class="border-brutal-border font-outfit hover:border-nogon-indigo h-12 w-full border-[3px] text-base font-bold tracking-wide transition-all"
+            >
+              Authenticate with Browser Session
+            </Button>
+          {/if}
+        </form>
+      </Card.Content>
+    </Card.Root>
+
+    <!-- Indexing rules placeholder -->
+    <Card.Root
+      class="bg-card-surface border-brutal-border gap-0 overflow-hidden rounded-none border-[3px] py-0 opacity-50"
+    >
+      <Card.Header class="px-7 py-5">
+        <Card.Title class="font-outfit text-text-brand text-lg font-bold">
+          Indexing Rules
+        </Card.Title>
+        <Card.Description class="font-inter text-text-brand-muted text-sm">
+          Coming soon — configure which pages to index or skip.
+        </Card.Description>
+      </Card.Header>
+    </Card.Root>
+  </div>
+</div>

@@ -1,0 +1,530 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/gob"
+	"errors"
+	iofs "io/fs"
+	"net"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/asciimoo/nogon/config"
+	"github.com/asciimoo/nogon/logging"
+	"github.com/asciimoo/nogon/server/indexer"
+	"github.com/asciimoo/nogon/server/model"
+	"github.com/asciimoo/nogon/server/static"
+
+	"github.com/rs/zerolog/log"
+)
+
+// Version is set by the main package before Listen() is called so that MCP
+// and other server responses can expose the running binary version.
+var Version = "unknown"
+
+const sessionMaxAge = 60 * 60 * 24 * 30
+
+var (
+	appSubFS         iofs.FS
+	staticFileServer http.Handler
+	sessionStore     *databaseSessionStore
+	errCSRFMismatch  = errors.New("CSRF token mismatch")
+	storeName        = "hister"
+	tokName          = "csrf_token"
+	staticTextFiles  map[string][]byte
+)
+
+type loggingResponseWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (lrw *loggingResponseWriter) WriteHeader(code int) {
+	lrw.statusCode = code
+	lrw.ResponseWriter.WriteHeader(code)
+}
+
+func (lrw *loggingResponseWriter) Header() http.Header {
+	return lrw.ResponseWriter.Header()
+}
+
+func (lrw *loggingResponseWriter) Write(d []byte) (int, error) {
+	return lrw.ResponseWriter.Write(d)
+}
+
+func (lrw *loggingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := lrw.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking not supported")
+	}
+	return hj.Hijack()
+}
+
+type webContext struct {
+	Request        *http.Request
+	Response       http.ResponseWriter
+	Config         *config.Config
+	Indexer        *indexer.Indexer
+	nonce          string
+	csrf           string
+	UserID         uint
+	Username       string
+	IsAdmin        bool
+	Authenticated  bool
+	settingsActor  configurationActor
+	userRules      *config.Rules
+	reloader       *configReloader
+	configRevision string
+	releaseConfig  func()
+}
+
+func (c *webContext) effectiveRules() *config.Rules {
+	if c.Config.App.UserHandling && c.userRules != nil {
+		return c.userRules
+	}
+	return c.Config.Rules
+}
+
+func init() {
+	gob.Register(uint(0))
+	sub, err := iofs.Sub(static.FS, "app")
+	if err != nil {
+		panic(err)
+	}
+	staticTextFiles = make(map[string][]byte)
+	appSubFS = sub
+	staticFileServer = http.StripPrefix("/static/", http.FileServerFS(appSubFS))
+}
+
+func parseStaticFiles(baseDir string) error {
+	files, err := static.FS.ReadDir("app")
+	if err != nil {
+		return err
+	}
+	return recParseStaticFiles(files, "app", baseDir)
+	//cspHashes := make([]string, 0, len(staticTextFiles))
+	//for n, c := range staticTextFiles {
+	//	if strings.HasSuffix(n, ".js") {
+	//		h := sha256.New()
+	//		h.Write(c)
+	//		s := h.Sum(nil)
+	//		cspHashes = append(cspHashes, fmt.Sprintf("'sha256-%s'", base64.StdEncoding.EncodeToString(s)))
+	//	}
+	//}
+	//cspValues = fmt.Sprintf("script-src 'strict-dynamic' %s", strings.Join(cspHashes, " "))
+}
+
+func recParseStaticFiles(entries []iofs.DirEntry, dir, baseDir string) error {
+	for _, e := range entries {
+		if e.IsDir() {
+			subDir := path.Join(dir, e.Name())
+			sd, err := static.FS.ReadDir(subDir)
+			if err != nil {
+				return err
+			}
+			if err := recParseStaticFiles(sd, subDir, baseDir); err != nil {
+				return err
+			}
+			continue
+		}
+		fn := e.Name()
+		if strings.HasSuffix(fn, ".html") || strings.HasSuffix(fn, ".js") || strings.HasSuffix(fn, ".css") {
+			p := path.Join(dir, fn)
+			c, err := static.FS.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			k := strings.TrimPrefix(p, "app/")
+			staticTextFiles[k] = bytes.ReplaceAll(c, []byte("/magic-string-that-we-replace-runtime-in-the-app"), []byte(baseDir))
+		}
+	}
+	return nil
+}
+
+// Listen owns idx and the database connection until the server stops. Reloads
+// close and recreate runtime components after active requests have drained.
+func Listen(ctx context.Context, cfg *config.Config, idx *indexer.Indexer, overrides ...config.Override) error {
+	return ListenWithReady(ctx, cfg, idx, nil, overrides...)
+}
+
+func newListener(cfg config.Server) (net.Listener, error) {
+	network, address, err := cfg.ListenEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	// Leave permissions to the process umask and parent directory. Never remove
+	// an existing path, which may belong to another running server.
+	return net.Listen(network, address)
+}
+
+func createHandler(cfg *config.Config, idx *indexer.Indexer, h func(*webContext), reloaders ...*configReloader) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		requestConfig := cfg
+		var reloader *configReloader
+		var revision string
+		release := func() {}
+		if len(reloaders) > 0 {
+			reloader = reloaders[0]
+			requestConfig, revision, release = reloader.beginRequest(r)
+			defer release()
+		}
+		c := &webContext{
+			Request:        r,
+			Response:       w,
+			Config:         requestConfig,
+			Indexer:        idx,
+			nonce:          rand.Text(),
+			reloader:       reloader,
+			configRevision: revision,
+			releaseConfig:  release,
+		}
+		if !trustedDestination(requestConfig, r) {
+			if !nativeTokenRequest(c) || !authenticateAccessToken(c) {
+				serve403(c)
+				return
+			}
+		} else if requestConfig.App.UserHandling {
+			populateUserContext(c)
+		} else if requestConfig.App.AccessToken != "" {
+			populateTokenContext(c)
+		} else {
+			c.Authenticated = true
+		}
+		if c.Authenticated && sessionStore != nil {
+			if err := sessionStore.Refresh(c.Request, c.Response, storeName); err != nil {
+				serve500(c)
+				return
+			}
+		}
+		h(c)
+	}
+}
+
+func requestAccessToken(c *webContext) string {
+	tok := c.Request.Header.Get("X-Access-Token")
+	if tok == "" {
+		if auth := c.Request.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			tok = strings.TrimPrefix(auth, "Bearer ")
+		}
+	}
+	return tok
+}
+
+func populateTokenContext(c *webContext) {
+	if authenticateAccessToken(c) {
+		return
+	}
+	session, err := sessionStore.Get(c.Request, storeName)
+	if err == nil && session != nil {
+		if sessionStore.tokenAuthenticated(session, c.Config.App.AccessToken) {
+			c.Authenticated = true
+			c.settingsActor = configurationActor{session: sessionTokenHash(session.ID)}
+		}
+	}
+}
+
+func withTokenAuth(handler endpointHandler) endpointHandler {
+	return func(c *webContext) {
+		if authenticateAccessToken(c) {
+			handler(c)
+			return
+		}
+		session, err := sessionStore.Get(c.Request, storeName)
+		if err != nil {
+			serve500(c)
+			return
+		}
+		if sessionStore.tokenAuthenticated(session, c.Config.App.AccessToken) {
+			c.Authenticated = true
+			c.settingsActor = configurationActor{session: sessionTokenHash(session.ID)}
+			handler(c)
+			return
+		}
+		serve403(c)
+	}
+}
+
+func populateUserContext(c *webContext) {
+	if c.Config.Server.ProxyAuthHeader != "" {
+		if username := strings.TrimSpace(c.Request.Header.Get(c.Config.Server.ProxyAuthHeader)); username != "" {
+			u, err := model.GetUser(username)
+			if err != nil && errors.Is(err, model.ErrUserNotFound) {
+				// AgenticOS unified identity: proxy identities named aos_<id> share
+				// one account with the web SSO login (oauth_id = agenticos:<id>),
+				// so desktop personal search and the web portal see the same index.
+				if sub, ok := strings.CutPrefix(username, "aos_"); ok && sub != "" {
+					oauthID := "agenticos:" + sub
+					if ou, oerr := model.GetUserByOAuthID(oauthID); oerr == nil && ou != nil {
+						u, err = ou, nil
+					} else {
+						u, err = model.CreateOAuthUser(username, oauthID)
+						if err != nil && errors.Is(err, model.ErrUserAlreadyExists) {
+							u, err = model.GetUser(username)
+						}
+					}
+				}
+				if err != nil && errors.Is(err, model.ErrUserNotFound) {
+					u, err = model.CreateProxyUser(username)
+					if err != nil && errors.Is(err, model.ErrUserAlreadyExists) {
+						u, err = model.GetUser(username)
+					}
+				}
+			}
+			if err == nil && u != nil {
+				c.UserID = u.ID
+				c.Username = u.Username
+				c.IsAdmin = u.IsAdmin
+				c.settingsActor = configurationActor{userID: u.ID, userRevision: u.Revision, proxy: true}
+				c.Authenticated = true
+				if rules, err := u.ParseRules(); err == nil {
+					c.userRules = rules
+				}
+				return
+			}
+		}
+		// Missing/empty header or proxy lookup failure falls through to
+		// session and API token authentication below, so CLI, extension,
+		// and MCP token access keeps working when proxy auth is enabled.
+	}
+
+	session, err := sessionStore.Get(c.Request, storeName)
+	if err != nil {
+		return
+	}
+	if uid, ok := session.Values["user_id"].(uint); ok && uid > 0 {
+		if u, err := model.GetUserByID(uid); err == nil && sessionStore.userAuthenticated(session, u) {
+			c.UserID = u.ID
+			c.Username = u.Username
+			c.IsAdmin = u.IsAdmin
+			c.settingsActor = configurationActor{userID: u.ID, userRevision: u.Revision, session: sessionTokenHash(session.ID)}
+			c.Authenticated = true
+			if rules, err := u.ParseRules(); err == nil {
+				c.userRules = rules
+			}
+			return
+		}
+	}
+	authenticateAccessToken(c)
+}
+
+func authenticateAccessToken(c *webContext) bool {
+	tok := requestAccessToken(c)
+	if tok == "" {
+		return false
+	}
+	var user *model.User
+	if c.Config.App.UserHandling {
+		var err error
+		user, err = model.GetUserByToken(tok)
+		if err != nil {
+			return false
+		}
+		c.UserID = user.ID
+		c.Username = user.Username
+		c.IsAdmin = user.IsAdmin
+		if rules, err := user.ParseRules(); err == nil {
+			c.userRules = rules
+		}
+	} else if tok != c.Config.App.AccessToken {
+		return false
+	}
+	c.settingsActor = configurationTokenActor(user, tok)
+	c.Authenticated = true
+	return true
+}
+
+func withUserAuth(handler endpointHandler) endpointHandler {
+	return func(c *webContext) {
+		if c.UserID == 0 {
+			serve403(c)
+			return
+		}
+		c.Authenticated = true
+		handler(c)
+	}
+}
+
+func withAdminAuth(handler endpointHandler) endpointHandler {
+	return func(c *webContext) {
+		if c.UserID == 0 {
+			serve403(c)
+			return
+		}
+		if !c.IsAdmin {
+			log.Warn().Msg("Admin permission required")
+			serve403(c)
+			return
+		}
+		c.Authenticated = true
+		handler(c)
+	}
+}
+
+func historyEnabled(c *webContext) bool {
+	return !c.Config.App.Public || c.Authenticated
+}
+
+func canWrite(c *webContext) bool {
+	if c.Config.App.UserHandling {
+		return c.UserID > 0
+	}
+	if c.Config.App.AccessToken != "" {
+		return c.Authenticated
+	}
+	return !c.Config.App.Public
+}
+
+func canConfigure(c *webContext) bool {
+	if c.Config.App.UserHandling {
+		return c.UserID > 0 && c.IsAdmin
+	}
+	return canWrite(c)
+}
+
+// documentHeader prefers the Nogon spelling, including an explicitly empty
+// value, so a legacy header cannot override the caller's ownership choice.
+func documentHeader(r *http.Request, suffix string) string {
+	name := "X-Nogon-" + suffix
+	if _, present := r.Header[http.CanonicalHeaderKey(name)]; present {
+		return r.Header.Get(name)
+	}
+	return r.Header.Get("X-Hister-" + suffix)
+}
+
+func targetUserID(c *webContext) uint {
+	uid := c.UserID
+	if c.Config.App.UserHandling && c.IsAdmin {
+		if h := documentHeader(c.Request, "Target-User-ID"); h != "" {
+			if parsed, err := strconv.ParseUint(h, 10, 64); err == nil {
+				uid = uint(parsed)
+			}
+		}
+	}
+	return uid
+}
+
+func publicDocumentRequested(c *webContext) bool {
+	if c.UserID == 0 {
+		return false
+	}
+	h := strings.TrimSpace(documentHeader(c.Request, "Public"))
+	if h == "" || h == "0" || strings.EqualFold(h, "false") || strings.EqualFold(h, "no") {
+		return false
+	}
+	return true
+}
+
+func submittedDocumentUserID(c *webContext) uint {
+	if publicDocumentRequested(c) {
+		return 0
+	}
+	return targetUserID(c)
+}
+
+// Check Origin separately because the CLI sends its own origin. Node fetch
+// sends Sec-Fetch-Mode even when running outside a browser.
+func hasBrowserContext(h http.Header) bool {
+	return len(h.Values("Cookie")) != 0 ||
+		len(h.Values("Referer")) != 0 ||
+		len(h.Values("Sec-Fetch-Site")) != 0
+}
+
+// A token must have authenticated the request itself.
+func (c *webContext) isTokenOnlyRequest() bool {
+	h := c.Request.Header
+	return c.settingsActor.token != [32]byte{} && len(h.Values("Origin")) == 0 && !hasBrowserContext(h)
+}
+
+func withCSRF(handler endpointHandler) endpointHandler {
+	return func(c *webContext) {
+		// Allow requests coming from the command line
+		if cliOrigin(c.Request.Header.Get("Origin")) {
+			handler(c)
+			return
+		}
+		// Allow requests coming from the same site
+		if c.Request.Header.Get("Sec-Fetch-Site") == "same-origin" {
+			handler(c)
+			return
+		}
+		// Allow the browser extensions to call their API surface without a
+		// web-session CSRF token. Origin and Referer are browser-controlled,
+		// so a web page cannot spoof an extension URL in either header.
+		if browserExtensionRequest(c.Request) {
+			handler(c)
+			return
+		}
+
+		method := c.Request.Method
+		origin := c.Request.Header.Get("Origin")
+		safeRequest := c.Config.IsSameHost(origin) || origin == "same-origin"
+		if method != http.MethodGet && method != http.MethodHead && !safeRequest {
+			if c.isTokenOnlyRequest() {
+				handler(c)
+				return
+			}
+			session, err := sessionStore.Get(c.Request, storeName)
+			if err != nil {
+				http.Error(c.Response, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			sToken, ok := session.Values[tokName].(string)
+			if !ok {
+				http.Error(c.Response, errCSRFMismatch.Error(), http.StatusForbidden)
+				return
+			}
+			if !parseRequestForm(c) {
+				return
+			}
+			if err := c.Request.ParseMultipartForm(maxRequestBodyBytes); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+				if !requestBodyTooLarge(c, err) {
+					http.Error(c.Response, "invalid form: "+err.Error(), http.StatusBadRequest)
+				}
+				return
+			}
+			token := c.Request.PostForm.Get(tokName)
+			if token == "" {
+				token = c.Request.Header.Get("X-CSRF-Token")
+			}
+			if token != sToken {
+				http.Error(c.Response, errCSRFMismatch.Error(), http.StatusForbidden)
+				return
+			}
+		}
+		if issueCSRFToken(c) {
+			handler(c)
+		}
+	}
+}
+
+func issueCSRFToken(c *webContext) bool {
+	session, err := sessionStore.Get(c.Request, storeName)
+	if err != nil {
+		http.Error(c.Response, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	token := rand.Text()
+	session.Values[tokName] = token
+	if err := session.Save(c.Request, c.Response); err != nil {
+		http.Error(c.Response, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	c.csrf = token
+	c.Response.Header().Set("X-CSRF-Token", token)
+	return true
+}
+
+func withLogging(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		lrw := &loggingResponseWriter{w, http.StatusOK}
+		h.ServeHTTP(lrw, r)
+		log.Info().Str("Method", r.Method).Int("Status", lrw.statusCode).Dur("LoadTimeMS", time.Since(start)).Str("URL", logging.URL(r.RequestURI)).Msg("WEB")
+	})
+}

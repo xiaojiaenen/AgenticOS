@@ -1,0 +1,41 @@
+{
+  "name": "@nogon/app",
+  "version": "0.23.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "npm run test:browser",
+    "test:browser": "playwright test",
+    "build": "vite build",
+    "dev": "vite dev",
+    "preview": "vite preview",
+    "serve": "sh ../dev-serve.sh"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@sveltejs/adapter-static": "^4.0.1",
+    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "bits-ui": "^2.24.1",
+    "svelte": "^5.61.1",
+    "tailwindcss": "^4.2.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  },
+  "dependencies": {
+    "@fontsource/fira-code": "^5.3.1",
+    "@fontsource/inter": "^5.3.2",
+    "@fontsource/outfit": "^5.3.1",
+    "@fontsource/space-grotesk": "^5.3.1",
+    "@nogon/components": "^1.0.0",
+    "@lucide/svelte": "^1.94.0",
+    "@tailwindcss/typography": "^0.5.20",
+    "animejs": "^5.1.0",
+    "mode-watcher": "^1.1.0",
+    "shiki": "^4.6.1"
+  },
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  }
+}

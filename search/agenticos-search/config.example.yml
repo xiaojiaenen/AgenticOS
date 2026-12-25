@@ -1,0 +1,32 @@
+# AgenticOS Search — 独立公开搜索服务配置
+# 基于 Nogon 二开：公开索引（user_id=0）+ 多用户私有隔离 + 管理员后台
+
+app:
+  directory: ./agenticos-search-data
+  title: AgenticOS Search
+  subtitle: 公开、可自建的知识搜索引擎
+  public: true            # 允许匿名访客检索公开索引
+  user_handling: true     # 启用多用户隔离，管理员可维护公开语料
+  search_url: https://www.google.com/search?q={query}
+  color_scheme: automatic
+  show_suggestions: true
+  open_results_on_new_tab: true
+  snippet_length: 300
+
+  # ── AgenticOS 单点登录（SSO）──
+  # 必须与 AgenticOS 后端 .env 的 AUTH_SECRET_KEY 保持一致；留空则关闭 SSO，
+  # 仅使用 Search 本地管理员账号登录。
+  agenticos_jwt_secret: ""
+  agenticos_login_url: "http://127.0.0.1:3001/login"
+  # 可选：指定哪些 AgenticOS 用户 ID / 邮箱在 Search 中自动拥有管理员权限
+  # （也可由平台 JWT 的 role=admin 直接授权）
+  agenticos_admin_ids: ""
+  agenticos_admin_emails: ""
+
+server:
+  address: 127.0.0.1:4433
+  database: db.sqlite3
+  expose_version: false
+  # AgenticOS 桌面端个人搜索（MCP /mcp）：后端校验 JWT 后注入该身份头，
+  # Nogon 按用户名（数字 user.id）自动建号并隔离私有文档；不带的请求仍走正常会话登录。
+  proxy_auth_header: X-AgenticOS-User

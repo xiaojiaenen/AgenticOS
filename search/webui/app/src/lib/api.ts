@@ -1,0 +1,207 @@
+import { resolve } from '$app/paths';
+import type { SearchCapabilities } from '#lib/search-schema.js';
+import { redirectToAuth } from '#lib/auth-navigation.js';
+import { publicConfig } from '#lib/stores.js';
+
+export interface AppConfig {
+  basePath?: string;
+  wsUrl: string;
+  title: string;
+  subtitle: string;
+  colorScheme: 'automatic' | 'dark' | 'light';
+  searchUrl: string;
+  openResultsOnNewTab: boolean;
+  showSuggestions?: boolean;
+  hotkeys: Record<string, string>;
+  authMode: 'token' | 'user' | 'none';
+  authenticated: boolean;
+  public: boolean;
+  canWrite: boolean;
+  canConfigure: boolean;
+  historyEnabled: boolean;
+  username?: string;
+  userId?: number;
+  oauthOnly?: boolean;
+  oauthProviders?: string[];
+  disablePreviews?: boolean;
+  semanticEnabled?: boolean;
+  semanticWeight?: number;
+  similarityThreshold?: number;
+  sso_enabled?: boolean;
+  sso_login_url?: string;
+  sso_user?: string;
+  search: SearchCapabilities;
+}
+
+export interface ExtractorInfo {
+  name: string;
+  description: string;
+  enabled: boolean;
+  capabilities: {
+    enrich: boolean;
+    extract: boolean;
+    preview: boolean;
+  };
+  options?: Record<string, unknown>;
+}
+
+let _config: AppConfig | null = null;
+let _configRequest: Promise<AppConfig> | null = null;
+let _csrf: string = '';
+
+function apiPath(path: string): string {
+  if (path === '') {
+    return `${resolve('/')}api`;
+  }
+  return `${resolve('/')}api${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+function clearLegacyAccessToken(): void {
+  localStorage.removeItem('access-token');
+}
+
+function getCsrf(): string {
+  return _csrf;
+}
+
+function setCsrf(tok: string): void {
+  _csrf = tok;
+}
+
+function getAuthMode(): string {
+  return _config?.authMode ?? 'none';
+}
+
+function getUsername(): string {
+  return _config?.username ?? '';
+}
+
+export function getUserId(): number | undefined {
+  return _config?.userId;
+}
+
+export function resetConfig(): void {
+  _config = null;
+  _configRequest = null;
+}
+
+export async function fetchConfig({ fresh = false } = {}): Promise<AppConfig> {
+  if (!fresh && _configRequest) return _configRequest;
+  if (!fresh && _config) return _config;
+
+  clearLegacyAccessToken();
+  const request: Promise<AppConfig> = fetch(apiPath('/config'), {
+    credentials: 'include',
+    cache: fresh ? 'no-store' : 'default',
+  }).then(async (res) => {
+    if (res.status === 403 && _configRequest === request) {
+      redirectToAuth();
+      throw new Error('Authentication required');
+    }
+    if (!res.ok) throw new Error('Failed to load configuration', { cause: res.status });
+    const config = (await res.json()) as AppConfig;
+    if (_configRequest === request) {
+      const tok = res.headers.get('X-CSRF-Token');
+      if (tok) _csrf = tok;
+      _config = config;
+      publicConfig.set(config);
+    }
+    return config;
+  });
+  _configRequest = request;
+  try {
+    return await request;
+  } finally {
+    if (_configRequest === request) _configRequest = null;
+  }
+}
+
+export async function login(username: string, password: string): Promise<{ username: string }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (_csrf) headers['X-CSRF-Token'] = _csrf;
+  const res = await fetch(apiPath('/login'), {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    throw new Error('Invalid credentials');
+  }
+  resetConfig();
+  return res.json();
+}
+
+export async function ssoLogin(
+  token: string,
+): Promise<{ ok: boolean; username: string; is_admin: boolean }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (_csrf) headers['X-CSRF-Token'] = _csrf;
+  const res = await fetch(apiPath('/sso/agenticos'), {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ token }),
+  });
+  if (!res.ok) {
+    throw new Error((await res.text()) || 'AgenticOS SSO failed');
+  }
+  clearLegacyAccessToken();
+  resetConfig();
+  return res.json();
+}
+
+export async function loginWithToken(token: string): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (_csrf) headers['X-CSRF-Token'] = _csrf;
+  const res = await fetch(apiPath('/token-login'), {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ token }),
+  });
+  if (!res.ok) {
+    throw new Error('Invalid credentials');
+  }
+  clearLegacyAccessToken();
+  resetConfig();
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await apiFetch('/logout', { method: 'POST', redirectOnForbidden: false });
+  } finally {
+    clearLegacyAccessToken();
+    resetConfig();
+  }
+}
+
+interface ApiFetchOptions extends RequestInit {
+  redirectOnForbidden?: boolean;
+}
+
+export async function apiFetch(url: string, options: ApiFetchOptions = {}): Promise<Response> {
+  const { redirectOnForbidden = true, ...fetchOptions } = options;
+  const headers: Record<string, string> = { ...(fetchOptions.headers as Record<string, string>) };
+
+  if (_csrf && fetchOptions.method && fetchOptions.method.toUpperCase() !== 'GET') {
+    headers['X-CSRF-Token'] = _csrf;
+  }
+  clearLegacyAccessToken();
+  const res = await fetch(apiPath(url), { ...fetchOptions, headers, credentials: 'include' });
+  if (res.status === 403 && redirectOnForbidden) {
+    redirectToAuth(getAuthMode() === 'token' ? 'invalid_token' : 'auth_required');
+    throw new Error('Authentication required');
+  }
+  const newTok = res.headers.get('X-CSRF-Token');
+  if (newTok) _csrf = newTok;
+  return res;
+}
+
+export async function fetchExtractors(): Promise<ExtractorInfo[]> {
+  const res = await apiFetch('/extractors');
+  if (!res.ok) {
+    throw new Error('Failed to fetch extractors');
+  }
+  return res.json();
+}

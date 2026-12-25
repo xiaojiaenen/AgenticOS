@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-label="AgenticOS Search logo">
+  <title>AgenticOS Search</title>
+  <defs>
+    <linearGradient id="aos-bg" x1="36" y1="24" x2="476" y2="488" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0b1220"/>
+      <stop offset="0.55" stop-color="#101c33"/>
+      <stop offset="1" stop-color="#162845"/>
+    </linearGradient>
+    <linearGradient id="aos-lens" x1="150" y1="130" x2="360" y2="350" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#dffbff"/>
+      <stop offset="0.45" stop-color="#a7f3d0"/>
+      <stop offset="1" stop-color="#7dd3fc"/>
+    </linearGradient>
+    <linearGradient id="aos-face" x1="196" y1="184" x2="264" y2="250" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e6fffa"/>
+      <stop offset="1" stop-color="#cffafe"/>
+    </linearGradient>
+    <filter id="aos-glow" x="110" y="90" width="300" height="300" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+  </defs>
+
+  <!-- Deep navy rounded square, echoing AgenticOS brand -->
+  <rect width="512" height="512" rx="112" fill="url(#aos-bg)"/>
+  <rect x="3" y="3" width="506" height="506" rx="109" stroke="#ffffff" stroke-opacity="0.10" stroke-width="6"/>
+
+  <!-- Four corner prisms inherited from Nogon's geometric N, re-aimed inward as search beams -->
+  <path d="M40 40 H172 L40 172 Z" fill="#1abc9c"/>
+  <path d="M340 40 H472 V172 Z" fill="#3498db"/>
+  <path d="M40 340 V472 H172 Z" fill="#9b59b6"/>
+  <path d="M472 340 V472 H340 Z" fill="#f1c40f"/>
+  <path d="M40 40 H172 L40 172 Z" fill="#ffffff" fill-opacity="0.06"/>
+  <path d="M340 40 H472 V172 Z" fill="#ffffff" fill-opacity="0.06"/>
+  <path d="M40 340 V472 H172 Z" fill="#000000" fill-opacity="0.08"/>
+  <path d="M472 340 V472 H340 Z" fill="#000000" fill-opacity="0.08"/>
+
+  <!-- Soft halo under the lens -->
+  <circle cx="226" cy="218" r="94" fill="#5eead4" fill-opacity="0.14" filter="url(#aos-glow)"/>
+
+  <!-- Magnifier handle -->
+  <path d="M291 283 L354 346" stroke="url(#aos-lens)" stroke-width="28" stroke-linecap="round"/>
+  <!-- Lens disc + ring -->
+  <circle cx="226" cy="218" r="86" fill="#0b1526"/>
+  <circle cx="226" cy="218" r="86" stroke="url(#aos-lens)" stroke-width="20"/>
+
+  <!-- AgenticOS twin-eared bot nestled inside the lens -->
+  <path d="M190 188 L200 158 L220 180 Z" fill="#0f172a" stroke="#e6fffa" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M262 188 L252 158 L232 180 Z" fill="#0f172a" stroke="#e6fffa" stroke-width="5" stroke-linejoin="round"/>
+  <rect x="180" y="180" width="92" height="68" rx="30" fill="#0f172a"/>
+  <rect x="192" y="192" width="68" height="44" rx="20" fill="url(#aos-face)"/>
+  <rect x="204" y="206" width="16" height="8" rx="4" fill="#0f172a"/>
+  <rect x="232" y="206" width="16" height="8" rx="4" fill="#0f172a"/>
+  <path d="M216 224 Q226 218 236 224" stroke="#0f172a" stroke-width="4" stroke-linecap="round" fill="none"/>
+</svg>

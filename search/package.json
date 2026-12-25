@@ -1,0 +1,25 @@
+{
+  "name": "nogon",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve:app": "npm -w @nogon/app run serve --",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "fallow",
+    "check": "npm run format:check && npm run lint"
+  },
+  "workspaces": [
+    "webui/app",
+    "webui/website",
+    "webui/components",
+    "webui/ext"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "fallow": "^3.59.0",
+    "prettier": "^3.10.3",
+    "prettier-plugin-svelte": "^4.2.0",
+    "prettier-plugin-tailwindcss": "^0.8.1"
+  }
+}

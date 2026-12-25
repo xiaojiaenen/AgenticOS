@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-label="AgenticOS Search">
+  <title>AgenticOS Search</title>
+  <defs>
+    <linearGradient id="aos-orbit" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#f4f4f6" stop-opacity="0.28"/>
+      <stop offset="0.55" stop-color="#f4f4f6" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#f2703c" stop-opacity="0.65"/>
+    </linearGradient>
+    <filter id="aos-dot-glow" x="-150%" y="-150%" width="400%" height="400%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <!-- Search orbit -->
+  <circle cx="256" cy="250" r="205" stroke="url(#aos-orbit)" stroke-width="7" stroke-dasharray="760 250 240 38" stroke-linecap="round"/>
+  <circle cx="256" cy="250" r="183" stroke="#f4f4f6" stroke-opacity="0.10" stroke-width="4" stroke-dasharray="3 14" stroke-linecap="round"/>
+
+  <!-- Orange focus point -->
+  <circle cx="401" cy="105" r="26" fill="#f2703c" fill-opacity="0.32" filter="url(#aos-dot-glow)"/>
+  <circle cx="401" cy="105" r="13" fill="#f2703c"/>
+  <circle cx="401" cy="105" r="4.5" fill="#141419"/>
+
+  <!-- AgenticOS bot, inverted for dark surfaces -->
+  <g transform="translate(6 20) scale(5)">
+    <path d="M20 40 L30 11 L50 30 Z" fill="#f4f4f6" stroke="#f4f4f6" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M80 40 L70 11 L50 30 Z" fill="#f4f4f6" stroke="#f4f4f6" stroke-width="4" stroke-linejoin="round"/>
+    <rect x="15" y="25" width="70" height="55" rx="25" fill="#f4f4f6"/>
+    <rect x="25" y="35" width="50" height="35" rx="15" fill="#0f172a"/>
+    <rect x="30" y="45" width="15" height="7" rx="2" fill="#f4f4f6"/>
+    <rect x="55" y="45" width="15" height="7" rx="2" fill="#f4f4f6"/>
+    <path d="M45 48.5 H55" stroke="#f4f4f6" stroke-width="3" stroke-linecap="round"/>
+    <path d="M40 61 Q50 56 60 61" stroke="#f4f4f6" stroke-width="3" stroke-linecap="round" fill="none"/>
+    <path d="M26 30 C35 24 46 22 57 25" stroke="#0f172a" stroke-opacity="0.18" stroke-width="5" stroke-linecap="round"/>
+  </g>
+</svg>

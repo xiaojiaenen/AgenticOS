@@ -1,0 +1,168 @@
+@import '@fontsource/outfit/400.css';
+@import '@fontsource/outfit/600.css';
+@import '@fontsource/outfit/700.css';
+@import '@fontsource/outfit/900.css';
+@import '@fontsource/fira-code/400.css';
+@import '@fontsource/fira-code/500.css';
+@import '@fontsource/space-grotesk/400.css';
+@import '@fontsource/space-grotesk/500.css';
+@import '@fontsource/space-grotesk/700.css';
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/700.css';
+@import 'tailwindcss';
+@plugin '@tailwindcss/typography';
+@source '../../components/src';
+@import '../../components/src/colors.css';
+
+@layer components {
+  #nogon-app {
+    display: contents;
+  }
+
+  #basic-search + #nogon-app {
+    display: none;
+  }
+
+  .basic-search {
+    @apply mx-auto w-full max-w-3xl min-w-0 space-y-6 px-4 py-8;
+
+    h1 {
+      @apply font-outfit text-4xl font-black tracking-tight;
+    }
+
+    label {
+      @apply font-space mb-1 block text-sm font-semibold;
+    }
+
+    form > div {
+      @apply flex gap-2;
+    }
+
+    input {
+      @apply border-brutal-border bg-card-surface min-w-0 flex-1 border-2 px-3 py-2;
+    }
+
+    button {
+      @apply border-brutal-border bg-primary text-primary-foreground cursor-pointer border-2 px-4 py-2 font-semibold;
+    }
+
+    li {
+      @apply border-border-brand border-t py-4 break-words;
+    }
+
+    h2 {
+      @apply font-outfit text-xl leading-tight font-semibold;
+    }
+
+    small,
+    li p {
+      @apply text-text-brand-secondary mt-1 block text-sm;
+    }
+
+    [role='alert'] {
+      @apply text-nogon-rose;
+    }
+  }
+}
+
+@layer base {
+  * {
+    box-sizing: inherit;
+  }
+
+  html {
+    font-family: 'Inter', system-ui, 'Helvetica Neue', Arial, sans-serif;
+    font-size: 1.1rem;
+    height: 100%;
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    height: 100%;
+    min-height: 100vh;
+    background: var(--color-page-bg);
+    color: var(--color-text-brand);
+    padding: 0;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+  }
+
+  a {
+    color: var(--color-nogon-indigo);
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  a:hover {
+    text-decoration: underline;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  [role='button']:focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--color-ring) 72%, transparent);
+    outline-offset: 3px;
+  }
+
+  img[src] {
+    display: block;
+  }
+
+  img:not([src]) {
+    display: none;
+  }
+
+  input[type='search']::-webkit-search-cancel-button,
+  input[type='search']::-webkit-search-decoration {
+    appearance: none;
+    display: none;
+  }
+
+  code {
+    background-color: var(--color-muted-surface);
+    padding: 0 0.2em;
+    border-radius: 0;
+  }
+
+  kbd {
+    background-color: var(--color-muted-surface);
+    border: 1px solid var(--color-border-brand);
+    border-radius: 0;
+    padding: 0.3em 0.7em;
+    margin: 0 0.2em;
+    font-family: 'Fira Code', monospace;
+    font-size: 0.85em;
+    white-space: nowrap;
+    box-shadow: 0 2px 0 var(--color-border-brand);
+  }
+
+  mark {
+    font-weight: 600;
+    background: transparent;
+    color: inherit;
+  }
+
+  .dark mark {
+    color: var(--color-nogon-amber);
+    background: color-mix(in srgb, var(--color-nogon-amber) 16%, transparent);
+    padding: 0 0.12em;
+  }
+
+  /* Preview panel: wrap wide tables so horizontal overflow scrolls,
+     and contain floated infoboxes/thumbnails inside the prose block. */
+  .prose table {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .prose {
+    display: flow-root;
+  }
+
+  .prose details summary {
+    cursor: pointer;
+  }
+}
