@@ -15,7 +15,7 @@ mod workbench;
 
 use agenticos_core::{
     ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, RuntimeConfig,
-    runtime::AgenticosRuntime,
+    SandboxMode, runtime::AgenticosRuntime,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{AppContext as _, Context, Entity, *};
@@ -102,6 +102,7 @@ pub struct Workbench {
     pub(crate) workbench_notice: Option<String>,
     local_workbench: Option<workbench::LocalWorkbench>,
     pub(crate) catalog: Option<CatalogResponse>,
+    pub(crate) sandbox_mode: SandboxMode,
     pub(crate) dialog: Option<Dialog>,
     runtime: Option<Arc<tokio::sync::Mutex<AgenticosRuntime>>>,
     /// Cancellation signal for the currently running local agent loop.
@@ -247,6 +248,7 @@ impl Workbench {
             local_workbench: None,
             catalog: None,
             dialog: None,
+            sandbox_mode: SandboxMode::Standard,
             runtime: None,
             run_cancel: None,
             approval_tx,
@@ -289,6 +291,7 @@ impl Workbench {
             .unwrap_or_default();
         let _ = store.save_setting(&uid, "workspace", &selected);
         let _ = store.save_setting(&uid, "verbosity", self.state.verbosity.code());
+        let _ = store.save_setting(&uid, "sandbox_mode", self.sandbox_mode.as_str());
     }
 
     pub(crate) fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -334,7 +337,8 @@ impl Workbench {
         }
         self.cancel_pending_web_login();
         self.web_login_pending = false;
-        let config = RuntimeConfig::local(url, self.workspace.clone());
+        let mut config = RuntimeConfig::local(url, self.workspace.clone());
+        config.sandbox_mode = self.sandbox_mode;
         let runtime = Arc::new(tokio::sync::Mutex::new(AgenticosRuntime::new(
             config,
             self.approval_tx.clone(),
@@ -411,6 +415,7 @@ impl Workbench {
         let cancel_flag = session.cancel.clone();
         let listener = session.listener;
         let workspace = self.workspace.clone();
+        let sandbox_mode = self.sandbox_mode;
         let events_tx = self.approval_tx.clone();
         let window_handle = window.window_handle();
 
@@ -423,7 +428,8 @@ impl Workbench {
                     })
                     .await
                     .map_err(|e| format!("本地回调任务异常：{e}"))??;
-                    let config = RuntimeConfig::local(api_url, workspace);
+                    let mut config = RuntimeConfig::local(api_url, workspace);
+                    config.sandbox_mode = sandbox_mode;
                     let runtime = Arc::new(tokio::sync::Mutex::new(AgenticosRuntime::new(
                         config,
                         events_tx,
@@ -549,6 +555,9 @@ impl Workbench {
                 if let Some(verbosity) = Verbosity::from_code(&code) {
                     self.state.verbosity = verbosity;
                 }
+            }
+            if let Ok(Some(mode)) = store.load_setting(&uid, "sandbox_mode") {
+                self.sandbox_mode = SandboxMode::parse(&mode);
             }
         }
         self.user_email = user
@@ -782,6 +791,25 @@ impl Workbench {
     pub(crate) fn set_verbosity(&mut self, verbosity: Verbosity, cx: &mut Context<Self>) {
         self.state.verbosity = verbosity;
         self.persist_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn set_sandbox_mode(&mut self, mode: SandboxMode, cx: &mut Context<Self>) {
+        if self.sandbox_mode == mode {
+            return;
+        }
+        self.sandbox_mode = mode;
+        self.persist_prefs();
+        if let Some(runtime) = self.runtime.clone() {
+            tokio_rt().spawn(async move {
+                let mut guard = runtime.lock().await;
+                if let Err(err) = guard.set_sandbox_mode(mode) {
+                    tracing::warn!(%err, "set local sandbox mode failed");
+                }
+            });
+        }
+        let label = if mode == SandboxMode::Strict { "严格（命令白名单）" } else { "标准（工作区 + 危险命令拦截）" };
+        self.schedule_notice(&format!("本地沙箱已切换为：{label}"), cx);
         cx.notify();
     }
 
@@ -1400,6 +1428,37 @@ impl Workbench {
                         }
                     }
                 }
+            }
+            CoreEvent::PlanUpdated { steps } => {
+                self.state.set_plan(index, thread_id, steps);
+            }
+            CoreEvent::SandboxDecision { decision } => {
+                if !decision.allowed {
+                    self.state.push_item(
+                        index, thread_id,
+                        ItemKind::Status(format!("本地沙箱拦截 {}：{}", decision.operation, decision.reason)),
+                    );
+                }
+            }
+            CoreEvent::HookEvent { point, ok, message, .. } => {
+                if !ok {
+                    let text = if message.is_empty() { "执行失败".to_string() } else { message };
+                    self.state.push_item(
+                        index, thread_id,
+                        ItemKind::Status(format!("钩子 {point} 未通过：{text}")),
+                    );
+                }
+            }
+            CoreEvent::ContextCompacted { saved_chars, removed_events } => {
+                self.state.push_item(
+                    index, thread_id,
+                    ItemKind::Status(format!(
+                        "上下文已压缩：节省约 {saved_chars} 字符，合并 {removed_events} 条旧事件"
+                    )),
+                );
+            }
+            CoreEvent::Notice { text } => {
+                self.state.push_item(index, thread_id, ItemKind::Status(text));
             }
         }
         // Streaming deltas are flushed with the next durable event or on completion.

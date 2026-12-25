@@ -3,7 +3,7 @@
 //! Every tool here is gated by [`OnlineToolPolicy`](crate::policy::OnlineToolPolicy)
 //! before execution — the tool handlers themselves never decide authorization.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use adk_core::{AdkError, Result, Tool, ToolContext};
@@ -12,14 +12,16 @@ use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 
 use crate::control::{CatalogResponse, ControlPlane};
+use crate::sandbox::{DEFAULT_COMMAND_TIMEOUT_SECS, LocalSandbox, SandboxMode};
 
-/// Resolve a user-supplied relative path strictly inside `workspace`.
+/// Resolve a user-supplied relative path strictly inside the local sandbox.
+pub fn resolve_in_sandbox(sandbox: &LocalSandbox, rel: &str) -> Result<PathBuf> {
+    sandbox.resolve(rel).map_err(AdkError::tool)
+}
+
+/// Backward-compatible helper for simple workspace path checks.
 pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf> {
-    let rel = Path::new(rel);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(AdkError::tool("路径越界：只允许访问工作区内的相对路径"));
-    }
-    Ok(workspace.join(rel))
+    resolve_in_sandbox(&LocalSandbox::new(workspace.to_path_buf(), SandboxMode::Standard), rel)
 }
 
 const MAX_SCAN_FILES: usize = 4000;
@@ -120,15 +122,15 @@ fn glob_regex(pattern: &str) -> Result<regex::Regex> {
     regex::Regex::new(&out).map_err(|e| AdkError::tool(format!("invalid glob pattern: {e}")))
 }
 
-pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
-    let ws_read = workspace.clone();
+pub fn local_tools(sandbox: LocalSandbox) -> Vec<Arc<dyn Tool>> {
+    let ws_read = sandbox.clone();
     let read = FunctionTool::new(
         "read_file",
         "Read a UTF-8 text file inside the current workspace.",
         move |_ctx: Arc<dyn ToolContext>, args: Value| {
             let ws = ws_read.clone();
             async move {
-                let path = resolve_in_workspace(
+                let path = resolve_in_sandbox(
                     &ws,
                     args.get("path").and_then(Value::as_str).unwrap_or(""),
                 )?;
@@ -143,7 +145,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     .with_read_only(true)
     .with_parameters_schema::<ReadFileArgs>();
 
-    let ws_list = workspace.clone();
+    let ws_list = sandbox.clone();
     let list = FunctionTool::new(
         "list_dir",
         "List files and directories inside the current workspace.",
@@ -151,7 +153,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
             let ws = ws_list.clone();
             async move {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                let dir = resolve_in_workspace(&ws, rel)?;
+                let dir = resolve_in_sandbox(&ws, rel)?;
                 let mut entries = Vec::new();
                 let mut rd = tokio::fs::read_dir(&dir)
                     .await
@@ -176,7 +178,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     .with_read_only(true)
     .with_parameters_schema::<ListDirArgs>();
 
-    let ws_write = workspace.clone();
+    let ws_write = sandbox.clone();
     let write = FunctionTool::new(
         "write_file",
         "Write UTF-8 text to a file inside the current workspace.",
@@ -185,7 +187,11 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
             async move {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
                 let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-                let path = resolve_in_workspace(&ws, rel)?;
+                let decision = ws.check_write(rel, content.len());
+                if !decision.allowed {
+                    return Err(AdkError::tool(format!("本地沙箱拒绝写入：{}", decision.reason)));
+                }
+                let path = resolve_in_sandbox(&ws, rel)?;
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent)
                         .await
@@ -200,10 +206,12 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     )
     .with_parameters_schema::<WriteFileArgs>();
 
-    let ws_cmd = workspace.clone();
+    let ws_cmd = sandbox.clone();
     let shell = FunctionTool::new(
         "run_command",
-        "Run a shell command in the current workspace (requires desktop:local_shell).",
+        "Run a shell command inside the local desktop sandbox in the current workspace \
+         (requires desktop:local_shell). This executes only on this machine; destructive \
+         commands and strict-mode non-allowlisted commands are blocked.",
         move |_ctx: Arc<dyn ToolContext>, args: Value| {
             let ws = ws_cmd.clone();
             async move {
@@ -211,35 +219,23 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                 if command.trim().is_empty() {
                     return Err(AdkError::tool("command must not be empty"));
                 }
-                let output = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    tokio::process::Command::new("cmd")
-                        .arg("/C")
-                        .arg(command)
-                        .current_dir(&ws)
-                        .output(),
-                )
-                .await
-                .map_err(|_| AdkError::tool("command timed out after 30s"))?
-                .map_err(|e| AdkError::tool(format!("run_command failed: {e}")))?;
-                let (stdout, out_truncated) = truncate_output_str(
-                    &String::from_utf8_lossy(&output.stdout), MAX_TOOL_OUTPUT_CHARS,
-                );
-                let (stderr, err_truncated) = truncate_output_str(
-                    &String::from_utf8_lossy(&output.stderr), MAX_TOOL_OUTPUT_CHARS,
-                );
+                let result = ws.exec(command, DEFAULT_COMMAND_TIMEOUT_SECS).await;
+                if !result.decision.allowed {
+                    return Err(AdkError::tool(result.decision.reason));
+                }
                 Ok(json!({
-                    "exit_code": output.status.code(),
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "truncated": out_truncated || err_truncated,
+                    "exit_code": result.exit_code,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "truncated": result.truncated,
+                    "sandbox": result.decision.mode.as_str(),
                 }))
             }
         },
     )
     .with_parameters_schema::<RunCommandArgs>();
 
-    let ws_glob = workspace.clone();
+    let ws_glob = sandbox.clone();
     let glob_files = FunctionTool::new(
         "glob_files",
         "Find files in the workspace by glob pattern (e.g. src/**/*.rs).",
@@ -253,10 +249,10 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500) as usize;
                 let re = glob_regex(pattern)?;
                 tokio::task::spawn_blocking(move || {
-                    let (files, scan_truncated) = collect_files(&ws, MAX_SCAN_FILES);
+                    let (files, scan_truncated) = collect_files(ws.root(), MAX_SCAN_FILES);
                     let mut matches: Vec<String> = files
                         .iter()
-                        .map(|p| rel_string(&ws, p))
+                        .map(|p| rel_string(ws.root(), p))
                         .filter(|p| re.is_match(p))
                         .collect();
                     matches.sort();
@@ -272,7 +268,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     .with_read_only(true)
     .with_parameters_schema::<GlobFilesArgs>();
 
-    let ws_grep = workspace.clone();
+    let ws_grep = sandbox.clone();
     let grep_files = FunctionTool::new(
         "grep_files",
         "Search file contents in the workspace with a regex pattern.",
@@ -296,7 +292,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                     None => None,
                 };
                 let glob_is_path = file_glob.map(|g| g.contains('/')).unwrap_or(false);
-                let start = resolve_in_workspace(&ws, rel)?;
+                let start = resolve_in_sandbox(&ws, rel)?;
                 tokio::task::spawn_blocking(move || {
                     let files: Vec<PathBuf> = if start.is_file() {
                         vec![start]
@@ -307,7 +303,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                     let mut truncated = false;
                     let mut total_chars = 0usize;
                     for path in files {
-                        let rel_path = rel_string(&ws, &path);
+                        let rel_path = rel_string(ws.root(), &path);
                         if let Some(g) = &glob_re {
                             // A glob without "/" filters by file name; with "/"
                             // it filters by workspace-relative path.
@@ -361,7 +357,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
     .with_read_only(true)
     .with_parameters_schema::<GrepFilesArgs>();
 
-    let ws_edit = workspace.clone();
+    let ws_edit = sandbox.clone();
     let edit = FunctionTool::new(
         "edit_file",
         "Replace an exact text snippet in a file inside the current workspace.",
@@ -375,7 +371,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                 if old.is_empty() {
                     return Err(AdkError::tool("old_text must not be empty"));
                 }
-                let path = resolve_in_workspace(&ws, rel)?;
+                let path = resolve_in_sandbox(&ws, rel)?;
                 let content = tokio::fs::read_to_string(&path)
                     .await
                     .map_err(|e| AdkError::tool(format!("read_file failed: {e}")))?;
@@ -572,10 +568,10 @@ mod tests {
 
     #[test]
     fn rejects_absolute_and_parent_paths() {
-        let ws = Path::new("E:/work/project");
-        assert!(resolve_in_workspace(ws, "src/main.rs").is_ok());
-        assert!(resolve_in_workspace(ws, "../secret.txt").is_err());
-        assert!(resolve_in_workspace(ws, "C:/Windows/win.ini").is_err());
+        let ws = std::env::temp_dir();
+        assert!(resolve_in_workspace(&ws, "src/main.rs").is_ok());
+        assert!(resolve_in_workspace(&ws, "../secret.txt").is_err());
+        assert!(resolve_in_workspace(&ws, "C:/Windows/win.ini").is_err());
     }
 
     #[test]
@@ -612,7 +608,7 @@ mod tests {
         std::fs::write(ws.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
         std::fs::write(ws.join("notes.txt"), "hello again\n").unwrap();
 
-        let tools = local_tools(ws.clone());
+        let tools = local_tools(LocalSandbox::new(ws.clone(), SandboxMode::Standard));
         let ctx: Arc<dyn ToolContext> = Arc::new(SimpleToolContext::new("test"));
         let by_name = |name: &str| tools.iter().find(|t| t.name() == name).unwrap().clone();
 

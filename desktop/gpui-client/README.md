@@ -49,7 +49,12 @@ cargo test --offline && cargo build --offline
 - **网页登录（RFC 8252 loopback）**：先绑定 `127.0.0.1:0` 再打开浏览器，跳转 `/desktop/authorize`，携带一次性授权码与 `state` 回到 `127.0.0.1:<port>/callback` 换取标准平台会话 JWT；JWT 不进 URL/浏览器历史。保留可折叠的账号密码登录兜底。
 - **在线权限与审批**：每次工具调用携带 JWT 调用 `/api/v1/desktop/authorize` 做在线鉴权，fail-closed；需审批时内联展示批准/改参/拒绝/代答四动作。
 - **插件与技能**：按角色从 `/api/v1/desktop/catalog` 展示云端 Skill/MCP 目录，按需安装/卸载并写审计；已安装 MCP 同步到本地 stdio 会话。技能遵循官方 Agent Skills 渐进式披露：系统提示只预加载**已安装技能的名称与描述**（约 100 tokens/个，支持 frontmatter `disable-model-invocation: true` 关闭自动调用），模型按描述自主匹配任务后调用 `load_skill` 按需读取 `SKILL.md`；`/slug` 是手动显式调用入口，菜单只列已装技能。
-- **本地工具**：`read_file` / `list_dir` / `glob_files` / `grep_files` / `write_file` / `edit_file` / `run_command`，全部限制在工作区内，且每个调用都过在线鉴权与人工审批策略；工具输出按 UTF-8 字符边界截断（20k 字符，与后端 harness 一致），避免大文件/长命令撑爆上下文。
+- **本地沙箱（纯本机 · 不调用云端沙箱）**：`agenticos-core::sandbox` 是桌面端唯一执行边界，后端 `SANDBOX_BACKEND` 只服务网页端。标准模式做工作区路径规范化与符号链接/junction 越界校验、危险 Windows 命令拦截（删除/格式化/关机/注册表/编码 PowerShell 等）、敏感环境变量清理、30 秒命令超时与 20k 字符输出截断、2 MiB 写入上限与 `.agenticos/` 保留目录保护；严格模式再叠加可执行文件白名单。设置中可切换，所有决策发 `SandboxDecision` 事件并可审计。**这是确定性路径/命令护栏，不是 OS 内核级隔离**。
+- **本地工具**：`read_file` / `list_dir` / `glob_files` / `grep_files` / `write_file` / `edit_file` / `run_command`，全部经本地沙箱 + 在线鉴权 + 人工审批策略；工具输出按 UTF-8 字符边界截断，避免大文件/长命令撑爆上下文。
+- **规划与长任务交接**：`update_plan` / `get_plan` 维护当前会话工作步骤并实时渲染计划卡；`update_progress` 与 Stop 钩子把计划和进度写入 `.agenticos/handoff/`（`task-ledger.json`、`PROGRESS.md`），新会话恢复时注入交接摘要，避免跨上下文窗口重复或提前宣布完成。
+- **本地生命周期 Hooks**：`<workspace>/.agenticos/hooks.json` 配置 `pre_tool_use` / `post_tool_use` / `stop` 钩子，命令同样在桌面本地沙箱内执行；前置钩子非零退出即拒绝工具调用（fail-closed），事后钩子仅观测并上报 `HookEvent`。
+- **上下文压缩**：超长会话在提交前通过 ADK 3.0 `rewrite_history` 确定性压缩——保留最近 16 条事件，旧工具结果替换为墓碑并保留 FunctionCall/FunctionResponse 配对，早期对话折叠成摘要，发 `ContextCompacted` 事件提示节省量。
+- **本地子代理与验证闭环**：`delegate_task` 派生独立上下文、受限工具集与 8 步/60 秒预算的本地子代理，继承在线鉴权与本地沙箱；`run_checks` 按项目清单自动检测并运行 `cargo test` / `npm run lint` / `npm test` / `pytest` / `make test`，失败输出带回修复提示供模型迭代。
 - **运行护栏**：对齐后端 harness 的 `AGENT_MAX_STEPS`（默认 30 步）与 `WORKFLOW_RUN_TIMEOUT_SECONDS`（默认 300 秒）；超限时发错误事件并以 `interrupted` 结束 Turn。用户点停止或登出时通过 watch 取消信号立即中止本地运行，不再空等模型响应；停止/出错会清除排队消息，避免状态机滞留。
 - **主模型同步**：从 `/api/v1/desktop/model` 同步服务端当前生效主模型，客户端不硬编码模型名，点击模型 chip 提示由服务端统一配置。
 - **会话上下文恢复**：本地 SQLite 保存完整会话；重启或切换回旧会话时，最近 24 轮（上限 24k 字）会幂等回放给 ADK 会话，模型能记住之前的对话。

@@ -25,7 +25,7 @@ impl OnlineToolPolicy {
 #[async_trait]
 impl ToolPolicy for OnlineToolPolicy {
     async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
-        self.authorize(request, "local").await
+        self.authorize_for_origin(request, "local").await
     }
 
     async fn evaluate_call(
@@ -37,12 +37,16 @@ impl ToolPolicy for OnlineToolPolicy {
             .origin
             .map(|o| o.source.as_str())
             .unwrap_or("local");
-        self.authorize(request, origin).await
+        self.authorize_for_origin(request, origin).await
     }
 }
 
 impl OnlineToolPolicy {
-    async fn authorize(&self, request: &ToolPolicyRequest, origin: &str) -> PolicyDecision {
+    pub(crate) async fn authorize_for_origin(
+        &self,
+        request: &ToolPolicyRequest,
+        origin: &str,
+    ) -> PolicyDecision {
         if !self.control.is_authenticated() {
             return PolicyDecision::deny("未登录 AgenticOS 账号，禁止执行任何工具");
         }

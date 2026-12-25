@@ -9,6 +9,14 @@ use adk_core::{Content, Event, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One step of the agent's working plan (harness-level planning/todo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub step: String,
+    /// ``"pending"``, ``"in_progress"``, or ``"done"``.
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum CoreEvent {
@@ -21,6 +29,16 @@ pub enum CoreEvent {
     ApprovalResolved { id: String, decision: String },
     Error { message: String },
     TurnCompleted { interrupted: bool },
+    /// Working plan updated by `update_plan` (also mirrored to handoff ledger).
+    PlanUpdated { steps: Vec<PlanStep> },
+    /// Local sandbox allowed or denied an operation.
+    SandboxDecision { decision: crate::sandbox::SandboxDecision },
+    /// A harness hook fired (`pre_tool_use`, `post_tool_use`, `stop`).
+    HookEvent { point: String, rule: String, ok: bool, message: String },
+    /// Deterministic context compaction trimmed the ADK session history.
+    ContextCompacted { saved_chars: usize, removed_events: usize },
+    /// Harness-level progress notice (handoff, subagent, verification).
+    Notice { text: String },
 }
 
 /// Tracks already-emitted text and reasoning within one LLM turn so both

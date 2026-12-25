@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{Content, Event, Part, RunConfig, SessionId, Tool, UserId};
+use adk_core::identity::{AdkIdentity, AppName, SessionId as IdentitySessionId, UserId as IdentityUserId};
 use adk_model::OpenAIClient;
 use adk_runner::Runner;
 use adk_session::{CreateRequest, GetRequest, InMemorySessionService};
@@ -20,12 +21,19 @@ use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::approval::{ApprovalBridge, ApprovalDecision};
+use crate::context::{DEFAULT_COMPACTION_THRESHOLD_CHARS, DEFAULT_KEEP_RECENT_EVENTS, compact_session};
 use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
 use crate::guard::RunGuard;
+use crate::handoff::{HandoffStore, handoff_tools};
+use crate::hooks::{HookPoint, HookRegistry, HookedToolPolicy};
 use crate::mcp::McpRegistry;
+use crate::plan::{PlanStore, plan_tools};
 use crate::policy::OnlineToolPolicy;
+use crate::sandbox::{LocalSandbox, SandboxMode};
+use crate::subagent::{SubAgentContext, subagent_tools};
 use crate::tools::{cloud_tools, local_tools, skill_tools};
+use crate::verify::verify_tools;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -39,6 +47,8 @@ pub struct RuntimeConfig {
     pub max_steps: usize,
     /// Wall-clock timeout per run in seconds (0 disables the timeout).
     pub max_run_seconds: u64,
+    /// Local desktop sandbox mode (never delegates to a cloud sandbox).
+    pub sandbox_mode: SandboxMode,
 }
 
 /// One prior conversation turn restored from the local SQLite history.
@@ -67,6 +77,7 @@ impl RuntimeConfig {
                 .into(),
             max_steps: crate::guard::DEFAULT_MAX_STEPS,
             max_run_seconds: crate::guard::DEFAULT_MAX_RUN_SECONDS,
+            sandbox_mode: SandboxMode::Standard,
         }
     }
 }
@@ -94,7 +105,17 @@ pub struct AgenticosRuntime {
     approvals: Arc<ApprovalBridge>,
     mcp: Arc<McpRegistry>,
     /// Live catalog snapshot backing the on-demand `load_skill` tool.
-    skills: Arc<std::sync::RwLock<CatalogResponse>>,
+    skills: Arc<RwLock<CatalogResponse>>,
+    /// Local desktop sandbox (never delegates to a cloud sandbox).
+    sandbox: LocalSandbox,
+    /// Per-workspace lifecycle hooks.
+    hooks: Arc<HookRegistry>,
+    /// Working plan shared with `update_plan` and the handoff ledger.
+    plans: Arc<PlanStore>,
+    /// Long-running task progress artifacts under `.agenticos/handoff/`.
+    handoff: Arc<HandoffStore>,
+    /// Reusable model client for local sub-agents.
+    model_client: Option<Arc<OpenAIClient>>,
     runner: Option<Arc<Runner>>,
     events: mpsc::UnboundedSender<CoreEvent>,
 }
@@ -107,8 +128,16 @@ impl AgenticosRuntime {
         let approvals = ApprovalBridge::new(events.clone());
         let mcp = Arc::new(McpRegistry::new());
         let base_instruction = config.instruction.clone();
-        let skills = Arc::new(std::sync::RwLock::new(CatalogResponse::empty()));
-        Self { config, base_instruction, control, approvals, mcp, skills, runner: None, events }
+        let skills = Arc::new(RwLock::new(CatalogResponse::empty()));
+        let sandbox = LocalSandbox::new(config.workspace.clone(), config.sandbox_mode)
+            .with_events(events.clone());
+        let hooks = Arc::new(HookRegistry::empty(sandbox.clone(), events.clone()));
+        let plans = Arc::new(PlanStore::new(events.clone()));
+        let handoff = Arc::new(HandoffStore::new(config.workspace.clone(), events.clone()));
+        Self {
+            config, base_instruction, control, approvals, mcp, skills,
+            sandbox, hooks, plans, handoff, model_client: None, runner: None, events,
+        }
     }
 
     pub fn control(&self) -> &Arc<ControlPlane> {
@@ -230,7 +259,33 @@ impl AgenticosRuntime {
         if let Ok(mut guard) = self.skills.write() {
             *guard = CatalogResponse::empty();
         }
+        self.plans.reset();
         self.runner = None;
+    }
+
+    /// Switch the local desktop sandbox strictness without dropping the session.
+    pub fn set_sandbox_mode(&mut self, mode: SandboxMode) -> Result<(), RuntimeError> {
+        if self.config.sandbox_mode == mode {
+            return Ok(());
+        }
+        self.config.sandbox_mode = mode;
+        self.sandbox.set_mode(mode);
+        if !self.config.model.is_empty() {
+            self.build_runner()?;
+        }
+        Ok(())
+    }
+
+    pub fn sandbox_mode(&self) -> SandboxMode {
+        self.config.sandbox_mode
+    }
+
+    pub fn hooks(&self) -> &Arc<HookRegistry> {
+        &self.hooks
+    }
+
+    pub fn plans(&self) -> &Arc<PlanStore> {
+        &self.plans
     }
 
     /// Switch the sandbox root used by local tools without dropping the session.
@@ -244,7 +299,11 @@ impl AgenticosRuntime {
         if self.config.workspace == workspace {
             return Ok(());
         }
-        self.config.workspace = workspace;
+        self.config.workspace = workspace.clone();
+        self.plans.reset();
+        self.handoff = Arc::new(HandoffStore::new(workspace.clone(), self.events.clone()));
+        self.sandbox = LocalSandbox::new(workspace, self.config.sandbox_mode)
+            .with_events(self.events.clone());
         if !self.config.model.is_empty() {
             self.build_runner()?;
         }
@@ -267,10 +326,41 @@ impl AgenticosRuntime {
             &self.config.model_base_url,
             &self.config.model,
         )?);
+        self.model_client = Some(model.clone());
 
-        let mut tools: Vec<Arc<dyn Tool>> = local_tools(self.config.workspace.clone());
+        let sandbox = LocalSandbox::new(
+            self.config.workspace.clone(),
+            self.config.sandbox_mode,
+        )
+        .with_events(self.events.clone());
+        self.sandbox = sandbox.clone();
+        self.hooks = Arc::new(HookRegistry::load_sync(
+            &self.config.workspace,
+            sandbox.clone(),
+            self.events.clone(),
+        ));
+        self.handoff = Arc::new(HandoffStore::new(
+            self.config.workspace.clone(),
+            self.events.clone(),
+        ));
+
+        let mut tools: Vec<Arc<dyn Tool>> = local_tools(sandbox.clone());
         tools.extend(cloud_tools(self.control.clone()));
         tools.extend(skill_tools(self.skills.clone()));
+        tools.extend(plan_tools(self.plans.clone()));
+        tools.extend(handoff_tools(self.handoff.clone()));
+        tools.extend(verify_tools(sandbox.clone(), self.events.clone()));
+        let sub_ctx = SubAgentContext {
+            model: model.clone(),
+            control: self.control.clone(),
+            approvals: self.approvals.clone(),
+            mcp: self.mcp.clone(),
+            skills: self.skills.clone(),
+            sandbox: sandbox.clone(),
+            hooks: self.hooks.clone(),
+            events: self.events.clone(),
+        };
+        tools.extend(subagent_tools(sub_ctx, self.events.clone()));
 
         let mut builder = LlmAgentBuilder::new("agenticos")
             .model(model)
@@ -281,7 +371,10 @@ impl AgenticosRuntime {
         }
         let agent = Arc::new(builder.build()?);
 
-        let policy = Arc::new(OnlineToolPolicy::new(self.control.clone()));
+        let policy = Arc::new(HookedToolPolicy::new(
+            OnlineToolPolicy::new(self.control.clone()),
+            self.hooks.clone(),
+        ));
         let run_config = RunConfig::builder()
             .tool_policy(policy)
             .tool_confirmation_handler(self.approvals.clone())
@@ -353,6 +446,14 @@ impl AgenticosRuntime {
             }
         }
 
+        let resume_brief = self.handoff.resume_context().await;
+        if !resume_brief.trim().is_empty() {
+            let mut event = Event::new("handoff");
+            event.author = "user".into();
+            event.llm_response.content = Some(Content::new("user").with_text(resume_brief));
+            sessions.append_event(&session_id, event).await?;
+        }
+
         const MAX_TURNS: usize = 24;
         const MAX_CHARS: usize = 24_000;
         let start = history.len().saturating_sub(MAX_TURNS);
@@ -419,6 +520,11 @@ impl AgenticosRuntime {
         let sessions = runner.session_service();
         self.ensure_session(&sessions, &user_id, &session_id).await?;
 
+        let identity = AdkIdentity::new(
+            AppName::try_from("agenticos").map_err(|e| RuntimeError::Identity(e.to_string()))?,
+            IdentityUserId::try_from(user_id.as_str()).map_err(|e| RuntimeError::Identity(e.to_string()))?,
+            IdentitySessionId::try_from(session_id.as_str()).map_err(|e| RuntimeError::Identity(e.to_string()))?,
+        );
         let uid = match UserId::new(user_id) {
             Ok(v) => v,
             Err(e) => return Err(RuntimeError::Identity(e.to_string())),
@@ -427,9 +533,23 @@ impl AgenticosRuntime {
             Ok(v) => v,
             Err(e) => return Err(RuntimeError::Identity(e.to_string())),
         };
+        if let Ok(Some(stats)) = compact_session(
+            &sessions,
+            &identity,
+            DEFAULT_COMPACTION_THRESHOLD_CHARS,
+            DEFAULT_KEEP_RECENT_EVENTS,
+        ).await {
+            let _ = out.send(CoreEvent::ContextCompacted {
+                saved_chars: stats.saved_chars,
+                removed_events: stats.removed_events,
+            });
+        }
 
         let max_steps = self.config.max_steps;
         let max_run_seconds = self.config.max_run_seconds;
+        let hooks = self.hooks.clone();
+        let plans = self.plans.clone();
+        let handoff = self.handoff.clone();
         tokio::spawn(async move {
             let _keepalive = keepalive;
             match runner.run_with_config(
@@ -442,8 +562,9 @@ impl AgenticosRuntime {
                     let guard = RunGuard::new(max_steps, max_run_seconds);
                     let deadline = guard.deadline();
                     let timeout_message = guard.timeout_message();
-                    let run_out = out.clone();
-                    let run = async move {
+                                    let run_out = out.clone();
+                                    let run_hooks = hooks.clone();
+                                    let run = async move {
                         let mut guard = guard;
                         let mut projection = ProjectionState::default();
                         let mut stream = stream;
@@ -483,6 +604,18 @@ impl AgenticosRuntime {
                                         }
                                     }
                                     for core in from_adk_event_stateful(&event, &mut projection) {
+                                        if let CoreEvent::ToolResult { tool, ok, output, .. } = &core {
+                                            let hook_ctx = serde_json::json!({
+                                                "tool": tool, "ok": ok, "output": output,
+                                            });
+                                            let post_hooks = run_hooks.clone();
+                                            let tool_name = tool.clone();
+                                            tokio::spawn(async move {
+                                                let _ = post_hooks
+                                                    .run(HookPoint::PostToolUse, &tool_name, hook_ctx)
+                                                    .await;
+                                            });
+                                        }
                                         if run_out.send(core).is_err() {
                                             return Ok(());
                                         }
@@ -499,12 +632,20 @@ impl AgenticosRuntime {
                         Ok(()) => None,
                         Err(message) => Some(message),
                     };
+                    let _ = hooks
+                        .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": abort.is_some() }))
+                        .await;
+                    handoff.on_stop(&plans.snapshot()).await;
                     if let Some(message) = abort {
                         let _ = out.send(CoreEvent::Error { message });
                         let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
                     }
                 }
                 Err(err) => {
+                    let _ = hooks
+                        .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": true }))
+                        .await;
+                    handoff.on_stop(&plans.snapshot()).await;
                     let _ = out.send(CoreEvent::Error { message: err.to_string() });
                     let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
                 }

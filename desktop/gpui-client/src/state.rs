@@ -4,6 +4,7 @@
 //! server; this module is the local projection plus the client state machine.
 //! Thread/Turn/Item projection for the UI. Runtime events arrive from `agenticos-core`.
 
+use agenticos_core::PlanStep;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -221,6 +222,8 @@ pub enum ItemKind {
     Artifact(Deliverable),
     Error(String),
     Status(String),
+    /// Working plan emitted by `update_plan` (harness-level planning).
+    Plan(Vec<PlanStep>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -272,6 +275,8 @@ pub struct Thread {
     pub archived: bool,
     #[serde(default)]
     pub queued: Vec<String>,
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
 }
 
 impl Thread {
@@ -320,6 +325,7 @@ impl Thread {
                     }
                     ItemKind::Approval(a) => a.target.chars().count() + a.diff.chars().count(),
                     ItemKind::Artifact(file) => file.body.chars().count() / 4,
+                    ItemKind::Plan(steps) => steps.iter().map(|s| s.step.chars().count()).sum(),
                 };
             }
         }
@@ -405,6 +411,7 @@ impl Default for AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            plan: Vec::new(),
         };
         let mut turn = Turn {
             id: 1,
@@ -659,6 +666,7 @@ impl AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            plan: Vec::new(),
         });
         self.active = Some(index);
         self.home = false;
@@ -675,6 +683,14 @@ impl AppState {
         }
         thread.current_turn_mut()?.push(id, kind);
         Some(id)
+    }
+    pub fn set_plan(&mut self, index: usize, thread_id: &str, steps: Vec<PlanStep>) {
+        let Some(thread) = self.threads.get_mut(index) else { return };
+        if thread.id != thread_id {
+            return;
+        }
+        thread.plan = steps.clone();
+        self.push_item(index, thread_id, ItemKind::Plan(steps));
     }
     #[cfg(test)]
     pub fn finish_thread(
@@ -1013,6 +1029,7 @@ impl AppState {
             pinned: false,
             archived: false,
             queued: Vec::new(),
+            plan: src.plan.clone(),
         });
         self.active = Some(new_index);
         self.home = false;
@@ -1268,5 +1285,27 @@ mod tests {
         assert_eq!(state.fail_turn(idx2, &id2), 1);
         assert!(state.threads[idx2].queued.is_empty());
         assert_eq!(state.threads[idx2].status, ThreadStatus::Done);
+    }
+
+    #[test]
+    fn plan_updates_are_projected_and_serialized() {
+        use agenticos_core::PlanStep;
+
+        let mut state = AppState::default();
+        let index = state.new_thread("多步任务".into()).unwrap();
+        let id = state.threads[index].id.clone();
+        let steps = vec![
+            PlanStep { step: "分析".into(), status: "done".into() },
+            PlanStep { step: "实现".into(), status: "in_progress".into() },
+        ];
+        state.set_plan(index, &id, steps.clone());
+        assert_eq!(state.threads[index].plan.len(), 2);
+        assert!(state.threads[index].current_turn().unwrap().items.iter().any(
+            |i| matches!(&i.kind, ItemKind::Plan(p) if p.len() == 2)
+        ));
+        let json = serde_json::to_string(&state.threads[index]).unwrap();
+        assert!(json.contains("\"plan\""));
+        let restored: Thread = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.plan, steps);
     }
 }

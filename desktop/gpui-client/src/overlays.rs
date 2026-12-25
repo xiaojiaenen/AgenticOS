@@ -1,4 +1,5 @@
 //! Inline approvals, the review panel, Recents/library, plugins catalog, and dialogs.
+use agenticos_core::SandboxMode;
 use crate::{
     ACCENT, BORDER, BORDER_STRONG, DANGER, Dialog, HOVER, INK, MUTED, PANEL, SIDE, SOFT_BG, SUCCESS,
     TEXT2, WARNING, Workbench,
@@ -1872,6 +1873,38 @@ impl Workbench {
                     .whitespace_normal()
                     .child("精简只显示结论；标准把思考与工具收成可展开摘要；详细默认展开全部细节。"),
             )
+            .child(section_label("本地沙箱（纯本机执行 · 不调用云端沙箱）"))
+            .child(
+                h()
+                    .gap_2()
+                    .children([SandboxMode::Standard, SandboxMode::Strict].into_iter().map(|mode| {
+                        let active = self.sandbox_mode == mode;
+                        let label = if mode == SandboxMode::Strict { "严格 · 命令白名单" } else { "标准 · 工作区隔离" };
+                        div()
+                            .id(format!("sandbox-{:?}", mode))
+                            .flex_1()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .text_align(TextAlign::Center)
+                            .text_size(px(11.5))
+                            .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(rgb(if active { ACCENT } else { TEXT2 }))
+                            .bg(rgb(if active { 0xeff6ff } else { SOFT_BG }))
+                            .border_1()
+                            .border_color(rgb(if active { 0xbfdbfe } else { BORDER }))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_sandbox_mode(mode, cx)))
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("路径越界与符号链接逃逸、危险命令、单次写入与输出大小、命令超时均在桌面本地拦截；严格模式额外限制可执行文件白名单。"),
+            )
             .child(section_label("模型与存储"))
             .child(info_card(
                 IconName::Cpu,
@@ -1885,8 +1918,8 @@ impl Workbench {
             ))
             .child(info_card(
                 IconName::ShieldCheck,
-                "本地执行 · 云端权限权威".into(),
-                "ADK-Rust 本地运行时；文件与 Shell 工具受工作区限制，每次调用都经服务端在线鉴权与审计。".into(),
+                "本地沙箱 · 云端权限权威".into(),
+                "ADK-Rust 本地运行时 + 纯本地沙箱（路径/命令/输出/超时护栏），不调用云端沙箱；每次工具调用仍经服务端在线鉴权与审计。".into(),
             ))
             .child(
                 div()

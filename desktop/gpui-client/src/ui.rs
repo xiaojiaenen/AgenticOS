@@ -1871,6 +1871,44 @@ impl Workbench {
                 .child(icon(IconName::Info, 12., MUTED))
                 .child(text.clone())
                 .into_any_element(),
+            ItemKind::Plan(steps) => {
+                let done = steps.iter().filter(|s| s.status == "done").count();
+                v()
+                    .gap_1()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(10.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        h()
+                            .gap_2()
+                            .items_center()
+                            .child(icon(IconName::Info, 13., ACCENT))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(semibold())
+                                    .text_color(rgb(INK))
+                                    .child(format!("工作计划 · {done}/{}", steps.len())),
+                            ),
+                    )
+                    .children(steps.iter().map(|s| {
+                        let (mark, color) = match s.status.as_str() {
+                            "done" => ("✓", SUCCESS),
+                            "in_progress" => ("●", ACCENT),
+                            _ => ("○", MUTED),
+                        };
+                        h()
+                            .gap_2()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT2))
+                            .child(div().text_color(rgb(color)).child(mark))
+                            .child(div().whitespace_normal().child(s.step.clone()))
+                    }))
+                    .into_any_element()
+            }
         }
     }
 
