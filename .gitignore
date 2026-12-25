@@ -46,6 +46,9 @@ frontend/dist/
 frontend/.vite/
 business-docs/**/dist/
 
+# Rust 构建产物（desktop/agenticos-core、desktop/gpui-client）
+desktop/**/target/
+
 # 临时调试脚本（.tmp_* 是本轮排障留下的，不进仓库）
 .tmp_*
 tmp_*.py

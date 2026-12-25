@@ -1,0 +1,27 @@
+[package]
+name = "workbench-desktop"
+version = "0.1.0"
+edition = "2024"
+autoexamples = false
+autotests = false
+description = "A native Codex-style desktop workspace for AgenticOS"
+license = "MIT"
+
+[dependencies]
+# The official Zed GPUI release is 0.3.0. GPUI Kit 1.1.0 separates the
+# component layer, behavior layer, and backend assets; it pins GPUI 0.3.0.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+agenticos-core = { path = "../agenticos-core" }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+uuid = { version = "1.30", features = ["v4"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+
+[features]
+# Keep the official D3D11/Win32 backend as the default on Windows.
+default = []
+x11 = ["gpui-kit/x11"]
+wayland = ["gpui-kit/x11"]

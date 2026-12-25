@@ -121,6 +121,15 @@ PERMISSION_POINTS: tuple[PermissionPoint, ...] = (
     _p("provider:manage", CAP_PROVIDER_MANAGE, "管理 AI 提供商"),
     _p("settings:edit", CAP_SYSTEM_SETTINGS, "修改系统设置"),
 
+    # 桌面客户端执行面工具（服务端做唯一权限判定）
+    _p("desktop:local_read", CAP_AGENT_USE, "本机文件读取", "桌面 Agent 读取工作区文件"),
+    _p("desktop:local_write", CAP_AGENT_USE, "本机文件写入", "桌面 Agent 修改工作区文件"),
+    _p("desktop:cloud_tool", CAP_AGENT_USE, "调用云端工具", "桌面 Agent 调用服务端受控工具"),
+    _p("desktop:skill_install", CAP_AGENT_USE, "安装 Skill", "按角色从云端目录安装 Skill"),
+    _p("desktop:mcp_install", CAP_AGENT_MANAGE, "安装 MCP 服务", "按角色从云端目录安装 MCP"),
+    _p("desktop:local_shell", CAP_DANGEROUS, "本机命令执行", "桌面 Agent 执行本机 Shell 命令"),
+    _p("desktop:dangerous", CAP_DANGEROUS, "高危本机操作", "桌面 Agent 执行高危操作"),
+
     # 对话代查与高危
     _p("conversation:read_any", CAP_CONVERSATION_READ_ANY, "代查他人对话正文"),
     _p("system:dangerous", CAP_DANGEROUS, "高危操作"),

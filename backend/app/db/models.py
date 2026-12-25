@@ -455,6 +455,21 @@ class UserInstalledAgentModel(Base):
     installed_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
 
 
+class UserInstalledExtensionModel(Base):
+    """User-level installation of a catalog Skill or MCP server for the desktop client."""
+
+    __tablename__ = "user_installed_extensions"
+    __table_args__ = (
+        UniqueConstraint("user_id", "kind", "item_id", name="uq_user_installed_extension"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # skill | mcp
+    item_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    installed_at: Mapped[datetime] = mapped_column(AppDateTime(), default=app_now)
+
+
 class AgentProfileAudienceModel(Base):
     __tablename__ = "agent_profile_audiences"
     __table_args__ = (UniqueConstraint("profile_id", "user_id", name="uq_agent_profile_audience"),)

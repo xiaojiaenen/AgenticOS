@@ -1,0 +1,26 @@
+[package]
+name = "agenticos-core"
+version = "0.1.0"
+edition = "2024"
+description = "Local-first Agent runtime for AgenticOS desktop, governed by the server control plane"
+license = "MIT"
+
+[dependencies]
+adk-core = "=3.0.0"
+adk-agent = "=3.0.0"
+adk-model = { version = "=3.0.0", default-features = false, features = ["openai"] }
+adk-runner = "=3.0.0"
+adk-session = "=3.0.0"
+adk-tool = { version = "=3.0.0", features = ["mcp"] }
+async-trait = "0.1"
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+schemars = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.53", features = ["rt", "sync", "time", "macros", "process", "fs"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["rt", "macros", "time"] }

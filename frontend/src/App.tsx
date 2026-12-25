@@ -27,6 +27,9 @@ const Chat = lazy(() => import('./pages/Chat').then((module) => ({ default: modu
 const AgentStore = lazy(() => import('./pages/AgentStore').then((module) => ({ default: module.AgentStore })));
 const AgentEditor = lazy(() => import('./pages/AgentEditor').then((module) => ({ default: module.AgentEditor })));
 const Login = lazy(() => import('./pages/Login').then((module) => ({ default: module.Login })));
+const DesktopAuthorize = lazy(() =>
+  import('./pages/DesktopAuthorize').then((module) => ({ default: module.DesktopAuthorize })),
+);
 const Signup = lazy(() => import('./pages/Signup').then((module) => ({ default: module.Signup })));
 const Gallery = lazy(() => import('./pages/Gallery').then((module) => ({ default: module.GalleryPage })));
 const Knowledge = lazy(() => import('./pages/Knowledge').then((module) => ({ default: module.KnowledgePage })));
@@ -124,6 +127,7 @@ const AnimatedRoutes = () => {
 
       {/* 独立全屏页面（认证、年度报告、公开应用、404） */}
       <Route path="/login" element={<Suspense fallback={<LoadingPage />}><ErrorBoundary key={`login-${location.pathname}`} title="登录页出错了"><Login /></ErrorBoundary></Suspense>} />
+      <Route path="/desktop/authorize" element={<Suspense fallback={<LoadingPage />}><ErrorBoundary key="desktop-authorize" title="桌面登录授权页出错了"><DesktopAuthorize /></ErrorBoundary></Suspense>} />
       <Route path="/signup" element={<Suspense fallback={<LoadingPage />}><ErrorBoundary key={`signup-${location.pathname}`} title="注册页出错了"><Signup /></ErrorBoundary></Suspense>} />
       <Route path="/wrapped" element={<ProtectedRoute><Suspense fallback={<LoadingPage />}><ErrorBoundary key="wrapped" title="年度报告出错了"><Wrapped /></ErrorBoundary></Suspense></ProtectedRoute>} />
       <Route path="/wrapped/:year" element={<ProtectedRoute><Suspense fallback={<LoadingPage />}><ErrorBoundary key={`wrapped-${location.pathname}`} title="年度报告出错了"><Wrapped /></ErrorBoundary></Suspense></ProtectedRoute>} />

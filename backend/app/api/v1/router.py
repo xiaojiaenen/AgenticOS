@@ -9,6 +9,9 @@ from app.api.v1.endpoints.api_keys import router as api_keys_router
 from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.credential_proxy import router as credential_proxy_router
 from app.api.v1.endpoints.dashboard import router as dashboard_router
+from app.api.v1.endpoints.desktop_auth import router as desktop_auth_router
+from app.api.v1.endpoints.desktop_control import router as desktop_control_router
+from app.api.v1.endpoints.desktop_model import router as desktop_model_router
 from app.api.v1.endpoints.email import router as email_router
 from app.api.v1.endpoints.external_systems import admin_router as external_systems_admin_router
 from app.api.v1.endpoints.external_systems import router as integrations_router
@@ -49,6 +52,9 @@ router.include_router(auth_router)
 router.include_router(credential_proxy_router)
 router.include_router(canvas_router)
 router.include_router(dashboard_router)
+router.include_router(desktop_auth_router)
+router.include_router(desktop_control_router)
+router.include_router(desktop_model_router)
 router.include_router(email_router)
 router.include_router(mcp_admin_router)
 router.include_router(external_systems_admin_router)

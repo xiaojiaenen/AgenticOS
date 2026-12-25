@@ -1,0 +1,1120 @@
+//! Inline approvals, the review panel, Recents/library, plugins catalog, and dialogs.
+use crate::{
+    ACCENT, BORDER, BORDER_STRONG, DANGER, Dialog, HOVER, INK, MUTED, PANEL, SIDE, SOFT_BG, SUCCESS,
+    TEXT2, WARNING, Workbench,
+    state::{ApprovalRequest, ApprovalState, Format},
+    ui::{
+        brand_mark, btn_ghost, btn_primary, btn_secondary, format_style, h, icon, icon_btn,
+        semibold, tag, v,
+    },
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::Textarea;
+use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder as _;
+
+fn section_label(text: &'static str) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(semibold())
+        .text_color(rgb(MUTED))
+        .child(text)
+}
+
+fn btn_danger_ghost(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    glyph: IconName,
+    cx: &mut Context<Workbench>,
+    listener: impl Fn(&mut Workbench, &gpui_kit::ClickEvent, &mut Window, &mut Context<Workbench>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(9.))
+        .rounded(px(7.))
+        .text_color(rgb(DANGER))
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(11.5))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0xfef2f2)))
+        .on_click(cx.listener(listener))
+        .child(icon(glyph, 13., DANGER))
+        .child(label)
+}
+
+fn page_header(
+    glyph: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+) -> Div {
+    h()
+        .items_start()
+        .gap_3()
+        .child(
+            div()
+                .w(px(40.))
+                .h(px(40.))
+                .rounded(px(11.))
+                .bg(rgb(SIDE))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(icon(glyph, 19., INK)),
+        )
+        .child(
+            v()
+                .gap_1()
+                .child(div().text_size(px(21.)).font_weight(semibold()).text_color(rgb(INK)).child(title))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).whitespace_normal().child(subtitle)),
+        )
+}
+
+fn empty_state(glyph: IconName, title: &'static str, hint: &'static str) -> Div {
+    v()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_8()
+        .px_4()
+        .rounded(px(12.))
+        .bg(rgb(SOFT_BG))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(icon(glyph, 22., MUTED))
+        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT2)).child(title))
+        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).text_center().child(hint))
+}
+
+impl Workbench {
+    pub(crate) fn inline_approval(
+        &self,
+        req: ApprovalRequest,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = req.id;
+        let saving = req.state == ApprovalState::Saving;
+        let pending = req.pending();
+        let done = matches!(req.state, ApprovalState::Saved | ApprovalState::Rejected);
+        let approved = req.state == ApprovalState::Saved;
+
+        let card_border = if pending { 0xf59e0b } else { BORDER };
+        let head_bg = if pending { 0xfffbef } else { SOFT_BG };
+
+        let status_badge = if pending {
+            tag("待你决定", 0xfef3c7, 0xb45309)
+        } else if approved {
+            tag("已批准", 0xdcfce7, 0x15803d)
+        } else {
+            tag("已拒绝", 0xf4f4f5, TEXT2)
+        };
+
+        v()
+            .mt_1()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(card_border))
+            .bg(rgb(0xffffff))
+            .overflow_hidden()
+            .shadow_sm()
+            .child(
+                h()
+                    .justify_between()
+                    .px_3()
+                    .py_2p5()
+                    .bg(rgb(head_bg))
+                    .border_b_1()
+                    .border_color(rgb(if pending { 0xfef3c7 } else { BORDER }))
+                    .child(
+                        h()
+                            .gap_2()
+                            .child(icon(if pending { IconName::ShieldAlert } else if approved { IconName::CircleCheck } else { IconName::CircleX }, 15., if pending { WARNING } else if approved { SUCCESS } else { MUTED }))
+                            .child(div().font_weight(semibold()).text_size(px(12.5)).text_color(rgb(INK)).child("工具执行审批"))
+                            .child(tag(req.tool.clone(), 0xffffff, TEXT2)),
+                    )
+                    .child(status_badge),
+            )
+            .child(
+                v()
+                    .p_3()
+                    .gap_3()
+                    .child(
+                        v()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .bg(rgb(SOFT_BG))
+                            .border_1()
+                            .border_color(rgb(0xf0efeb))
+                            .px_3()
+                            .py_2()
+                            .font_family("Consolas")
+                            .text_size(px(11.5))
+                            .child(div().text_color(rgb(INK)).whitespace_normal().child(format!("{}   {}", req.target, req.diff))),
+                    )
+                    .when(pending, |d| {
+                        d.child(
+                            h()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(btn_primary(format!("approve-{id}"), "批准执行", Some(IconName::Check), cx, |this, _, w, cx| this.approve_action(w, cx)))
+                                .child(btn_secondary("approval-modify", "修改参数", Some(IconName::Pencil), cx, |this, _, w, cx| {
+                                    this.open_approval_args(w, cx);
+                                }))
+                                .child(btn_ghost("approval-respond", "代答回复", Some(IconName::MessageSquare), cx, |this, _, w, cx| {
+                                    this.open_approval_response(w, cx);
+                                }))
+                                .child(btn_danger_ghost("approval-reject", "拒绝", IconName::X, cx, |this, _, w, cx| this.reject(w, cx))),
+                        )
+                    })
+                    .when(saving, |d| {
+                        d.child(h().gap_1p5().text_size(px(11.)).text_color(rgb(MUTED)).child(icon(IconName::LoaderCircle, 12., MUTED)).child("正在确认保存…"))
+                    })
+                    .when(done, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(if approved { "权限已在线复核通过，结果已写入。" } else { "已拒绝本次调用，工具未执行。" }),
+                        )
+                    }),
+            )
+    }
+
+    pub(crate) fn review_panel(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread = &self.state.threads[index];
+        let file = thread.deliverable().cloned();
+        let approval = thread.approval().cloned();
+        v()
+            .w(px(292.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .child(
+                h()
+                    .h(px(50.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        h()
+                            .gap_2()
+                            .child(icon(IconName::PanelRight, 14., TEXT2))
+                            .child(div().font_weight(semibold()).text_size(px(12.)).child("变更审阅")),
+                    )
+                    .child(icon_btn("close-review", IconName::X, cx, |this, _, _, cx| {
+                        this.state.review_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .child(tag(format!("变更集 #{}", thread.id), 0xffffff, TEXT2))
+                    .child(tag(
+                        if thread.status == crate::state::ThreadStatus::WaitingApproval { "待确认" } else { "已处理" },
+                        if thread.status == crate::state::ThreadStatus::WaitingApproval { 0xfffbeb } else { 0xf0fdf4 },
+                        if thread.status == crate::state::ThreadStatus::WaitingApproval { WARNING } else { SUCCESS },
+                    )),
+            )
+            .when_some(file, |d, f| {
+                d.child(
+                    h()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .child(icon(IconName::FileText, 13., TEXT2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(f.name),
+                        )
+                        .child(div().text_size(px(10.5)).text_color(rgb(SUCCESS)).child("+42"))
+                        .child(div().text_size(px(10.5)).text_color(rgb(DANGER)).child("−0")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .mx_3()
+                        .mb_3()
+                        .id("review-code-scroll")
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT2))
+                                .whitespace_normal()
+                                .child(f.body.clone()),
+                        ),
+                )
+                .child(
+                    h()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .px_3()
+                        .py_3()
+                        .justify_between()
+                        .child(btn_ghost("review-discard", "撤销", Some(IconName::RotateCcw), cx, |this, _, w, cx| this.reject(w, cx)))
+                        .when(approval.as_ref().is_some_and(|a| a.pending()), |d| {
+                            d.child(btn_primary("review-apply", "应用变更", Some(IconName::Check), cx, |this, _, w, cx| this.approve_action(w, cx)))
+                        }),
+                )
+            })
+    }
+
+    pub(crate) fn library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut deliverables = v().gap_2();
+        if self.state.library.is_empty() {
+            deliverables = deliverables.child(empty_state(IconName::FileText, "还没有成果文件", "完成需要导出文档的任务后，成果会显示在这里"));
+        } else {
+            for (i, f) in self.state.library.iter().enumerate() {
+                let revision = f.revision;
+                let (bg, fg, short) = format_style(f.format);
+                deliverables = deliverables.child(
+                    h()
+                        .gap_3()
+                        .px_3()
+                        .py_3()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded(px(11.))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(bg))
+                                .rounded(px(8.))
+                                .text_size(px(10.))
+                                .text_color(rgb(fg))
+                                .font_weight(semibold())
+                                .child(short),
+                        )
+                        .child(
+                            v()
+                                .gap_0p5()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().font_weight(semibold()).text_size(px(12.5)).child(f.name.clone()))
+                                .child(div().text_color(rgb(MUTED)).text_size(px(10.5)).child(format!("{} · 版本 {}", f.label(), revision))),
+                        )
+                        .child(btn_secondary(format!("lib-preview-{i}-{revision}"), "预览", Some(IconName::Eye), cx, move |this, _, _, cx| {
+                            this.dialog = Some(Dialog::Preview { file: i, revision });
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        let mut threads_col = v().gap_1p5();
+        if self.state.threads.is_empty() {
+            threads_col = threads_col.child(empty_state(IconName::MessageSquare, "暂无历史对话", "对话记录会按账号保存在本机 SQLite 中"));
+        } else {
+            for (i, t) in self.state.threads.iter().enumerate().rev() {
+                let (status_text, status_color) = match t.status {
+                    crate::state::ThreadStatus::Running => ("进行中", ACCENT),
+                    crate::state::ThreadStatus::WaitingApproval => ("待审批", WARNING),
+                    crate::state::ThreadStatus::Error => ("出错", DANGER),
+                    _ => ("已结束", MUTED),
+                };
+                threads_col = threads_col.child(
+                    div()
+                        .id(format!("lib-thread-{i}"))
+                        .flex()
+                        .items_center()
+                        .py_2p5()
+                        .px_3()
+                        .gap_3()
+                        .rounded(px(9.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(0xf0efeb))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.select(i, w, cx)))
+                        .child(icon(IconName::MessageSquare, 14., MUTED))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(t.title.clone()),
+                        )
+                        .child(tag(status_text, SOFT_BG, status_color))
+                        .child(icon(IconName::ChevronRight, 13., MUTED)),
+                );
+            }
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .child(
+                div()
+                    .id("library-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_8()
+                    .py_7()
+                    .child(
+                        v()
+                            .w_full()
+                            .max_w(px(820.))
+                            .mx_auto()
+                            .gap_3()
+                            .child(page_header(IconName::Layers, "成果与最近", "对话与生成的演示文稿、文档、表格都汇集在这里，本地记录按账号隔离。"))
+                            .child(h().mt_4().mb_1().gap_2().child(section_label("成果文件")).child(tag(format!("{}", self.state.library.len()), SIDE, MUTED)))
+                            .child(deliverables)
+                            .child(h().mt_6().mb_1().gap_2().child(section_label("最近对话")).child(tag(format!("{}", self.state.threads.len()), SIDE, MUTED)))
+                            .child(threads_col),
+                    ),
+            )
+    }
+
+    pub(crate) fn plugins_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = h()
+            .justify_between()
+            .items_start()
+            .mb_5()
+            .child(page_header(IconName::Blocks, "插件与技能", "目录与权限由云端按角色控制；安装后由本机运行时加载，每次调用仍在线鉴权。"))
+            .child(btn_secondary("plugins-refresh", "刷新目录", Some(IconName::RefreshCw), cx, |this, _, _, cx| {
+                this.refresh_catalog(cx);
+                cx.notify();
+            }));
+
+        let body: AnyElement = if let Some(catalog) = self.catalog.clone() {
+            let installed_skills = catalog.installed_skills.clone();
+            let installed_mcp = catalog.installed_mcp.clone();
+
+            let mut skills = v().gap_2p5();
+            for skill in &catalog.skills {
+                let picked = installed_skills.contains(&skill.id);
+                let id = skill.id;
+                skills = skills.child(
+                    h()
+                        .gap_3()
+                        .px_4()
+                        .py_3p5()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded(px(12.))
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .rounded(px(9.))
+                                .bg(rgb(0xeff6ff))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Zap, 17., 0x2563eb)),
+                        )
+                        .child(
+                            v()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h()
+                                        .gap_2()
+                                        .child(div().font_weight(semibold()).text_size(px(12.5)).text_color(rgb(INK)).child(skill.name.clone()))
+                                        .child(tag(skill.runtime.clone(), SIDE, MUTED))
+                                        .child(tag(skill.permission.clone(), SIDE, MUTED)),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(skill.description.clone())),
+                        )
+                        .child(
+                            h()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .when(picked, |d| d.child(h().gap_1().px_1().text_size(px(10.5)).text_color(rgb(SUCCESS)).child(icon(IconName::CircleCheck, 12., SUCCESS)).child("已启用")))
+                                .child(if picked {
+                                    btn_ghost(format!("skill-install-{id}"), "卸载", Some(IconName::X), cx, move |this, _, _, cx| {
+                                        this.toggle_install(cx, "skill", id, !picked);
+                                    })
+                                    .into_any_element()
+                                } else {
+                                    btn_primary(format!("skill-install-{id}"), "安装", Some(IconName::Download), cx, move |this, _, _, cx| {
+                                        this.toggle_install(cx, "skill", id, !picked);
+                                    })
+                                    .into_any_element()
+                                }),
+                        ),
+                );
+            }
+
+            let mut mcps = v().gap_2p5();
+            for mcp in &catalog.mcp_servers {
+                let picked = installed_mcp.contains(&mcp.id);
+                let id = mcp.id;
+                mcps = mcps.child(
+                    h()
+                        .gap_3()
+                        .px_4()
+                        .py_3p5()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded(px(12.))
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .rounded(px(9.))
+                                .bg(rgb(0xf5f3ff))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Plug, 17., 0x7c3aed)),
+                        )
+                        .child(
+                            v()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(div().font_weight(semibold()).text_size(px(12.5)).text_color(rgb(INK)).child(mcp.name.clone()))
+                                        .child(tag(mcp.transport.clone(), SIDE, MUTED))
+                                        .child(tag(mcp.permission.clone(), SIDE, MUTED)),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child(mcp.description.clone())),
+                        )
+                        .child(
+                            h()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .when(picked, |d| d.child(h().gap_1().px_1().text_size(px(10.5)).text_color(rgb(SUCCESS)).child(icon(IconName::CircleCheck, 12., SUCCESS)).child("已启用")))
+                                .child(if picked {
+                                    btn_ghost(format!("mcp-install-{id}"), "卸载", Some(IconName::X), cx, move |this, _, _, cx| {
+                                        this.toggle_install(cx, "mcp", id, !picked);
+                                    })
+                                    .into_any_element()
+                                } else {
+                                    btn_primary(format!("mcp-install-{id}"), "安装", Some(IconName::Download), cx, move |this, _, _, cx| {
+                                        this.toggle_install(cx, "mcp", id, !picked);
+                                    })
+                                    .into_any_element()
+                                }),
+                        ),
+                );
+            }
+
+            v()
+                .w_full()
+                .max_w(px(820.))
+                .mx_auto()
+                .child(header)
+                .child(
+                    h()
+                        .mb_5()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded(px(10.))
+                        .bg(rgb(SOFT_BG))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .gap_2()
+                        .child(icon(IconName::Cpu, 14., TEXT2))
+                        .child(div().text_size(px(11.5)).text_color(rgb(TEXT2)).child(format!("当前主模型：{}", self.state.composer.model)))
+                        .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child("· 与服务端自动同步"))
+                        .child(div().flex_1())
+                        .child(icon(IconName::ShieldCheck, 13., SUCCESS)),
+                )
+                .child(h().mb_2p5().gap_2().child(icon(IconName::Zap, 14., TEXT2)).child(section_label("Skill 技能")).child(tag(format!("{}", catalog.skills.len()), SIDE, MUTED)))
+                .child(skills)
+                .child(h().mt_7().mb_2p5().gap_2().child(icon(IconName::Plug, 14., TEXT2)).child(section_label("MCP 服务")).child(tag(format!("{}", catalog.mcp_servers.len()), SIDE, MUTED)))
+                .child(mcps)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .max_w(px(820.))
+                .mx_auto()
+                .child(header)
+                .child(empty_state(IconName::LoaderCircle, "正在加载云端目录…", "按当前账号角色拉取可用的 Skill 与 MCP 服务"))
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .child(div().id("plugins-scroll").flex_1().min_h_0().overflow_y_scroll().px_8().py_7().child(body))
+    }
+
+    /// Full-window login gate shown whenever the client has no session.
+    pub(crate) fn login_gate(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        fn field(glyph: IconName, textarea: Textarea, label: &'static str) -> Div {
+            v()
+                .gap_1p5()
+                .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT2)).child(label))
+                .child(
+                    h()
+                        .h(px(34.))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(icon(glyph, 13., MUTED))
+                        .child(div().flex_1().min_w_0().child(textarea.small().bordered(false).appearance(false))),
+                )
+        }
+
+        let mut card = v()
+            .w(px(440.))
+            .max_w(relative(0.92))
+            .p_7()
+            .rounded(px(20.))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_xl()
+            .gap_4()
+            .child(
+                h()
+                    .gap_3()
+                    .child(brand_mark(40.))
+                    .child(
+                        v()
+                            .gap_0p5()
+                            .child(div().text_size(px(16.)).font_weight(semibold()).text_color(rgb(INK)).child("AgenticOS"))
+                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("本机 Agent 工作台")),
+                    ),
+            )
+            .child(
+                v()
+                    .mt_1()
+                    .gap_1p5()
+                    .child(div().text_size(px(21.)).font_weight(semibold()).text_color(rgb(INK)).child("登录以继续"))
+                    .child(div().text_size(px(12.)).text_color(rgb(TEXT2)).whitespace_normal().child("在浏览器中完成账号登录后，会自动回到这里。模型、工具与插件权限由服务端按角色同步。")),
+            )
+            .child(
+                v()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(px(12.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(0xf0efeb))
+                    .child(field(IconName::Server, Textarea::new(&self.login_url).aria_label("服务端地址"), "服务端 API 地址"))
+                    .child(field(IconName::Globe, Textarea::new(&self.login_web_url).aria_label("网页登录地址"), "网页登录地址")),
+            );
+
+        if self.web_login_pending {
+            card = card.child(
+                v()
+                    .p_3p5()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .bg(rgb(0xeff6ff))
+                    .border_1()
+                    .border_color(rgb(0xbfdbfe))
+                    .child(
+                        h()
+                            .gap_2()
+                            .child(icon(IconName::LoaderCircle, 15., ACCENT))
+                            .child(div().text_size(px(12.5)).font_weight(semibold()).text_color(rgb(0x1e40af)).child("正在等待浏览器登录完成…")),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(0x1d4ed8)).whitespace_normal().child("若浏览器已登录会直接授权并自动返回；否则完成网页登录后自动跳回客户端。"))
+                    .child(
+                        h()
+                            .gap_2()
+                            .child(btn_secondary("reopen-web-login", "重新打开浏览器", Some(IconName::ExternalLink), cx, |this, _, w, cx| this.reopen_web_login(w, cx)))
+                            .child(btn_ghost("cancel-web-login", "取消等待", Some(IconName::X), cx, |this, _, w, cx| this.cancel_web_login(w, cx))),
+                    ),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .id("do-web-login")
+                    .w_full()
+                    .h(px(42.))
+                    .px_4()
+                    .rounded(px(10.))
+                    .bg(rgb(crate::ACTION))
+                    .text_color(rgb(0xffffff))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2e2e34)))
+                    .on_click(cx.listener(|this, _, w, cx| this.start_web_login(w, cx)))
+                    .child(
+                        h()
+                            .gap_2()
+                            .child(icon(IconName::Globe, 15., 0xffffff))
+                            .child(div().text_size(px(13.)).font_weight(semibold()).child("使用网页登录")),
+                    )
+                    .child(icon(IconName::ArrowRight, 15., 0xffffff)),
+            );
+        }
+
+        card = card
+            .child(
+                h()
+                    .gap_3()
+                    .child(div().flex_1().h_0().border_b_1().border_color(rgb(BORDER)))
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("备用方式"))
+                    .child(div().flex_1().h_0().border_b_1().border_color(rgb(BORDER))),
+            )
+            .child(
+                h()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("toggle-password-login")
+                            .h(px(28.))
+                            .px_2p5()
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT2))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_password_mode(cx)))
+                            .child(icon(IconName::KeyRound, 12., MUTED))
+                            .child(if self.login_password_mode { "收起账号密码登录" } else { "使用账号密码登录" }),
+                    ),
+            )
+            .when(self.login_password_mode, |d| {
+                d.child(
+                    v()
+                        .gap_3()
+                        .child(field(IconName::Mail, Textarea::new(&self.login_email).aria_label("邮箱"), "邮箱"))
+                        .child(field(IconName::Lock, Textarea::new(&self.login_password).aria_label("密码"), "密码"))
+                        .child(
+                            div()
+                                .id("do-login")
+                                .w_full()
+                                .h(px(38.))
+                                .rounded(px(9.))
+                                .bg(rgb(crate::ACTION))
+                                .text_color(rgb(0xffffff))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2e2e34)))
+                                .on_click(cx.listener(|this, _, w, cx| this.login(w, cx)))
+                                .child(icon(IconName::LogIn, 14., 0xffffff))
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).child("登录")),
+                        ),
+                )
+            });
+
+        div()
+            .id("login-gate")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .overflow_y_scroll()
+            .py_6()
+            .bg(rgb(SOFT_BG))
+            .child(card)
+            .child(
+                h()
+                    .mt_5()
+                    .gap_1p5()
+                    .items_center()
+                    .child(icon(IconName::ShieldCheck, 12., MUTED))
+                    .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child("每次工具调用前在线校验权限 · 断网或权限被撤销时立即拒绝执行")),
+            )
+    }
+
+    pub(crate) fn overlay(&self, dialog: Dialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let (glyph, title) = match dialog {
+            Dialog::Preview { .. } => (IconName::Eye, "成果预览"),
+            Dialog::Settings => (IconName::Settings, "设置"),
+            Dialog::Help => (IconName::BookOpen, "快速上手"),
+            Dialog::EditApproval { .. } => (IconName::Pencil, "修改工具参数"),
+            Dialog::RespondApproval { .. } => (IconName::MessageSquare, "人工代答"),
+        };
+        let body: Div = match dialog {
+            Dialog::Preview { file, revision } => self.preview(file, revision),
+            Dialog::Settings => self.settings(cx),
+            Dialog::Help => self.help(),
+            Dialog::EditApproval { .. } => self.edit_approval_form(cx),
+            Dialog::RespondApproval { .. } => self.respond_approval_form(cx),
+        };
+        div()
+            .id("dialog-backdrop")
+            .absolute()
+            .size_full()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.32))
+            .occlude()
+            .child(
+                div()
+                    .w(px(560.))
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.88))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(16.))
+                    .shadow_xl()
+                    .child(
+                        h()
+                            .h(px(54.))
+                            .flex_shrink_0()
+                            .px_5()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                h()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(SIDE))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(glyph, 14., TEXT2)),
+                                    )
+                                    .child(div().text_size(px(14.)).font_weight(semibold()).text_color(rgb(INK)).child(title)),
+                            )
+                            .child(icon_btn("close-dialog", IconName::X, cx, |this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().id("dialog-scroll").flex_1().min_h_0().overflow_y_scroll().p_5().child(body)),
+            )
+    }
+
+    fn preview(&self, file: usize, revision: u32) -> Div {
+        let Some(d) = self.state.library.get(file).filter(|d| d.revision == revision) else {
+            return div().text_size(px(12.)).text_color(rgb(MUTED)).child("没有找到这一版本的演示内容。");
+        };
+        let (bg, fg, short) = format_style(d.format);
+        v()
+            .gap_3()
+            .child(
+                h()
+                    .gap_2()
+                    .child(tag(d.label(), bg, fg))
+                    .child(tag(format!("版本 {}", d.revision), SIDE, TEXT2))
+                    .child(tag(if d.persisted { "已确认" } else { "待确认" }, if d.persisted { 0xf0fdf4 } else { 0xfffbeb }, if d.persisted { SUCCESS } else { WARNING }))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(short)),
+            )
+            .child(
+                div()
+                    .bg(rgb(SIDE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(12.))
+                    .p_4()
+                    .child(
+                        v()
+                            .bg(rgb(0xffffff))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .shadow_sm()
+                            .p_5()
+                            .min_h(px(230.))
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(MUTED))
+                                    .child(match d.format {
+                                        Format::Ppt => "演示文稿 · 第 1 页预览",
+                                        Format::Word => "文本文档 · 页面预览",
+                                        Format::Sheet => "电子表格 · 工作表预览",
+                                    }),
+                            )
+                            .child(div().text_size(px(18.)).font_weight(semibold()).text_color(rgb(INK)).whitespace_normal().child(d.name.clone()))
+                            .child(div().w(px(28.)).h(px(3.)).rounded_full().bg(rgb(fg)))
+                            .child(div().whitespace_normal().text_size(px(12.5)).text_color(rgb(TEXT2)).child(d.body.clone())),
+                    ),
+            )
+            .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("预览展示当前内存中的版本内容，不会自动写入 Office 文件。"))
+    }
+
+    fn edit_approval_form(&self, cx: &mut Context<Self>) -> Div {
+        v()
+            .gap_4()
+            .text_size(px(12.))
+            .child(
+                h()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(rgb(0xfffbeb))
+                    .border_1()
+                    .border_color(rgb(0xfef3c7))
+                    .child(icon(IconName::ShieldAlert, 14., WARNING))
+                    .child(div().flex_1().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child("修改参数后会重新提交服务端在线权限校验；越权参数仍会被拒绝。")),
+            )
+            .child(
+                div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(10.))
+                    .p_3()
+                    .bg(rgb(SOFT_BG))
+                    .font_family("Consolas")
+                    .child(Textarea::new(&self.approval_args).small().bordered(false).appearance(false).aria_label("工具参数 JSON")),
+            )
+            .child(
+                h()
+                    .justify_end()
+                    .gap_2()
+                    .child(btn_ghost("approval-args-cancel", "取消", None, cx, |this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))
+                    .child(btn_primary("approval-args-submit", "按此参数批准", Some(IconName::Check), cx, |this, _, w, cx| this.submit_approval_args(w, cx))),
+            )
+    }
+
+    fn respond_approval_form(&self, cx: &mut Context<Self>) -> Div {
+        v()
+            .gap_4()
+            .text_size(px(12.))
+            .child(
+                h()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(rgb(SOFT_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(icon(IconName::Info, 14., TEXT2))
+                    .child(div().flex_1().text_size(px(11.5)).text_color(rgb(TEXT2)).whitespace_normal().child("直接把你的答复交给模型，本次工具调用不会执行。")),
+            )
+            .child(
+                div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(10.))
+                    .p_3()
+                    .child(Textarea::new(&self.approval_response).small().bordered(false).appearance(false).aria_label("代答内容")),
+            )
+            .child(
+                h()
+                    .justify_end()
+                    .gap_2()
+                    .child(btn_ghost("approval-respond-cancel", "取消", None, cx, |this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))
+                    .child(btn_primary("approval-respond-submit", "发送答复", Some(IconName::ArrowUp), cx, |this, _, w, cx| this.submit_approval_response(w, cx))),
+            )
+    }
+
+    fn settings(&self, cx: &mut Context<Self>) -> Div {
+        let initial = self
+            .user_name
+            .chars()
+            .next()
+            .or_else(|| self.user_email.chars().next())
+            .unwrap_or('A')
+            .to_uppercase()
+            .collect::<String>();
+        let info_card = |glyph: IconName, title: String, desc: String| -> Div {
+            h()
+                .items_start()
+                .gap_3()
+                .p_3p5()
+                .rounded(px(11.))
+                .bg(rgb(SOFT_BG))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .w(px(30.))
+                        .h(px(30.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(icon(glyph, 14., TEXT2)),
+                )
+                .child(
+                    v()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(INK)).child(title))
+                        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal().child(desc)),
+                )
+        };
+
+        v()
+            .gap_4()
+            .child(section_label("账号与连接"))
+            .child(
+                h()
+                    .items_center()
+                    .gap_3()
+                    .p_3p5()
+                    .rounded(px(12.))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .rounded_full()
+                            .bg(rgb(crate::ACTION))
+                            .text_color(rgb(0xffffff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .font_weight(semibold())
+                            .child(initial),
+                    )
+                    .child(
+                        v()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_size(px(12.5)).font_weight(semibold()).text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.user_name.clone()))
+                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.user_email.clone())),
+                    )
+                    .child(tag("● 在线鉴权中", 0xf0fdf4, SUCCESS)),
+            )
+            .when(self.authenticated(), |d| {
+                d.child(
+                    h()
+                        .justify_end()
+                        .child(btn_danger_ghost("do-logout", "退出当前账号", IconName::LogOut, cx, |this, _, w, cx| this.logout(w, cx))),
+                )
+            })
+            .child(section_label("模型与存储"))
+            .child(info_card(
+                IconName::Cpu,
+                format!("主模型：{}", self.state.composer.model),
+                "主模型由服务端统一配置并自动同步，直接消耗服务端账号的完整配额。".into(),
+            ))
+            .child(info_card(
+                IconName::HardDrive,
+                "本地 SQLite 隔离存储".into(),
+                "对话与工作区偏好保存在本机 %LOCALAPPDATA%\\AgenticOS\\desktop.db，按账号隔离，不与云端 MySQL 混用。".into(),
+            ))
+            .child(info_card(
+                IconName::ShieldCheck,
+                "本地执行 · 云端权限权威".into(),
+                "ADK-Rust 本地运行时；文件与 Shell 工具受工作区限制，每次调用都经服务端在线鉴权与审计。".into(),
+            ))
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child("AgenticOS Desktop · GPUI 0.3 原生渲染"),
+            )
+    }
+
+    fn help(&self) -> Div {
+        let steps = [
+            (IconName::Globe, "网页登录，自动回跳", "点击「使用网页登录」在浏览器完成授权，客户端自动同步主模型与角色权限。"),
+            (IconName::SquarePen, "发起本机任务", "首页输入任务，权限档位、工作区与运行方式在输入框内切换；Ctrl+N 新对话，Ctrl+B 收起侧栏。"),
+            (IconName::ShieldCheck, "在线审批与鉴权", "敏感工具会弹出审批卡，可批准、改参、代答或拒绝；每次工具调用都经云端在线鉴权。"),
+            (IconName::Blocks, "按需安装插件", "在「插件与技能」查看角色可用的 Skill 与 MCP 目录，安装后由本机运行时加载。"),
+        ];
+        v().gap_3().children(steps.into_iter().map(|(glyph, title, desc)| {
+            h()
+                .items_start()
+                .gap_3()
+                .p_3()
+                .rounded(px(11.))
+                .bg(rgb(SOFT_BG))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .rounded(px(9.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(icon(glyph, 15., INK)),
+                )
+                .child(
+                    v()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().text_size(px(12.5)).font_weight(semibold()).text_color(rgb(INK)).child(title))
+                        .child(div().text_size(px(11.5)).text_color(rgb(MUTED)).whitespace_normal().child(desc)),
+                )
+        }))
+    }
+}

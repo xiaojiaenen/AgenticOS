@@ -1,5 +1,5 @@
 {
-  "total": 66,
+  "total": 67,
   "byFile": {
     "app/api/deps.py": 2,
     "app/core/config.py": 2,
@@ -33,7 +33,7 @@
     "app/services/ppt/svg_to_pptx/project_utils.py": 1,
     "app/services/agent/langgraph_engine/engine.py": 1,
     "app/services/agent/native/types.py": 4,
-    "app/api/v1/endpoints/files.py": 5,
+    "app/api/v1/endpoints/files.py": 6,
     "app/api/v1/endpoints/llmops.py": 1,
     "app/api/v1/endpoints/memory.py": 1
   }

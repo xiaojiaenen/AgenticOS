@@ -27,6 +27,10 @@ AgenticOS 是一个通用 AI Agent 平台，提供多模式 AI 聊天（通用/P
 3. 克制装饰：每一个视觉元素都必须有功能性理由
 4. 一致性：统一的 Token 系统贯穿所有页面
 
+## Desktop client exception
+- `desktop/gpui-client`（Codex 风格 GPUI 桌面端）采用浅色原生基调：浅灰单列侧栏 + 白色主区 + 大量留白，克制无光晕；品牌色 `#2b87c2` 仅用于主 CTA。
+- 全局 OLED 暗色原则仍适用于 Web 与生成内容（PPT/站点）；桌面工作台以 Codex 的原生工具观感为准。
+
 ## Accessibility
 - WCAG AA 对比度
 - prefers-reduced-motion 支持
