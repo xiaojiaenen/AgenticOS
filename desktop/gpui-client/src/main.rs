@@ -253,7 +253,10 @@ impl Workbench {
         });
         let tray_pump = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_spawn(tokio::time::sleep(std::time::Duration::from_millis(180))).await;
+                // Use GPUI's own background executor timer: `cx.spawn` runs on GPUI's
+                // executor (not a Tokio context), so constructing `tokio::time::sleep`
+                // here would panic with "there is no reactor running".
+                cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.drain_tray_commands(cx);
                     this.poll_hotkey_events();
