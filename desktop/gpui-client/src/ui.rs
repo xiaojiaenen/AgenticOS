@@ -1059,7 +1059,12 @@ impl Workbench {
                                     .mb_7()
                                     .child("在本机运行 Agent，随时调用云端授权的工具、Skill 与 MCP"),
                             )
-                            .child(self.composer(true, cx))
+                            .child({
+                                let menu = self.prefix_menu_view(cx);
+                                v().w_full().gap_2()
+                                    .when_some(menu, |d, m| d.child(m))
+                                    .child(self.composer(true, cx))
+                            })
                             .child(self.suggestions(cx))
                             .child(
                                 h()
@@ -1127,6 +1132,69 @@ impl Workbench {
                     ))
             },
         ))
+    }
+
+    /// Floating prefix suggestion card rendered *above* the composer (never as
+    /// a child of the composer box, so it cannot cover or squeeze the input).
+    fn prefix_menu_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.prefix_menu.as_ref()?;
+        let mut list = v()
+            .gap_0p5()
+            .px_2()
+            .py_2()
+            .rounded(px(12.))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_lg()
+            .child(
+                div().px_2().pb_1().text_size(px(10.)).text_color(rgb(MUTED)).child(
+                    if menu.query.is_empty() {
+                        match menu.prefix {
+                            '/' => "/ 已装技能（AI 也会按描述自动调用）".to_string(),
+                            other => format!("{other} 建议"),
+                        }
+                    } else {
+                        format!("{} 匹配「{}」", menu.prefix, menu.query)
+                    },
+                ),
+            );
+        if menu.items.is_empty() {
+            list = list.child(
+                div().px_2().py_1().text_size(px(11.)).text_color(rgb(MUTED))
+                    .child(format!("没有匹配的{}建议", menu.prefix)),
+            );
+        }
+        for (i, item) in menu.items.iter().enumerate() {
+            let label = item.label.clone();
+            let hint = item.hint.clone();
+            list = list.child(
+                div()
+                    .id(format!("prefix-item-{i}"))
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.apply_prefix_suggestion(i, w, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(rgb(INK))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label),
+                    )
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(hint)),
+            );
+        }
+        Some(list.into_any_element())
     }
 
     fn composer(&mut self, home: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1242,61 +1310,6 @@ impl Workbench {
             .child(div().max_w(px(130.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(model))
             .child(icon(IconName::Lock, 10., MUTED));
 
-        let prefix_menu = self.prefix_menu.clone().map(|menu| {
-            let mut list = v()
-                .gap_0p5()
-                .px_2()
-                .py_2()
-                .bg(rgb(0xffffff))
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div().px_2().pb_1().text_size(px(10.)).text_color(rgb(MUTED)).child(
-                        if menu.query.is_empty() {
-                            format!("{} 建议", menu.prefix)
-                        } else {
-                            format!("{} 匹配「{}」", menu.prefix, menu.query)
-                        },
-                    ),
-                );
-            if menu.items.is_empty() {
-                list = list.child(
-                    div().px_2().py_1().text_size(px(11.)).text_color(rgb(MUTED))
-                        .child(format!("没有匹配的{}建议", menu.prefix)),
-                );
-            }
-            for (i, item) in menu.items.iter().enumerate() {
-                let label = item.label.clone();
-                let hint = item.hint.clone();
-                list = list.child(
-                    div()
-                        .id(format!("prefix-item-{i}"))
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .on_click(cx.listener(move |this, _, w, cx| this.apply_prefix_suggestion(i, w, cx)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(rgb(INK))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(label),
-                        )
-                        .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child(hint)),
-                );
-            }
-            list
-        });
-
         div()
             .w_full()
             .rounded(px(16.))
@@ -1305,7 +1318,6 @@ impl Workbench {
             .border_color(rgb(BORDER_STRONG))
             .shadow_sm()
             .overflow_hidden()
-            .when_some(prefix_menu, |d, menu| d.child(menu))
             .child(v().px_3().pt_3().pb_2().child(input).child(
                 h()
                     .justify_between()
@@ -1542,13 +1554,18 @@ impl Workbench {
             .when(self.state.review_open && thread.deliverable().is_some(), |d| {
                 d.child(self.review_panel(index, cx))
             });
+        let prefix_menu = self.prefix_menu_view(cx);
         let footer = h()
             .flex_shrink_0()
             .justify_center()
             .px_5()
             .pt_2()
             .pb_4()
-            .child(div().w_full().max_w(px(760.)).child(self.composer(false, cx)));
+            .child(div().w_full().max_w(px(760.)).child(
+                v().gap_2()
+                    .when_some(prefix_menu, |d, m| d.child(m))
+                    .child(self.composer(false, cx)),
+            ));
         v().flex_1()
             .min_w_0()
             .min_h_0()

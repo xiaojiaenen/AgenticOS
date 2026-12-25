@@ -4,14 +4,14 @@
 //! before execution — the tool handlers themselves never decide authorization.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use adk_core::{AdkError, Result, Tool, ToolContext};
 use regex::RegexBuilder;
 use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 
-use crate::control::ControlPlane;
+use crate::control::{CatalogResponse, ControlPlane};
 
 /// Resolve a user-supplied relative path strictly inside `workspace`.
 pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf> {
@@ -406,6 +406,52 @@ pub fn cloud_tools(control: Arc<ControlPlane>) -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(catalog), Arc::new(permissions)]
 }
 
+/// Level-2 Agent Skills tool: the model discovers installed skills by their
+/// name + description in the system prompt, then calls `load_skill` on demand
+/// to read the full SKILL.md. Uninstalled skills are never exposed.
+pub fn skill_tools(catalog: Arc<RwLock<CatalogResponse>>) -> Vec<Arc<dyn Tool>> {
+    let load_catalog = catalog.clone();
+    let load = FunctionTool::new(
+        "load_skill",
+        "Load the full SKILL.md instructions of an installed Agent Skill when the \
+         user's task matches its description. Call only for relevant skills; do not \
+         load every skill. Use the skill name/slug listed in the system prompt.",
+        move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let catalog = load_catalog.clone();
+            async move {
+                let name = args
+                    .get("skill")
+                    .or_else(|| args.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let guard = catalog.read().unwrap_or_else(|e| e.into_inner());
+                match guard.installed_skill_body(&name) {
+                    Some((skill_name, body)) => Ok(json!({
+                        "skill": skill_name,
+                        "instruction": body,
+                    })),
+                    None => {
+                        let available = guard.auto_skill_names();
+                        Err(AdkError::tool(if available.is_empty() {
+                            format!("未找到已安装技能「{name}」，当前没有可用的自动调用技能。")
+                        } else {
+                            format!(
+                                "未找到已安装技能「{name}」。可用技能：{}",
+                                available.join(", ")
+                            )
+                        }))
+                    }
+                }
+            }
+        },
+    )
+    .with_parameters_schema::<LoadSkillArgs>()
+    .with_read_only(true);
+
+    vec![Arc::new(load)]
+}
+
 #[derive(schemars::JsonSchema, serde::Serialize)]
 #[allow(dead_code)]
 struct ReadFileArgs {
@@ -476,6 +522,13 @@ struct EditFileArgs {
     replace_all: bool,
 }
 
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[allow(dead_code)]
+struct LoadSkillArgs {
+    /// Skill name or slug from the available skills list.
+    skill: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +597,43 @@ mod tests {
             .await
             .is_err());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn load_skill_returns_installed_body_only() {
+        use adk_tool::SimpleToolContext;
+
+        let mut catalog = CatalogResponse::empty();
+        catalog.skills.push(crate::control::CatalogSkill {
+            id: 1,
+            slug: "pdf-processing".into(),
+            name: "PDF Processing".into(),
+            description: "Use when handling PDF files.".into(),
+            version: 1,
+            runtime: "local".into(),
+            permission: "desktop:skill_install".into(),
+            instruction: Some("---\nname: pdf-processing\ndescription: Use when handling PDF files.\n---\n# Extract PDFs".into()),
+        });
+        catalog.skills.push(crate::control::CatalogSkill {
+            id: 2,
+            slug: "secret".into(),
+            name: "Secret".into(),
+            description: "Uninstalled.".into(),
+            version: 1,
+            runtime: "cloud".into(),
+            permission: "desktop:skill_install".into(),
+            instruction: Some("Should never be returned".into()),
+        });
+        catalog.installed_skills = vec![1];
+
+        let tools = skill_tools(Arc::new(RwLock::new(catalog)));
+        let tool = tools.iter().find(|t| t.name() == "load_skill").unwrap().clone();
+        let ctx: Arc<dyn ToolContext> = Arc::new(SimpleToolContext::new("test"));
+
+        let loaded = tool.execute(ctx.clone(), json!({ "skill": "pdf-processing" })).await.unwrap();
+        assert_eq!(loaded["skill"], "PDF Processing");
+        assert!(loaded["instruction"].as_str().unwrap().contains("Extract PDFs"));
+        assert!(tool.execute(ctx.clone(), json!({ "skill": "secret" })).await.is_err());
+        assert!(tool.execute(ctx, json!({ "skill": "nonexistent" })).await.is_err());
     }
 }

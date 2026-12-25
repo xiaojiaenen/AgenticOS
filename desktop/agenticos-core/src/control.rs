@@ -121,46 +121,141 @@ pub struct CatalogSkill {
     pub instruction: Option<String>,
 }
 
+/// Read a single boolean-looking field from a SKILL.md YAML frontmatter block.
+fn frontmatter_flag(body: &str, key: &str) -> bool {
+    let body = body.trim_start();
+    let Some(rest) = body.strip_prefix("---") else {
+        return false;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return false;
+    };
+    let frontmatter = &rest[..end];
+    let needle = format!("{key}:");
+    for line in frontmatter.lines() {
+        if let Some(value) = line.trim().strip_prefix(&needle) {
+            return value.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+/// Read a single string field from a SKILL.md YAML frontmatter block.
+fn frontmatter_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let body = body.trim_start();
+    let rest = body.strip_prefix("---")?;
+    let end = rest.find("\n---")?;
+    let needle = format!("{key}:");
+    for line in rest[..end].lines() {
+        if let Some(value) = line.trim().strip_prefix(&needle) {
+            let value = value.trim().trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
 impl CatalogResponse {
-    /// Compose the system instruction from installed Skills only.
-    ///
-    /// The server sends ``SKILL.md`` bodies exclusively for skills the user has
-    /// installed, so uninstalling a skill removes its instruction on the next
-    /// catalog sync. Caps keep the prompt within a sane size.
+    /// Empty catalog used before login / after logout.
+    pub fn empty() -> Self {
+        Self {
+            skills: vec![],
+            mcp_servers: vec![],
+            can_install_skill: false,
+            can_install_mcp: false,
+            installed_skills: vec![],
+            installed_mcp: vec![],
+            model: None,
+            provider: None,
+        }
+    }
+
+    /// Level-1 metadata of installed Skills, following the official Agent Skills
+    /// progressive disclosure model: only `name` + `description` (~100 tokens
+    /// each) are preloaded into the system prompt. The model autonomously calls
+    /// `load_skill` to read the full SKILL.md only when a task matches.
     pub fn skill_instruction(&self) -> String {
-        const MAX_SKILL_CHARS: usize = 32_000;
-        const MAX_TOTAL_CHARS: usize = 64_000;
+        const MAX_DESC_CHARS: usize = 1024;
+        const MAX_TOTAL_CHARS: usize = 16_000;
         let mut total = 0;
-        let mut sections = Vec::new();
+        let mut lines = Vec::new();
         for skill in &self.skills {
             if !self.installed_skills.contains(&skill.id) {
                 continue;
             }
-            let Some(body) = skill.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let body = skill.instruction.as_deref().unwrap_or("");
+            // Claude Code compatibility: frontmatter can opt a skill out of
+            // automatic model invocation while keeping `/slug` manual access.
+            if frontmatter_flag(body, "disable-model-invocation") {
                 continue;
-            };
-            let remaining = MAX_TOTAL_CHARS.saturating_sub(total);
-            if remaining == 0 {
+            }
+            let desc = frontmatter_field(body, "description")
+                .unwrap_or(skill.description.as_str())
+                .trim();
+            if desc.is_empty() {
+                continue;
+            }
+            let line = format!("- {}: {}", skill.slug, truncate_chars(desc, MAX_DESC_CHARS));
+            let len = line.chars().count();
+            if total + len > MAX_TOTAL_CHARS {
                 break;
             }
-            let body = if body.chars().count() > MAX_SKILL_CHARS {
-                body.chars().take(MAX_SKILL_CHARS).collect::<String>()
-            } else {
-                body.to_string()
-            };
-            let body = if body.chars().count() > remaining {
-                body.chars().take(remaining).collect::<String>()
-            } else {
-                body
-            };
-            total += body.chars().count();
-            sections.push(format!("## Skill: {}\n{}", skill.name, body));
+            total += len;
+            lines.push(line);
         }
-        if sections.is_empty() {
+        if lines.is_empty() {
             String::new()
         } else {
-            format!("\n\nInstalled skills (follow them when relevant):\n\n{}", sections.join("\n\n"))
+            format!(
+                "\n\nAvailable installed skills (Agent Skills progressive disclosure). \
+                 This is metadata only: when the user's request matches a description below, \
+                 call `load_skill` with that skill name to read its SKILL.md and follow it. \
+                 Do not load unrelated skills.\n{}\n",
+                lines.join("\n")
+            )
         }
+    }
+
+    /// Level-2 on-demand lookup: return the SKILL.md body for an installed skill
+    /// matched by slug or display name. Never exposes uninstalled skills.
+    pub fn installed_skill_body(&self, name_or_slug: &str) -> Option<(String, String)> {
+        let needle = name_or_slug.trim().trim_start_matches('/').to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        for skill in &self.skills {
+            if !self.installed_skills.contains(&skill.id) {
+                continue;
+            }
+            if skill.slug.to_lowercase() != needle && skill.name.to_lowercase() != needle {
+                continue;
+            }
+            let body = skill.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            return Some((skill.name.clone(), body.to_string()));
+        }
+        None
+    }
+
+    /// Slugs of skills the model is allowed to discover automatically.
+    pub fn auto_skill_names(&self) -> Vec<String> {
+        self.skills
+            .iter()
+            .filter(|s| self.installed_skills.contains(&s.id))
+            .filter(|s| {
+                !frontmatter_flag(s.instruction.as_deref().unwrap_or(""), "disable-model-invocation")
+            })
+            .map(|s| s.slug.clone())
+            .collect()
     }
 }
 
@@ -411,27 +506,50 @@ mod tests {
         }
     }
 
+    fn skill_with_desc(id: i64, name: &str, desc: &str, instruction: Option<&str>) -> CatalogSkill {
+        CatalogSkill {
+            description: desc.into(),
+            ..skill(id, name, instruction)
+        }
+    }
+
     #[test]
-    fn skill_instruction_only_includes_installed_skills() {
+    fn skill_instruction_preloads_only_metadata_of_installed_skills() {
         let cat = catalog(
             vec![
-                skill(1, "Alpha", Some("Use alpha rules.")),
-                skill(2, "Beta", Some("Use beta rules.")),
+                skill_with_desc(1, "alpha", "Use alpha for PDFs.", Some("---\nname: alpha\ndescription: Use alpha for PDFs.\n---\n# Full alpha body")),
+                skill_with_desc(2, "beta", "Use beta for CSVs.", Some("---\nname: beta\ndescription: Use beta for CSVs.\n---\n# Full beta body")),
             ],
             vec![1],
         );
         let text = cat.skill_instruction();
-        assert!(text.contains("Alpha") && text.contains("Use alpha rules."));
-        assert!(!text.contains("Beta") && !text.contains("beta rules"));
+        assert!(text.contains("alpha") && text.contains("Use alpha for PDFs."));
+        assert!(text.contains("load_skill"));
+        assert!(!text.contains("Full alpha body"), "SKILL.md body must be loaded on demand");
+        assert!(!text.contains("beta") && !text.contains("Use beta for CSVs."));
+        assert_eq!(
+            cat.installed_skill_body("alpha").map(|(n, b)| (n, b.contains("Full alpha body"))),
+            Some(("alpha".into(), true))
+        );
+        assert!(cat.installed_skill_body("beta").is_none());
+    }
+
+    #[test]
+    fn skill_frontmatter_can_disable_model_invocation() {
+        let body = "---\nname: manual-only\ndescription: Manual only.\ndisable-model-invocation: true\n---\n# Body";
+        let cat = catalog(vec![skill_with_desc(3, "manual-only", "Manual only.", Some(body))], vec![3]);
+        assert!(cat.skill_instruction().is_empty());
+        assert!(cat.auto_skill_names().is_empty());
+        assert!(cat.installed_skill_body("manual-only").is_some());
     }
 
     #[test]
     fn skill_instruction_caps_total_size() {
         let cat = catalog(
-            vec![skill(1, "Big", Some(&"x".repeat(100_000)))],
+            vec![skill_with_desc(1, "Big", &"x".repeat(100_000), Some("body"))],
             vec![1],
         );
-        assert!(cat.skill_instruction().chars().count() <= 64_500);
+        assert!(cat.skill_instruction().chars().count() <= 17_000);
     }
 
     #[test]

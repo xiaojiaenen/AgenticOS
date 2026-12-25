@@ -24,7 +24,7 @@ use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
 use crate::mcp::McpRegistry;
 use crate::policy::OnlineToolPolicy;
-use crate::tools::{cloud_tools, local_tools};
+use crate::tools::{cloud_tools, local_tools, skill_tools};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -86,6 +86,8 @@ pub struct AgenticosRuntime {
     control: Arc<ControlPlane>,
     approvals: Arc<ApprovalBridge>,
     mcp: Arc<McpRegistry>,
+    /// Live catalog snapshot backing the on-demand `load_skill` tool.
+    skills: Arc<std::sync::RwLock<CatalogResponse>>,
     runner: Option<Arc<Runner>>,
     events: mpsc::UnboundedSender<CoreEvent>,
 }
@@ -98,7 +100,8 @@ impl AgenticosRuntime {
         let approvals = ApprovalBridge::new(events.clone());
         let mcp = Arc::new(McpRegistry::new());
         let base_instruction = config.instruction.clone();
-        Self { config, base_instruction, control, approvals, mcp, runner: None, events }
+        let skills = Arc::new(std::sync::RwLock::new(CatalogResponse::empty()));
+        Self { config, base_instruction, control, approvals, mcp, skills, runner: None, events }
     }
 
     pub fn control(&self) -> &Arc<ControlPlane> {
@@ -142,14 +145,18 @@ impl AgenticosRuntime {
         Ok(auth)
     }
 
-    /// Apply a freshly fetched catalog: reconcile local MCP servers and inject
-    /// installed Skill instructions into the agent. Rebuilds the runner only if
-    /// the effective instruction or MCP toolset actually changed.
+    /// Apply a freshly fetched catalog: reconcile local MCP servers, publish the
+    /// installed Skill bodies to `load_skill`, and inject Level-1 Skill metadata
+    /// into the agent instruction. Rebuilds the runner only if the effective
+    /// instruction or MCP toolset actually changed.
     pub async fn apply_catalog(&mut self, catalog: &CatalogResponse) -> Result<bool, RuntimeError> {
         let mcp_changed = self.mcp.sync_from_catalog(catalog).await.unwrap_or_else(|err| {
             tracing::warn!(%err, "mcp catalog sync failed");
             false
         });
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = catalog.clone();
+        }
         let instruction = format!("{}{}", self.base_instruction, catalog.skill_instruction());
         let instruction_changed = self.config.instruction != instruction;
         if instruction_changed || mcp_changed {
@@ -213,6 +220,9 @@ impl AgenticosRuntime {
         );
         self.config.model.clear();
         self.config.instruction = self.base_instruction.clone();
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = CatalogResponse::empty();
+        }
         self.runner = None;
     }
 
@@ -253,6 +263,7 @@ impl AgenticosRuntime {
 
         let mut tools: Vec<Arc<dyn Tool>> = local_tools(self.config.workspace.clone());
         tools.extend(cloud_tools(self.control.clone()));
+        tools.extend(skill_tools(self.skills.clone()));
 
         let mut builder = LlmAgentBuilder::new("agenticos")
             .model(model)

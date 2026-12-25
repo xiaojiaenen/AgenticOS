@@ -128,6 +128,23 @@ pub enum Dialog {
     RenameThread { index: usize },
 }
 
+/// `/` suggestions list only installed Skills (the install catalog lives in
+/// 「插件与技能」, not in the composer). Auto-invocation is handled by the
+/// agent via Level-1 metadata + `load_skill`; `/slug` is explicit manual use.
+pub(crate) fn skill_suggestions(catalog: &CatalogResponse, query: &str) -> Vec<PrefixSuggestion> {
+    catalog
+        .skills
+        .iter()
+        .filter(|s| catalog.installed_skills.contains(&s.id) && s.instruction.is_some())
+        .filter(|s| s.slug.to_lowercase().contains(query) || s.name.to_lowercase().contains(query))
+        .map(|s| PrefixSuggestion {
+            label: s.name.clone(),
+            insert: format!("/{}", s.slug),
+            hint: "已装技能".into(),
+        })
+        .collect()
+}
+
 impl Workbench {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.new(|cx| {
@@ -852,17 +869,7 @@ impl Workbench {
             }
             '/' => {
                 if let Some(catalog) = self.catalog.as_ref() {
-                    for skill in &catalog.skills {
-                        if skill.slug.to_lowercase().contains(&query)
-                            || skill.name.to_lowercase().contains(&query)
-                        {
-                            items.push(PrefixSuggestion {
-                                label: skill.name.clone(),
-                                insert: format!("/{}", skill.slug),
-                                hint: "技能".into(),
-                            });
-                        }
-                    }
+                    items.extend(skill_suggestions(catalog, &query));
                 }
             }
             '!' => {
@@ -1617,5 +1624,42 @@ impl Drop for Workbench {
         if let Some(flag) = &self.web_login_cancel {
             flag.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod skill_suggestions_tests {
+    use super::skill_suggestions;
+    use agenticos_core::{CatalogResponse, CatalogSkill};
+
+    fn catalog() -> CatalogResponse {
+        let make = |id: i64, slug: &str, name: &str, instruction: Option<&str>| CatalogSkill {
+            id,
+            slug: slug.into(),
+            name: name.into(),
+            description: "desc".into(),
+            version: 1,
+            runtime: "local".into(),
+            permission: "desktop:skill_install".into(),
+            instruction: instruction.map(Into::into),
+        };
+        CatalogResponse {
+            skills: vec![
+                make(1, "pdf-processing", "PDF 处理", Some("# SKILL.md")),
+                make(2, "not-installed", "未安装技能", Some("# SKILL.md")),
+                make(3, "no-body", "缺少正文", None),
+            ],
+            installed_skills: vec![1, 3],
+            ..CatalogResponse::empty()
+        }
+    }
+
+    #[test]
+    fn slash_menu_excludes_uninstalled_skills() {
+        let items = skill_suggestions(&catalog(), "");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insert, "/pdf-processing");
+        assert_eq!(items[0].hint, "已装技能");
+        assert!(skill_suggestions(&catalog(), "not-installed").is_empty());
     }
 }
