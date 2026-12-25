@@ -220,7 +220,8 @@ impl CatalogResponse {
                 "\n\nAvailable installed skills (Agent Skills progressive disclosure). \
                  This is metadata only: when the user's request matches a description below, \
                  call `load_skill` with that skill name to read its SKILL.md and follow it. \
-                 Do not load unrelated skills.\n{}\n",
+                 If the user explicitly writes /<skill> in their message, call `load_skill` \
+                 for that skill first. Do not load unrelated skills.\n{}\n",
                 lines.join("\n")
             )
         }

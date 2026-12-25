@@ -10,18 +10,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use adk_agent::LlmAgentBuilder;
-use adk_core::{Content, Event, RunConfig, SessionId, Tool, UserId};
+use adk_core::{Content, Event, Part, RunConfig, SessionId, Tool, UserId};
 use adk_model::OpenAIClient;
 use adk_runner::Runner;
 use adk_session::{CreateRequest, GetRequest, InMemorySessionService};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::approval::{ApprovalBridge, ApprovalDecision};
 use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
+use crate::guard::RunGuard;
 use crate::mcp::McpRegistry;
 use crate::policy::OnlineToolPolicy;
 use crate::tools::{cloud_tools, local_tools, skill_tools};
@@ -34,6 +35,10 @@ pub struct RuntimeConfig {
     pub api_key: String,
     pub workspace: PathBuf,
     pub instruction: String,
+    /// Maximum tool calls per run (0 disables the step cap).
+    pub max_steps: usize,
+    /// Wall-clock timeout per run in seconds (0 disables the timeout).
+    pub max_run_seconds: u64,
 }
 
 /// One prior conversation turn restored from the local SQLite history.
@@ -60,6 +65,8 @@ impl RuntimeConfig {
                 Every tool call is authorized online by the AgenticOS server; if a call is denied, \
                 explain the missing permission and do not try to bypass it."
                 .into(),
+            max_steps: crate::guard::DEFAULT_MAX_STEPS,
+            max_run_seconds: crate::guard::DEFAULT_MAX_RUN_SECONDS,
         }
     }
 }
@@ -376,6 +383,36 @@ impl AgenticosRuntime {
         prompt: String,
         out: mpsc::UnboundedSender<CoreEvent>,
     ) -> Result<(), RuntimeError> {
+        // Keep the unused sender alive for the whole run: a dropped watch sender
+        // is interpreted as cancellation by the event loop.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.submit_inner(user_id, session_id, prompt, out, cancel_rx, Some(cancel_tx))
+            .await
+    }
+
+    /// Same as [`Self::submit`], but the caller retains a watch sender to
+    /// abort the run immediately (user stop / logout) instead of waiting for
+    /// the next event or the run timeout.
+    pub async fn submit_with_cancel(
+        &self,
+        user_id: String,
+        session_id: String,
+        prompt: String,
+        out: mpsc::UnboundedSender<CoreEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), RuntimeError> {
+        self.submit_inner(user_id, session_id, prompt, out, cancel, None).await
+    }
+
+    async fn submit_inner(
+        &self,
+        user_id: String,
+        session_id: String,
+        prompt: String,
+        out: mpsc::UnboundedSender<CoreEvent>,
+        mut cancel: watch::Receiver<bool>,
+        keepalive: Option<watch::Sender<bool>>,
+    ) -> Result<(), RuntimeError> {
         let runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?.clone();
         let _ = out.send(CoreEvent::UserMessage { text: prompt.clone() });
 
@@ -391,33 +428,85 @@ impl AgenticosRuntime {
             Err(e) => return Err(RuntimeError::Identity(e.to_string())),
         };
 
+        let max_steps = self.config.max_steps;
+        let max_run_seconds = self.config.max_run_seconds;
         tokio::spawn(async move {
+            let _keepalive = keepalive;
             match runner.run_with_config(
                 uid,
                 sid,
                 user_content(&prompt),
                 None,
             ).await {
-                Ok(mut stream) => {
-                    let mut projection = ProjectionState::default();
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok(event) => {
-                                for core in from_adk_event_stateful(&event, &mut projection) {
-                                    if out.send(core).is_err() {
-                                        return;
+                Ok(stream) => {
+                    let guard = RunGuard::new(max_steps, max_run_seconds);
+                    let deadline = guard.deadline();
+                    let timeout_message = guard.timeout_message();
+                    let run_out = out.clone();
+                    let run = async move {
+                        let mut guard = guard;
+                        let mut projection = ProjectionState::default();
+                        let mut stream = stream;
+                        loop {
+                            let item = tokio::select! {
+                                biased;
+                                changed = cancel.changed() => {
+                                    if changed.is_err() || *cancel.borrow() {
+                                        return Ok(());
+                                    }
+                                    continue;
+                                }
+                                _ = tokio::time::sleep_until(deadline.into()), if max_run_seconds > 0 => {
+                                    return Err(timeout_message);
+                                }
+                                item = stream.next() => match item {
+                                    Some(item) => item,
+                                    None => return Ok(()),
+                                },
+                            };
+                            match item {
+                                Ok(event) => {
+                                    let calls = event
+                                        .llm_response
+                                        .content
+                                        .as_ref()
+                                        .map(|c| {
+                                            c.parts
+                                                .iter()
+                                                .filter(|p| matches!(p, Part::FunctionCall { .. }))
+                                                .count()
+                                        })
+                                        .unwrap_or(0);
+                                    if calls > 0 {
+                                        if let Some(message) = guard.note_steps(calls) {
+                                            return Err(message);
+                                        }
+                                    }
+                                    for core in from_adk_event_stateful(&event, &mut projection) {
+                                        if run_out.send(core).is_err() {
+                                            return Ok(());
+                                        }
                                     }
                                 }
-                            }
-                            Err(err) => {
-                                let _ = out.send(CoreEvent::Error { message: err.to_string() });
-                                break;
+                                Err(err) => {
+                                    return Err(format!("运行失败：{err}"));
+                                }
                             }
                         }
+                    };
+                    let outcome = run.await;
+                    let abort = match outcome {
+                        Ok(()) => None,
+                        Err(message) => Some(message),
+                    };
+                    if let Some(message) = abort {
+                        let _ = out.send(CoreEvent::Error { message });
+                        let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
                     }
                 }
                 Err(err) => {
                     let _ = out.send(CoreEvent::Error { message: err.to_string() });
+                    let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
                 }
             }
         });
@@ -473,5 +562,79 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].llm_response.content.as_ref().unwrap().role, "user");
         assert_eq!(events[1].llm_response.content.as_ref().unwrap().role, "model");
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_run_without_waiting_for_model() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // A hanging model endpoint: without cancellation the run would sit here.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cfg = RuntimeConfig::local(format!("http://{addr}"), std::env::temp_dir());
+        cfg.model = "hanging-model".into();
+        cfg.max_run_seconds = 0; // disable wall-clock timeout; cancel must do the job
+        let mut rt = AgenticosRuntime::new(cfg, tx.clone());
+        rt.build_runner().unwrap();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        rt.submit_with_cancel("u1".into(), "s1".into(), "hello".into(), tx.clone(), cancel_rx)
+            .await
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(CoreEvent::UserMessage { .. })));
+        cancel_tx.send(true).unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(matches!(next, Ok(None) | Err(_)), "cancelled run must not emit further events");
+    }
+
+    #[tokio::test]
+    async fn run_timeout_emits_error_and_interrupted_completion() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut cfg = RuntimeConfig::local(format!("http://{addr}"), std::env::temp_dir());
+        cfg.model = "hanging-model".into();
+        cfg.max_run_seconds = 1;
+        let mut rt = AgenticosRuntime::new(cfg, tx.clone());
+        rt.build_runner().unwrap();
+
+        rt.submit("u1".into(), "s1".into(), "hello".into(), tx.clone())
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let collect = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while let Some(event) = rx.recv().await {
+                let done = matches!(&event, CoreEvent::TurnCompleted { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(collect.is_ok(), "run timeout must close the turn");
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::Error { message } if message.contains("超过 1 秒"))));
+        assert!(matches!(events.last(), Some(CoreEvent::TurnCompleted { interrupted: true })));
     }
 }

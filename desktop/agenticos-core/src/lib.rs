@@ -10,6 +10,7 @@
 pub mod approval;
 pub mod control;
 pub mod events;
+pub mod guard;
 pub mod mcp;
 pub mod policy;
 pub mod runtime;

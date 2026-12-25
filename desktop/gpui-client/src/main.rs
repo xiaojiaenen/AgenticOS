@@ -104,6 +104,8 @@ pub struct Workbench {
     pub(crate) catalog: Option<CatalogResponse>,
     pub(crate) dialog: Option<Dialog>,
     runtime: Option<Arc<tokio::sync::Mutex<AgenticosRuntime>>>,
+    /// Cancellation signal for the currently running local agent loop.
+    run_cancel: Option<tokio::sync::watch::Sender<bool>>,
     approval_tx: mpsc::UnboundedSender<CoreEvent>,
     user_id: Option<String>,
     pub(crate) user_name: String,
@@ -246,6 +248,7 @@ impl Workbench {
             catalog: None,
             dialog: None,
             runtime: None,
+            run_cancel: None,
             approval_tx,
             user_id: None,
             user_name: String::new(),
@@ -592,6 +595,7 @@ impl Workbench {
 
     pub(crate) fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_web_login();
+        self.cancel_active_run();
         if let Some(runtime) = self.runtime.take() {
             tokio_rt().spawn(async move {
                 runtime.lock().await.logout();
@@ -1286,6 +1290,13 @@ impl Workbench {
         prompt: String,
         cx: &mut Context<Self>,
     ) {
+        // Cancel any stale run before starting a new one (e.g. queued follow-up
+        // after a previous stop) and wire a fresh cancellation channel.
+        if let Some(cancel) = self.run_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.run_cancel = Some(cancel_tx);
         let (tx, rx) = mpsc::unbounded_channel();
         let tid = thread_id.clone();
         let uid = self.user_id.clone().unwrap_or_else(|| "desktop-user".into());
@@ -1295,7 +1306,7 @@ impl Workbench {
             if let Err(err) = guard.restore_history(uid.clone(), tid.clone(), history).await {
                 tracing::warn!(%err, "restore history failed");
             }
-            if let Err(err) = guard.submit(uid, tid, prompt, tx).await {
+            if let Err(err) = guard.submit_with_cancel(uid, tid, prompt, tx, cancel_rx).await {
                 tracing::warn!(%err, "submit failed");
             }
         });
@@ -1359,11 +1370,26 @@ impl Workbench {
             }
             CoreEvent::Error { message } => {
                 self.state.push_item(index, thread_id, ItemKind::Error(message));
-                self.state.fail_turn(index, thread_id);
+                let dropped = self.state.fail_turn(index, thread_id);
+                if dropped > 0 {
+                    self.schedule_notice(
+                        &format!("运行出错，已取消排队 {dropped} 条消息"), cx,
+                    );
+                }
             }
             CoreEvent::TurnCompleted { interrupted } => {
-                self.state.complete_turn(index, thread_id);
-                if !interrupted {
+                self.run_cancel.take();
+                if interrupted {
+                    // Guardrail abort or user stop: never claim "本轮完成", and
+                    // discard any queued prompts that can no longer be drained.
+                    let dropped = self.state.fail_turn(index, thread_id);
+                    if dropped > 0 {
+                        self.schedule_notice(
+                            &format!("运行已中断，已取消排队 {dropped} 条消息"), cx,
+                        );
+                    }
+                } else {
+                    self.state.complete_turn(index, thread_id);
                     if let Some(next) = self.state.take_queued_prompt(index, thread_id) {
                         if let Some(runtime) = self.runtime.clone() {
                             if self.state.resume_queued_turn(index, thread_id, &next) {
@@ -1382,7 +1408,14 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn cancel_active_run(&mut self) {
+        if let Some(cancel) = self.run_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+
     pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_active_run();
         if let Some(index) = self.state.active {
             let id = self.state.threads[index].id.clone();
             self.state.stop(index, &id);

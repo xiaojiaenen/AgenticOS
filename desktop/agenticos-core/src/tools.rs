@@ -24,6 +24,23 @@ pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf> {
 
 const MAX_SCAN_FILES: usize = 4000;
 const MAX_DEPTH: usize = 12;
+/// Mirror the backend harness's `MAX_TOOL_OUTPUT_CHARS` so a single tool result
+/// (large file, noisy shell command, massive grep hit) cannot blow the context.
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
+const MAX_LIST_ENTRIES: usize = 500;
+const MAX_GREP_LINE_CHARS: usize = 2_000;
+const MAX_SKILL_BODY_CHARS: usize = 32_000;
+
+/// UTF-8-safe char-boundary truncation with an explicit marker.
+pub fn truncate_output_str(text: &str, limit: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= limit {
+        return (text.to_string(), false);
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push_str(&format!("\n... [输出已截断，原始 {total} 字符]"));
+    (out, true)
+}
 
 fn is_skipped_dir(name: &str) -> bool {
     matches!(
@@ -118,7 +135,8 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                 let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
                     AdkError::tool(format!("read_file failed: {e}"))
                 })?;
-                Ok(json!({ "path": path.to_string_lossy(), "content": content }))
+                let (content, truncated) = truncate_output_str(&content, MAX_TOOL_OUTPUT_CHARS);
+                Ok(json!({ "path": path.to_string_lossy(), "content": content, "truncated": truncated }))
             }
         },
     )
@@ -146,8 +164,12 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                         "file"
                     };
                     entries.push(json!({ "name": name, "kind": kind }));
+                    if entries.len() >= MAX_LIST_ENTRIES {
+                        break;
+                    }
                 }
-                Ok(json!({ "path": dir.to_string_lossy(), "entries": entries }))
+                let truncated = entries.len() >= MAX_LIST_ENTRIES;
+                Ok(json!({ "path": dir.to_string_lossy(), "entries": entries, "truncated": truncated }))
             }
         },
     )
@@ -200,10 +222,17 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                 .await
                 .map_err(|_| AdkError::tool("command timed out after 30s"))?
                 .map_err(|e| AdkError::tool(format!("run_command failed: {e}")))?;
+                let (stdout, out_truncated) = truncate_output_str(
+                    &String::from_utf8_lossy(&output.stdout), MAX_TOOL_OUTPUT_CHARS,
+                );
+                let (stderr, err_truncated) = truncate_output_str(
+                    &String::from_utf8_lossy(&output.stderr), MAX_TOOL_OUTPUT_CHARS,
+                );
                 Ok(json!({
                     "exit_code": output.status.code(),
-                    "stdout": String::from_utf8_lossy(&output.stdout).to_string(),
-                    "stderr": String::from_utf8_lossy(&output.stderr).to_string(),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": out_truncated || err_truncated,
                 }))
             }
         },
@@ -276,6 +305,7 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                     };
                     let mut matches = Vec::new();
                     let mut truncated = false;
+                    let mut total_chars = 0usize;
                     for path in files {
                         let rel_path = rel_string(&ws, &path);
                         if let Some(g) = &glob_re {
@@ -300,12 +330,18 @@ pub fn local_tools(workspace: PathBuf) -> Vec<Arc<dyn Tool>> {
                         let text = String::from_utf8_lossy(&bytes);
                         for (idx, line) in text.lines().enumerate() {
                             if re.is_match(line) {
+                                let (line, line_truncated) =
+                                    truncate_output_str(line, MAX_GREP_LINE_CHARS);
+                                total_chars += line.chars().count();
                                 matches.push(json!({
                                     "path": rel_path,
                                     "line": idx + 1,
                                     "text": line,
+                                    "line_truncated": line_truncated,
                                 }));
-                                if matches.len() >= limit {
+                                if matches.len() >= limit
+                                    || total_chars >= MAX_TOOL_OUTPUT_CHARS
+                                {
                                     truncated = true;
                                     break;
                                 }
@@ -427,10 +463,11 @@ pub fn skill_tools(catalog: Arc<RwLock<CatalogResponse>>) -> Vec<Arc<dyn Tool>> 
                     .to_string();
                 let guard = catalog.read().unwrap_or_else(|e| e.into_inner());
                 match guard.installed_skill_body(&name) {
-                    Some((skill_name, body)) => Ok(json!({
-                        "skill": skill_name,
-                        "instruction": body,
-                    })),
+                    Some((skill_name, body)) => {
+                        let (body, truncated) =
+                            truncate_output_str(&body, MAX_SKILL_BODY_CHARS);
+                        Ok(json!({ "skill": skill_name, "instruction": body, "truncated": truncated }))
+                    }
                     None => {
                         let available = guard.auto_skill_names();
                         Err(AdkError::tool(if available.is_empty() {
@@ -542,6 +579,19 @@ mod tests {
     }
 
     #[test]
+    fn truncate_output_str_is_utf8_safe_and_marks_truncation() {
+        let text = "中文".repeat(20);
+        let (out, truncated) = truncate_output_str(&text, 7);
+        assert!(truncated);
+        assert_eq!(out.chars().take(7).collect::<String>(), "中文中文中文中");
+        assert!(out.contains("输出已截断"));
+        assert!(out.is_char_boundary(out.len()));
+        let (same, unchanged) = truncate_output_str("中文", 10);
+        assert!(!unchanged);
+        assert_eq!(same, "中文");
+    }
+
+    #[test]
     fn glob_regex_supports_star_star_and_question() {
         let re = glob_regex("src/**/*.rs").unwrap();
         assert!(re.is_match("src/main.rs"));
@@ -577,6 +627,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grepped["matches"].as_array().unwrap().len(), 2);
+
+        // read_file caps oversized output with an explicit truncation marker.
+        std::fs::write(ws.join("big.txt"), "中文".repeat(MAX_TOOL_OUTPUT_CHARS)).unwrap();
+        let read = by_name("read_file")
+            .execute(ctx.clone(), json!({ "path": "big.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(read["truncated"], true);
+        assert!(read["content"].as_str().unwrap().contains("输出已截断"));
 
         let edited = by_name("edit_file")
             .execute(

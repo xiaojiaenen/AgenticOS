@@ -731,11 +731,18 @@ impl AppState {
         if thread.approval().is_some_and(|a| a.state == ApprovalState::Saving) {
             return false;
         }
+        let dropped = thread.queued.len();
+        thread.queued.clear();
         thread.stopped = true;
         thread.status = ThreadStatus::Done;
         if let Some(turn) = thread.current_turn_mut() {
             turn.status = ThreadStatus::Done;
-            turn.push(status_id, ItemKind::Status("已停止。未完成的步骤没有写入文件。".into()));
+            let status = if dropped > 0 {
+                format!("已停止。未完成的步骤没有写入文件，已取消排队 {dropped} 条消息。")
+            } else {
+                "已停止。未完成的步骤没有写入文件。".into()
+            };
+            turn.push(status_id, ItemKind::Status(status));
         }
         true
     }
@@ -944,17 +951,21 @@ impl AppState {
         true
     }
 
-    /// Close the current turn after a runtime error without adding a status item.
-    pub fn fail_turn(&mut self, index: usize, thread_id: &str) -> bool {
-        let Some(thread) = self.threads.get_mut(index) else { return false };
+    /// Close the current turn after a runtime error and discard queued prompts:
+    /// no `TurnCompleted` will arrive to drain them, so leaving them would hide
+    /// stuck messages forever.
+    pub fn fail_turn(&mut self, index: usize, thread_id: &str) -> usize {
+        let Some(thread) = self.threads.get_mut(index) else { return 0 };
         if thread.id != thread_id {
-            return false;
+            return 0;
         }
+        let dropped = thread.queued.len();
+        thread.queued.clear();
         thread.status = ThreadStatus::Done;
         if let Some(turn) = thread.current_turn_mut() {
             turn.status = ThreadStatus::Done;
         }
-        true
+        dropped
     }
 
     /// Fork a new thread from any historical assistant item, keeping the full
@@ -1235,5 +1246,27 @@ mod tests {
         let raw = r#"{"format":"Word","name":"a.docx","body":"hello","revision":1,"persisted":true}"#;
         let d: Deliverable = serde_json::from_str(raw).unwrap();
         assert_eq!(d.path, None);
+    }
+
+    #[test]
+    fn stop_and_fail_discard_queued_prompts() {
+        let mut state = AppState::default();
+        let index = state.new_thread("任务".into()).unwrap();
+        let id = state.threads[index].id.clone();
+        assert!(state.queue_prompt(index, &id, "排队 1"));
+        assert!(state.queue_prompt(index, &id, "排队 2"));
+        assert!(state.stop(index, &id));
+        assert!(state.threads[index].queued.is_empty());
+        assert!(state.threads[index].current_turn().unwrap().items.iter().any(
+            |i| matches!(&i.kind, ItemKind::Status(s) if s.contains("已取消排队 2 条"))
+        ));
+        assert!(state.take_queued_prompt(index, &id).is_none());
+
+        let idx2 = state.new_thread("第二个任务".into()).unwrap();
+        let id2 = state.threads[idx2].id.clone();
+        assert!(state.queue_prompt(idx2, &id2, "排队 3"));
+        assert_eq!(state.fail_turn(idx2, &id2), 1);
+        assert!(state.threads[idx2].queued.is_empty());
+        assert_eq!(state.threads[idx2].status, ThreadStatus::Done);
     }
 }
