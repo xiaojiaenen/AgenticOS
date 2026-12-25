@@ -1,5 +1,5 @@
 //! Inline approvals, the review panel, Recents/library, plugins catalog, and dialogs.
-use agenticos_core::SandboxMode;
+use agenticos_core::{SandboxMode, list_transcripts};
 use crate::{
     ACCENT, BORDER, BORDER_STRONG, DANGER, Dialog, HOVER, INK, MUTED, PANEL, SIDE, SOFT_BG, SUCCESS,
     TEXT2, WARNING, Workbench,
@@ -1921,6 +1921,16 @@ impl Workbench {
                 "本地沙箱 · 云端权限权威".into(),
                 "ADK-Rust 本地运行时 + 纯本地沙箱（路径/命令/输出/超时护栏），不调用云端沙箱；每次工具调用仍经服务端在线鉴权与审计。".into(),
             ))
+            .child({
+                let runs = list_transcripts(&self.workspace_root());
+                let errors: usize = runs.iter().map(|r| r.errors).sum();
+                let events: usize = runs.iter().map(|r| r.events).sum();
+                info_card(
+                    IconName::Info,
+                    format!("本地运行轨迹：{} 次 / {} 条事件", runs.len(), events),
+                    format!("错误 {} 条；JSONL 落盘于工作区 .agenticos/transcripts，可离线回放与评测，单文件上限 8 MiB。", errors),
+                )
+            })
             .child(
                 div()
                     .pt_1()

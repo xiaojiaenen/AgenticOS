@@ -53,7 +53,8 @@ cargo test --offline && cargo build --offline
 - **本地工具**：`read_file` / `list_dir` / `glob_files` / `grep_files` / `write_file` / `edit_file` / `run_command`，全部经本地沙箱 + 在线鉴权 + 人工审批策略；工具输出按 UTF-8 字符边界截断，避免大文件/长命令撑爆上下文。
 - **规划与长任务交接**：`update_plan` / `get_plan` 维护当前会话工作步骤并实时渲染计划卡；`update_progress` 与 Stop 钩子把计划和进度写入 `.agenticos/handoff/`（`task-ledger.json`、`PROGRESS.md`），新会话恢复时注入交接摘要，避免跨上下文窗口重复或提前宣布完成。
 - **本地生命周期 Hooks**：`<workspace>/.agenticos/hooks.json` 配置 `pre_tool_use` / `post_tool_use` / `stop` 钩子，命令同样在桌面本地沙箱内执行；前置钩子非零退出即拒绝工具调用（fail-closed），事后钩子仅观测并上报 `HookEvent`。
-- **上下文压缩**：超长会话在提交前通过 ADK 3.0 `rewrite_history` 确定性压缩——保留最近 16 条事件，旧工具结果替换为墓碑并保留 FunctionCall/FunctionResponse 配对，早期对话折叠成摘要，发 `ContextCompacted` 事件提示节省量。
+- **上下文压缩**：超长会话在提交前与运行中每轮模型文本结束后，通过 ADK 3.0 `rewrite_history` 确定性压缩——保留最近 16 条事件，旧工具结果替换为墓碑并保留 FunctionCall/FunctionResponse 配对，早期对话折叠成摘要，发 `ContextCompacted` 事件提示节省量。
+- **本地运行轨迹**：每次运行把全部事件以 JSONL 追加到工作区 `.agenticos/transcripts/<session>/<run>.jsonl`（单文件上限 8 MiB，含时间戳、序号、事件），不上传云端；设置页展示运行次数/事件数/错误数，作为离线回放、审计与 Agent 级评测的基础。启动瞬态错误自动重试一次（仅在开始流式输出前，不会重复工具调用）。
 - **本地子代理与验证闭环**：`delegate_task` 派生独立上下文、受限工具集与 8 步/60 秒预算的本地子代理，继承在线鉴权与本地沙箱；`run_checks` 按项目清单自动检测并运行 `cargo test` / `npm run lint` / `npm test` / `pytest` / `make test`，失败输出带回修复提示供模型迭代。
 - **运行护栏**：对齐后端 harness 的 `AGENT_MAX_STEPS`（默认 30 步）与 `WORKFLOW_RUN_TIMEOUT_SECONDS`（默认 300 秒）；超限时发错误事件并以 `interrupted` 结束 Turn。用户点停止或登出时通过 watch 取消信号立即中止本地运行，不再空等模型响应；停止/出错会清除排队消息，避免状态机滞留。
 - **主模型同步**：从 `/api/v1/desktop/model` 同步服务端当前生效主模型，客户端不硬编码模型名，点击模型 chip 提示由服务端统一配置。

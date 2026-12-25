@@ -90,6 +90,49 @@ fn prose_text(event: &Event) -> String {
     text
 }
 
+/// True when an event completes a model turn with prose and no pending tool calls.
+/// Compaction inside a call/response sequence would break ADK's pairing rules.
+pub fn is_turn_boundary(event: &Event) -> bool {
+    let Some(content) = event.llm_response.content.as_ref() else {
+        return false;
+    };
+    if content.role != "model" {
+        return false;
+    }
+    let mut has_text = false;
+    for part in &content.parts {
+        match part {
+            Part::Text { .. } => has_text = true,
+            Part::FunctionCall { .. } => return false,
+            _ => {}
+        }
+    }
+    has_text
+}
+
+/// Compact only after a completed turn whose history exceeds the threshold.
+/// Called from the live run loop so long sessions shrink during a run, not just
+/// when the next user message arrives.
+pub async fn maybe_compact_after_turn<S: SessionService + ?Sized>(
+    sessions: &Arc<S>,
+    identity: &AdkIdentity,
+    event: &Event,
+    threshold_chars: usize,
+    keep_recent_events: usize,
+) -> Option<CompactionStats> {
+    if !is_turn_boundary(event) {
+        return None;
+    }
+    let history = sessions.history(identity).await.ok()?;
+    if estimated_chars(&history.events) <= threshold_chars {
+        return None;
+    }
+    compact_session(sessions, identity, threshold_chars, keep_recent_events)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Compact a session in place. Returns `Ok(None)` when below threshold.
 pub async fn compact_session<S: SessionService + ?Sized>(
     sessions: &Arc<S>,
@@ -252,5 +295,48 @@ mod tests {
             panic!("expected response part");
         };
         assert_eq!(function_response.response["compacted"], true);
+    }
+
+    #[test]
+    fn turn_boundary_ignores_tool_calls_and_user_text() {
+        assert!(!is_turn_boundary(&text_event("u1", "user", "hello")));
+        let mut call = Event::new("inv");
+        call.llm_response.content = Some(Content {
+            role: "model".into(),
+            parts: vec![
+                Part::Text { text: "thinking".into() },
+                Part::FunctionCall {
+                    id: Some("c1".into()),
+                    name: "read_file".into(),
+                    args: json!({ "path": "a.txt" }),
+                    thought_signature: None,
+                },
+            ],
+        });
+        assert!(!is_turn_boundary(&call));
+        assert!(is_turn_boundary(&text_event("m1", "model", "done")));
+    }
+
+    #[tokio::test]
+    async fn live_compaction_triggers_only_after_turn_boundary() {
+        let sessions = Arc::new(InMemorySessionService::new());
+        let id = identity("s-live");
+        sessions
+            .create(CreateRequest {
+                app_name: "agenticos".into(),
+                user_id: "u1".into(),
+                session_id: Some("s-live".into()),
+                state: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        for i in 0..12 {
+            sessions.append_event("s-live", text_event(&format!("e{i}"), "user", &"长文本 ".repeat(200))).await.unwrap();
+        }
+        assert!(maybe_compact_after_turn(&sessions, &id, &text_event("u", "user", "x"), 1_000, 4).await.is_none());
+        let stats = maybe_compact_after_turn(&sessions, &id, &text_event("m", "model", "完成"), 1_000, 4)
+            .await
+            .expect("compaction must trigger on model turn boundary");
+        assert!(stats.saved_chars > 0);
     }
 }

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{Content, Event, Part, RunConfig, SessionId, Tool, UserId};
@@ -21,7 +22,10 @@ use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::approval::{ApprovalBridge, ApprovalDecision};
-use crate::context::{DEFAULT_COMPACTION_THRESHOLD_CHARS, DEFAULT_KEEP_RECENT_EVENTS, compact_session};
+use crate::context::{
+    DEFAULT_COMPACTION_THRESHOLD_CHARS, DEFAULT_KEEP_RECENT_EVENTS, compact_session,
+    maybe_compact_after_turn,
+};
 use crate::control::{AuthResponse, CatalogResponse, ControlPlane};
 use crate::events::{CoreEvent, ProjectionState, from_adk_event_stateful, user_content};
 use crate::guard::RunGuard;
@@ -34,6 +38,15 @@ use crate::sandbox::{LocalSandbox, SandboxMode};
 use crate::subagent::{SubAgentContext, subagent_tools};
 use crate::tools::{cloud_tools, local_tools, skill_tools};
 use crate::verify::verify_tools;
+
+/// One short retry for transient model/connection errors at run startup.
+/// Retrying here (before any event is streamed) cannot duplicate tool calls.
+const MAX_STARTUP_ATTEMPTS: usize = 2;
+const STARTUP_RETRY_DELAY_MS: u64 = 300;
+
+fn should_retry_startup(attempt: usize) -> bool {
+    attempt < MAX_STARTUP_ATTEMPTS
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -515,7 +528,13 @@ impl AgenticosRuntime {
         keepalive: Option<watch::Sender<bool>>,
     ) -> Result<(), RuntimeError> {
         let runner = self.runner.as_ref().ok_or(RuntimeError::NotInitialized)?.clone();
-        let _ = out.send(CoreEvent::UserMessage { text: prompt.clone() });
+        let transcript = Arc::new(crate::transcript::TranscriptRecorder::new(
+            &self.config.workspace,
+            &session_id,
+        ));
+        let user_message = CoreEvent::UserMessage { text: prompt.clone() };
+        transcript.record(&user_message);
+        let _ = out.send(user_message);
 
         let sessions = runner.session_service();
         self.ensure_session(&sessions, &user_id, &session_id).await?;
@@ -550,105 +569,143 @@ impl AgenticosRuntime {
         let hooks = self.hooks.clone();
         let plans = self.plans.clone();
         let handoff = self.handoff.clone();
+        let run_sessions = sessions.clone();
+        let run_identity = identity.clone();
         tokio::spawn(async move {
             let _keepalive = keepalive;
-            match runner.run_with_config(
-                uid,
-                sid,
-                user_content(&prompt),
-                None,
-            ).await {
-                Ok(stream) => {
-                    let guard = RunGuard::new(max_steps, max_run_seconds);
-                    let deadline = guard.deadline();
-                    let timeout_message = guard.timeout_message();
-                                    let run_out = out.clone();
-                                    let run_hooks = hooks.clone();
-                                    let run = async move {
-                        let mut guard = guard;
-                        let mut projection = ProjectionState::default();
-                        let mut stream = stream;
-                        loop {
-                            let item = tokio::select! {
-                                biased;
-                                changed = cancel.changed() => {
-                                    if changed.is_err() || *cancel.borrow() {
-                                        return Ok(());
-                                    }
-                                    continue;
-                                }
-                                _ = tokio::time::sleep_until(deadline.into()), if max_run_seconds > 0 => {
-                                    return Err(timeout_message);
-                                }
-                                item = stream.next() => match item {
-                                    Some(item) => item,
-                                    None => return Ok(()),
-                                },
-                            };
-                            match item {
-                                Ok(event) => {
-                                    let calls = event
-                                        .llm_response
-                                        .content
-                                        .as_ref()
-                                        .map(|c| {
-                                            c.parts
-                                                .iter()
-                                                .filter(|p| matches!(p, Part::FunctionCall { .. }))
-                                                .count()
-                                        })
-                                        .unwrap_or(0);
-                                    if calls > 0 {
-                                        if let Some(message) = guard.note_steps(calls) {
-                                            return Err(message);
-                                        }
-                                    }
-                                    for core in from_adk_event_stateful(&event, &mut projection) {
-                                        if let CoreEvent::ToolResult { tool, ok, output, .. } = &core {
-                                            let hook_ctx = serde_json::json!({
-                                                "tool": tool, "ok": ok, "output": output,
-                                            });
-                                            let post_hooks = run_hooks.clone();
-                                            let tool_name = tool.clone();
-                                            tokio::spawn(async move {
-                                                let _ = post_hooks
-                                                    .run(HookPoint::PostToolUse, &tool_name, hook_ctx)
-                                                    .await;
-                                            });
-                                        }
-                                        if run_out.send(core).is_err() {
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    return Err(format!("运行失败：{err}"));
+            let mut attempt = 0usize;
+            let mut stream = loop {
+                match runner.run_with_config(
+                    uid.clone(),
+                    sid.clone(),
+                    user_content(&prompt),
+                    None,
+                ).await {
+                    Ok(stream) => break stream,
+                    Err(err) => {
+                        attempt += 1;
+                        if !should_retry_startup(attempt) || *cancel.borrow() || cancel.changed().await.is_err() {
+                            let _ = hooks
+                                .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": true }))
+                                .await;
+                            handoff.on_stop(&plans.snapshot()).await;
+                            let error = CoreEvent::Error { message: err.to_string() };
+                            let completed = CoreEvent::TurnCompleted { interrupted: true };
+                            transcript.record(&error);
+                            transcript.record(&completed);
+                            let _ = out.send(error);
+                            let _ = out.send(completed);
+                            return;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(STARTUP_RETRY_DELAY_MS)) => {}
+                            changed = cancel.changed() => {
+                                if changed.is_err() || *cancel.borrow() {
+                                    return;
                                 }
                             }
                         }
-                    };
-                    let outcome = run.await;
-                    let abort = match outcome {
-                        Ok(()) => None,
-                        Err(message) => Some(message),
-                    };
-                    let _ = hooks
-                        .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": abort.is_some() }))
-                        .await;
-                    handoff.on_stop(&plans.snapshot()).await;
-                    if let Some(message) = abort {
-                        let _ = out.send(CoreEvent::Error { message });
-                        let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
                     }
                 }
-                Err(err) => {
-                    let _ = hooks
-                        .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": true }))
-                        .await;
-                    handoff.on_stop(&plans.snapshot()).await;
-                    let _ = out.send(CoreEvent::Error { message: err.to_string() });
-                    let _ = out.send(CoreEvent::TurnCompleted { interrupted: true });
+            };
+            let guard = RunGuard::new(max_steps, max_run_seconds);
+            let deadline = guard.deadline();
+            let timeout_message = guard.timeout_message();
+            let run_out = out.clone();
+            let run_hooks = hooks.clone();
+            let run_transcript = transcript.clone();
+            let run = async move {
+                let mut guard = guard;
+                let mut projection = ProjectionState::default();
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        changed = cancel.changed() => {
+                            if changed.is_err() || *cancel.borrow() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(deadline.into()), if max_run_seconds > 0 => {
+                            return Err(timeout_message);
+                        }
+                        item = stream.next() => match item {
+                            Some(item) => item,
+                            None => return Ok(()),
+                        },
+                    };
+                    match item {
+                        Ok(event) => {
+                            let calls = event
+                                .llm_response
+                                .content
+                                .as_ref()
+                                .map(|c| {
+                                    c.parts
+                                        .iter()
+                                        .filter(|p| matches!(p, Part::FunctionCall { .. }))
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            if calls > 0 {
+                                if let Some(message) = guard.note_steps(calls) {
+                                    return Err(message);
+                                }
+                            }
+                            for core in from_adk_event_stateful(&event, &mut projection) {
+                                if let CoreEvent::ToolResult { tool, ok, output, .. } = &core {
+                                    let hook_ctx = serde_json::json!({
+                                        "tool": tool, "ok": ok, "output": output,
+                                    });
+                                    let post_hooks = run_hooks.clone();
+                                    let tool_name = tool.clone();
+                                    tokio::spawn(async move {
+                                        let _ = post_hooks
+                                            .run(HookPoint::PostToolUse, &tool_name, hook_ctx)
+                                            .await;
+                                    });
+                                }
+                                run_transcript.record(&core);
+                                if run_out.send(core).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            if let Some(stats) = maybe_compact_after_turn(
+                                &run_sessions,
+                                &run_identity,
+                                &event,
+                                DEFAULT_COMPACTION_THRESHOLD_CHARS,
+                                DEFAULT_KEEP_RECENT_EVENTS,
+                            ).await {
+                                let compacted = CoreEvent::ContextCompacted {
+                                    saved_chars: stats.saved_chars,
+                                    removed_events: stats.removed_events,
+                                };
+                                run_transcript.record(&compacted);
+                                let _ = run_out.send(compacted);
+                            }
+                        }
+                        Err(err) => {
+                            return Err(format!("运行失败：{err}"));
+                        }
+                    }
                 }
+            };
+            let abort = match run.await {
+                Ok(()) => None,
+                Err(message) => Some(message),
+            };
+            let _ = hooks
+                .run(HookPoint::Stop, "stop", serde_json::json!({ "interrupted": abort.is_some() }))
+                .await;
+            handoff.on_stop(&plans.snapshot()).await;
+            if let Some(message) = abort {
+                let error = CoreEvent::Error { message };
+                let completed = CoreEvent::TurnCompleted { interrupted: true };
+                transcript.record(&error);
+                transcript.record(&completed);
+                let _ = out.send(error);
+                let _ = out.send(completed);
             }
         });
         Ok(())
@@ -674,6 +731,12 @@ impl AgenticosRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_retry_is_bounded() {
+        assert!(should_retry_startup(1));
+        assert!(!should_retry_startup(MAX_STARTUP_ATTEMPTS));
+    }
 
     #[tokio::test]
     async fn restore_history_primes_session_once() {

@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod sandbox;
 pub mod subagent;
 pub mod tools;
+pub mod transcript;
 pub mod verify;
 
 pub use approval::{ApprovalBridge, ApprovalDecision};
@@ -34,4 +35,5 @@ pub use policy::OnlineToolPolicy;
 pub use runtime::{AgenticosRuntime, HistoryTurn, RuntimeConfig, RuntimeError};
 pub use sandbox::{LocalSandbox, SandboxDecision, SandboxExecResult, SandboxMode};
 pub use subagent::{SubAgentContext, delegate_task, subagent_tools};
+pub use transcript::{TranscriptEntry, TranscriptRecorder, TranscriptSummary, list_transcripts, read_transcript};
 pub use verify::{CheckResult, CheckSpec, VerifyReport, detect_checks, run_checks, verify_tools};
