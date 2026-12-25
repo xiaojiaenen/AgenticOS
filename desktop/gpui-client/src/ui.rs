@@ -205,7 +205,15 @@ fn mode_icon(mode: RunMode) -> IconName {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(text) = self.take_pending_skill_prefill() {
+            self.state.home();
+            self.plugins_page = false;
+            self.workbench_page = false;
+            self.local_workbench = None;
+            self.draft.update(cx, |s, cx| s.set_value(text, window, cx));
+            window.focus(&self.focus, cx);
+        }
         let mut root = div()
             .size_full()
             .relative()
@@ -771,7 +779,7 @@ impl Workbench {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .child(if self.state.query.trim().is_empty() {
-                        "还没有对话，从首页发起第一个任务"
+                        "没有未分组对话"
                     } else {
                         "没有匹配的对话"
                     }),
@@ -1450,6 +1458,7 @@ impl Workbench {
             );
         }
         header_right = header_right
+            .child(btn_ghost("forge-skill", "沉淀", Some(IconName::Zap), cx, |this, _, w, cx| this.open_skill_forge(w, cx)))
             .child(btn_ghost("open-local-checks", "验证", Some(IconName::ShieldCheck), cx, |this, _, _, cx| this.open_local_checks(cx)))
             .child(btn_ghost("open-transcripts", "轨迹", None, cx, |this, _, _, cx| this.open_transcripts(cx)));
         let review_on = self.state.review_open && thread.deliverable().is_some();
@@ -1582,6 +1591,33 @@ impl Workbench {
         } else {
             None
         };
+        let browser_banner = self.browser_help.as_ref().map(|(reason, url)| {
+            v()
+                .gap_1p5()
+                .px_3()
+                .py_2p5()
+                .rounded(px(10.))
+                .bg(rgb(0xfffbeb))
+                .border_1()
+                .border_color(rgb(0xf59e0b))
+                .child(
+                    h()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(INK)).child("浏览器需要你接管"))
+                        .child(btn_ghost("browser-close", "关闭浏览器", None, cx, |this, _, _, cx| this.close_controlled_browser(cx))),
+                )
+                .child(div().text_size(px(11.)).text_color(rgb(TEXT2)).whitespace_normal().child(reason.clone()))
+                .when(!url.is_empty(), |col| {
+                    col.child(div().text_size(px(10.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(url.clone()))
+                })
+                .child(
+                    h()
+                        .gap_2()
+                        .child(btn_ghost("browser-focus", "聚焦浏览器窗口", None, cx, |this, _, _, cx| this.focus_browser_window(cx)))
+                        .child(btn_primary("browser-handback", "已完成，交还 Agent", Some(IconName::Check), cx, |this, _, _, cx| this.complete_browser_takeover(cx))),
+                )
+        });
         let footer = h()
             .flex_shrink_0()
             .justify_center()
@@ -1590,6 +1626,7 @@ impl Workbench {
             .pb_4()
             .child(div().w_full().max_w(px(760.)).child(
                 v().gap_2()
+                    .when_some(browser_banner, |d, b| d.child(b))
                     .when_some(resume_banner, |d, b| d.child(b))
                     .when_some(prefix_menu, |d, m| d.child(m))
                     .child(self.composer(false, cx)),

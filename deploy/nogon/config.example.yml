@@ -1,0 +1,29 @@
+# Nogon（原 Hister）多用户服务端配置样例 —— 供 AgenticOS 集成使用
+# 官方文档：https://nogon.eu/docs/user-handling  https://nogon.eu/docs/server-setup
+#
+# 架构：所有用户的数据集中存放在这台服务端 Nogon 实例中（共享索引文件，按 user_id 隔离）。
+# 只有 AgenticOS 后端可以直连本服务；后端校验用户 JWT 后注入 X-AgenticOS-User 身份头，
+# Nogon 根据该头识别/自动创建用户，并强制只返回该用户自己的文档（含管理员也读不到他人私有文档）。
+
+server:
+  # 强烈建议只监听本机回环地址（后端与 Nogon 同机时），或对网络来源做严格防火墙限制。
+  # 绝不把开启了 proxy_auth_header 的端口直接暴露给任意客户端直连！
+  address: 127.0.0.1:4433
+  base_url: http://127.0.0.1:4433
+
+  # 受信反向代理身份头（设置后自动启用多用户模式）。
+  # 后端会丢弃客户端传来的任何同名请求头，只发送当前登录 AgenticOS 用户的数字 user.id。
+  proxy_auth_header: X-AgenticOS-User
+
+app:
+  # 显式开启多用户模式（proxy_auth_header 也会自动开启）。
+  user_handling: true
+  # 切勿开启 public: true（开启后匿名请求可读到 user_id=0 的全局共享文档）。
+  public: false
+
+# 可选：按用户隔离的本地目录监听（server 能访问到的目录才在这里配置；
+# 用户电脑上的本地文件请通过浏览器扩展或本机上传文本入库，不要直接让服务端 Go 进程读加密盘）。
+# indexer:
+#   directories:
+#     - path: /srv/nogon-shared/docs
+#       filetypes: ['txt', 'md', 'pdf']

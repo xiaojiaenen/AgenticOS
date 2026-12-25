@@ -16,8 +16,9 @@ mod workbench;
 use agenticos_core::{
     ApprovalDecision as CoreApprovalDecision, CatalogResponse, CoreEvent, HistoryTurn, LocalSandbox,
     RuntimeConfig, SandboxMode, TranscriptDiff, TranscriptReplay, TranscriptSummary, VerifyReport,
-    detect_checks, diff_transcripts, list_transcripts, parse_fallback_models, replay_transcript,
-    run_checks, runtime::AgenticosRuntime,
+    SkillScope, detect_checks, diff_transcripts, draft_from_history, list_transcripts,
+    parse_fallback_models, replay_transcript, run_checks, runtime::AgenticosRuntime,
+    validate_skill_description, validate_skill_name,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{AppContext as _, Context, Entity, *};
@@ -118,6 +119,14 @@ pub struct Workbench {
     pub(crate) transcript_compare: bool,
     pub(crate) transcript_replay: Option<TranscriptReplay>,
     pub(crate) transcript_diff: Option<TranscriptDiff>,
+    pub(crate) browser_help: Option<(String, String)>,
+    browser_help_thread: Option<(usize, String)>,
+    pub(crate) skill_name_input: Entity<TextareaState>,
+    pub(crate) skill_desc_input: Entity<TextareaState>,
+    pub(crate) skill_body_input: Entity<TextareaState>,
+    pub(crate) skill_scope_user: bool,
+    pub(crate) saving_skill: bool,
+    pending_skill_prefill: Option<String>,
     pub(crate) dialog: Option<Dialog>,
     runtime: Option<Arc<tokio::sync::Mutex<AgenticosRuntime>>>,
     /// Cancellation signal for the currently running local agent loop.
@@ -128,7 +137,10 @@ pub struct Workbench {
     pub(crate) user_email: String,
     workspace: std::path::PathBuf,
     store: Option<LocalStore>,
-    _tray: Option<tray::TrayGuard>,
+    tray: tray::TrayHandle,
+    pub(crate) minimize_to_tray: bool,
+    pub(crate) hotkey_enabled: bool,
+    _hotkey: Option<global_hotkey::GlobalHotKeyManager>,
     tasks: Vec<Task<()>>,
 }
 
@@ -146,6 +158,7 @@ pub enum Dialog {
     RenameThread { index: usize },
     TranscriptViewer,
     LocalChecks,
+    SkillForge,
 }
 
 /// Bounded verification auto-fix: only automatic runs with failures and at most
@@ -197,6 +210,9 @@ impl Workbench {
         let approval_args = cx.new(|cx| TextareaState::new(window, cx).placeholder("工具参数 JSON"));
         let approval_response = cx.new(|cx| TextareaState::new(window, cx).placeholder("输入你的答复，工具将不会执行"));
         let fallback_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("备选模型名，逗号分隔，如 deepseek-chat, qwen-plus"));
+        let skill_name_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("例如 weekly-report-export（小写字母/数字/连字符）"));
+        let skill_desc_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("描述做什么 + 什么时候触发（AI 靠这段描述自动匹配）"));
+        let skill_body_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("标准操作步骤 Markdown，可用 {{参数名}} 标记可变输入"));
         let rename_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("会话名称"));
 
         let input_subscription = cx.subscribe(
@@ -235,6 +251,18 @@ impl Workbench {
                 }
             }
         });
+        let tray_pump = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_spawn(tokio::time::sleep(std::time::Duration::from_millis(180))).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.drain_tray_commands(cx);
+                    this.poll_hotkey_events();
+                }).is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
         let store = match LocalStore::open_default() {
             Ok(store) => {
                 tracing::info!(path = %store.path().display(), "local sqlite store ready");
@@ -245,7 +273,7 @@ impl Workbench {
                 None
             }
         };
-        Self {
+        let mut this = Self {
             state: AppState::default(),
             draft,
             followup,
@@ -286,6 +314,14 @@ impl Workbench {
             transcript_compare: false,
             transcript_replay: None,
             transcript_diff: None,
+            browser_help: None,
+            browser_help_thread: None,
+            skill_name_input,
+            skill_desc_input,
+            skill_body_input,
+            skill_scope_user: false,
+            saving_skill: false,
+            pending_skill_prefill: None,
             runtime: None,
             run_cancel: None,
             approval_tx,
@@ -294,9 +330,14 @@ impl Workbench {
             user_email: String::new(),
             workspace: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             store,
-            _tray: tray::spawn_tray(),
-            tasks: vec![approval_pump],
-        }
+            tray: tray::spawn_tray(),
+            minimize_to_tray: true,
+            hotkey_enabled: true,
+            _hotkey: None,
+            tasks: vec![approval_pump, tray_pump],
+        };
+        this.apply_tray_and_hotkey_settings();
+        this
     }
 
     pub(crate) fn authenticated(&self) -> bool {
@@ -331,6 +372,8 @@ impl Workbench {
         let _ = store.save_setting(&uid, "sandbox_mode", self.sandbox_mode.as_str());
         let _ = store.save_setting(&uid, "fallback_models", &self.fallback_models.join(", "));
         let _ = store.save_setting(&uid, "auto_verify", if self.auto_verify { "1" } else { "0" });
+        let _ = store.save_setting(&uid, "minimize_to_tray", if self.minimize_to_tray { "1" } else { "0" });
+        let _ = store.save_setting(&uid, "hotkey_enabled", if self.hotkey_enabled { "1" } else { "0" });
     }
 
     pub(crate) fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,7 +382,165 @@ impl Workbench {
     }
 
     pub(crate) fn settle(&mut self, cx: &mut Context<Self>) {
+        let mut running = false;
+        let mut pending = 0usize;
+        for t in &self.state.threads {
+            running |= t.running();
+            if t.approval().is_some_and(|a| a.pending()) {
+                pending += 1;
+            }
+        }
+        self.tray.set_status(running, pending, self.sandbox_mode == SandboxMode::Strict);
         cx.notify();
+    }
+
+    fn apply_tray_and_hotkey_settings(&mut self) {
+        self.tray.set_minimize_to_tray(self.minimize_to_tray);
+        let flags = tray::shared_flags();
+        flags.minimize_to_tray.store(self.minimize_to_tray, std::sync::atomic::Ordering::SeqCst);
+        if self.hotkey_enabled {
+            if self._hotkey.is_none() {
+                use global_hotkey::GlobalHotKeyManager;
+                use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+                match GlobalHotKeyManager::new() {
+                    Ok(manager) => {
+                        let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+                        match manager.register(hotkey) {
+                            Ok(()) => self._hotkey = Some(manager),
+                            Err(err) => {
+                                self.hotkey_enabled = false;
+                                self.schedule_notice_no_cx(&format!("全局热键 Ctrl+Shift+Space 被占用（{err}），已自动关闭"));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.hotkey_enabled = false;
+                        self.schedule_notice_no_cx("无法初始化全局热键管理器，已关闭热键");
+                    }
+                }
+            }
+        } else if let Some(manager) = self._hotkey.take() {
+            use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+            let _ = manager.unregister(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space));
+        }
+    }
+
+    fn schedule_notice_no_cx(&mut self, text: &str) {
+        self.state.notice = text.into();
+    }
+
+    fn poll_hotkey_events(&mut self) {
+        if self._hotkey.is_none() {
+            return;
+        }
+        use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+        let mut pressed = false;
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            if event.state() == HotKeyState::Pressed {
+                pressed = true;
+            }
+        }
+        if pressed {
+            tray::show_main_window();
+        }
+    }
+
+    pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.minimize_to_tray = enabled;
+        self.apply_tray_and_hotkey_settings();
+        self.persist_prefs();
+        self.schedule_notice(if enabled { "已开启：关闭窗口将最小化到托盘，后台任务继续运行" } else { "已关闭最小化到托盘：关闭窗口将直接退出程序" }, cx);
+    }
+
+    pub(crate) fn set_hotkey_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.hotkey_enabled = enabled;
+        if !enabled {
+            use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+            if let Some(manager) = self._hotkey.take() {
+                let _ = manager.unregister(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space));
+            }
+            self.schedule_notice("已关闭全局热键", cx);
+        } else {
+            use global_hotkey::GlobalHotKeyManager;
+            use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+            match GlobalHotKeyManager::new() {
+                Ok(manager) => match manager.register(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)) {
+                    Ok(()) => {
+                        self._hotkey = Some(manager);
+                        self.schedule_notice("已启用全局热键 Ctrl+Shift+Space（随时唤起 AgenticOS）", cx);
+                    }
+                    Err(err) => {
+                        self.hotkey_enabled = false;
+                        self.schedule_notice(&format!("全局热键注册失败（可能被占用）：{err}"), cx);
+                    }
+                },
+                Err(err) => {
+                    self.hotkey_enabled = false;
+                    self.schedule_notice(&format!("无法初始化全局热键：{err}"), cx);
+                }
+            }
+        }
+        self.persist_prefs();
+        self.settle(cx);
+    }
+
+    fn drain_tray_commands(&mut self, cx: &mut Context<Self>) {
+        let mut commands = Vec::new();
+        while let Ok(cmd) = self.tray.receiver.try_recv() {
+            commands.push(cmd);
+        }
+        for cmd in commands {
+            match cmd {
+                tray::TrayCommand::ShowMain => tray::show_main_window(),
+                tray::TrayCommand::NewThread => {
+                    tray::show_main_window();
+                    self.state.home();
+                    self.plugins_page = false;
+                    self.workbench_page = false;
+                    self.local_workbench = None;
+                    self.dialog = None;
+                    self.settle(cx);
+                }
+                tray::TrayCommand::ToggleSandbox => {
+                    let next = if self.sandbox_mode == SandboxMode::Standard { SandboxMode::Strict } else { SandboxMode::Standard };
+                    self.sandbox_mode = next;
+                    self.persist_prefs();
+                    if let Some(runtime) = self.runtime.clone() {
+                        tokio_rt().spawn(async move {
+                            let mut guard = runtime.lock().await;
+                            let _ = guard.set_sandbox_mode(next);
+                        });
+                    }
+                    self.schedule_notice(if next == SandboxMode::Strict { "托盘切换：本地沙箱已切为严格模式" } else { "托盘切换：本地沙箱已切为标准模式" }, cx);
+                }
+                tray::TrayCommand::StopTask => {
+                    self.cancel_active_run();
+                    if let Some(index) = self.state.active {
+                        let tid = self.state.threads[index].id.clone();
+                        self.state.stop(index, &tid);
+                        self.persist_store();
+                        self.settle(cx);
+                    }
+                }
+                tray::TrayCommand::OpenApprovals => {
+                    tray::show_main_window();
+                    if let Some(idx) = self.state.threads.iter().position(|t| t.approval().is_some_and(|a| a.pending())) {
+                        self.state.active = Some(idx);
+                        self.settle(cx);
+                    }
+                }
+                tray::TrayCommand::ToggleMinimize => {
+                    let next = !self.minimize_to_tray;
+                    self.set_minimize_to_tray(next, cx);
+                }
+                tray::TrayCommand::Quit => {
+                    tray::shared_flags().quit_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.cancel_active_run();
+                    self.persist_store();
+                    cx.quit();
+                }
+            }
+        }
     }
 
     pub(crate) fn schedule_notice(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -607,6 +808,13 @@ impl Workbench {
             if let Ok(Some(raw)) = store.load_setting(&uid, "auto_verify") {
                 self.auto_verify = raw == "1" || raw == "true";
             }
+            if let Ok(Some(raw)) = store.load_setting(&uid, "minimize_to_tray") {
+                self.minimize_to_tray = raw == "1" || raw == "true";
+            }
+            if let Ok(Some(raw)) = store.load_setting(&uid, "hotkey_enabled") {
+                self.hotkey_enabled = raw == "1" || raw == "true";
+            }
+            self.apply_tray_and_hotkey_settings();
         }
         self.user_email = user
             .get("email")
@@ -859,6 +1067,153 @@ impl Workbench {
         let label = if mode == SandboxMode::Strict { "严格（命令白名单）" } else { "标准（工作区 + 危险命令拦截）" };
         self.schedule_notice(&format!("本地沙箱已切换为：{label}"), cx);
         cx.notify();
+    }
+
+    pub(crate) fn open_skill_forge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, prompts, steps, final_text) = self.state.active
+            .and_then(|i| self.state.threads.get(i))
+            .map(|t| {
+                let mut prompts = Vec::new();
+                let mut steps = Vec::new();
+                let mut last_text = String::new();
+                for turn in &t.turns {
+                    if !turn.prompt.trim().is_empty() {
+                        prompts.push(turn.prompt.clone());
+                    }
+                    for item in &turn.items {
+                        match &item.kind {
+                            ItemKind::ToolCall { tool, detail } => {
+                                steps.push(format!("工具 {tool}（参数参考：{detail}）"));
+                            }
+                            ItemKind::Text(text) => last_text = text.clone(),
+                            _ => {}
+                        }
+                    }
+                }
+                (t.title.clone(), prompts, steps, last_text)
+            })
+            .unwrap_or_else(|| ("我的自定义工作流".into(), Vec::new(), Vec::new(), String::new()));
+        let (slug, desc, body) = draft_from_history(&title, &prompts, &steps, &final_text);
+        self.skill_name_input.update(cx, |s, cx| s.set_value(slug, window, cx));
+        self.skill_desc_input.update(cx, |s, cx| s.set_value(desc, window, cx));
+        self.skill_body_input.update(cx, |s, cx| s.set_value(body, window, cx));
+        self.skill_scope_user = false;
+        self.dialog = Some(Dialog::SkillForge);
+        self.settle(cx);
+    }
+
+    pub(crate) fn set_skill_scope_user(&mut self, user: bool, cx: &mut Context<Self>) {
+        self.skill_scope_user = user;
+        self.settle(cx);
+    }
+
+    pub(crate) fn save_skill_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.skill_name_input.read(cx).value().trim().to_string();
+        let description = self.skill_desc_input.read(cx).value().trim().to_string();
+        let body = self.skill_body_input.read(cx).value().to_string();
+        if let Err(e) = validate_skill_name(&name) {
+            self.set_notice(&format!("名称不合法：{e}"), window, cx);
+            return;
+        }
+        if let Err(e) = validate_skill_description(&description) {
+            self.set_notice(&format!("描述不合法：{e}"), window, cx);
+            return;
+        }
+        if body.trim().is_empty() {
+            self.set_notice("技能正文不能为空", window, cx);
+            return;
+        }
+        let Some(runtime) = self.runtime.clone() else {
+            self.set_notice("请先登录后再保存技能", window, cx);
+            return;
+        };
+        let scope = if self.skill_scope_user { SkillScope::User } else { SkillScope::Workspace };
+        self.saving_skill = true;
+        self.dialog = None;
+        self.settle(cx);
+        let name_keep = name.clone();
+
+        cx.spawn(async move |this, cx| {
+            let handle = tokio_rt().spawn(async move {
+                let mut guard = runtime.lock().await;
+                guard.save_and_activate_skill(scope, &name, &description, &body).await
+            });
+            let outcome = cx.background_spawn(handle).await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_skill = false;
+                match outcome {
+                    Ok(Ok(path)) => {
+                        this.pending_skill_prefill = Some(format!("/{name_keep} "));
+                        this.schedule_notice(&format!("技能已沉淀并启用（{}），输入框已填入 /{} 可直接回车试用", path.display(), name_keep), cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.schedule_notice(&format!("保存技能失败：{err}"), cx);
+                    }
+                    Err(err) => {
+                        this.schedule_notice(&format!("保存任务异常：{err}"), cx);
+                    }
+                }
+                this.settle(cx);
+            });
+        }).detach();
+    }
+
+    pub(crate) fn take_pending_skill_prefill(&mut self) -> Option<String> {
+        self.pending_skill_prefill.take()
+    }
+
+    pub(crate) fn focus_browser_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = self.runtime.clone() {
+            tokio_rt().spawn(async move {
+                let guard = runtime.lock().await;
+                let _ = guard.browser_manager().bring_to_front().await;
+            });
+        }
+        self.settle(cx);
+    }
+
+    pub(crate) fn complete_browser_takeover(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.schedule_notice("登录状态已失效，无法继续浏览器任务", cx);
+            return;
+        };
+        let bm_rt = runtime.clone();
+        tokio_rt().spawn(async move {
+            let guard = bm_rt.lock().await;
+            guard.browser_manager().set_agent_control();
+        });
+        let help_thread = self.browser_help_thread.take();
+        self.browser_help = None;
+        let target = help_thread
+            .and_then(|(idx, tid)| {
+                self.state.threads.get(idx).filter(|t| t.id == tid).map(|_| (idx, tid))
+            })
+            .or_else(|| self.state.active.map(|idx| (idx, self.state.threads[idx].id.clone())));
+        let Some((index, tid)) = target else {
+            self.schedule_notice("已交还浏览器控制权", cx);
+            return;
+        };
+        if self.state.threads[index].running() {
+            self.schedule_notice("已交还浏览器控制权，请等待当前轮次结束", cx);
+            return;
+        }
+        let prompt = "[人工接管已完成] 用户已在浏览器中完成操作并点击「交还 Agent」。请先调用 browser_snapshot 查看当前页面的最新状态与元素编号，再继续完成刚才暂停的任务。".to_string();
+        if self.state.begin_followup_turn(index, &tid, &prompt).is_some() {
+            self.persist_store();
+            self.submit_to_runtime(runtime, index, tid, prompt, cx);
+        }
+    }
+
+    pub(crate) fn close_controlled_browser(&mut self, cx: &mut Context<Self>) {
+        self.browser_help = None;
+        self.browser_help_thread = None;
+        if let Some(runtime) = self.runtime.clone() {
+            tokio_rt().spawn(async move {
+                let guard = runtime.lock().await;
+                let _ = guard.browser_manager().close().await;
+            });
+        }
+        self.schedule_notice("已关闭受控浏览器窗口并清理临时配置目录", cx);
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1597,7 +1952,10 @@ impl Workbench {
         let uid = self.user_id.clone().unwrap_or_else(|| "desktop-user".into());
         let history = self.history_for_thread(index);
         tokio_rt().spawn(async move {
-            let guard = runtime.lock().await;
+            let mut guard = runtime.lock().await;
+            if let Err(err) = guard.sync_local_skills() {
+                tracing::warn!(%err, "local skill sync failed");
+            }
             if let Err(err) = guard.restore_history(uid.clone(), tid.clone(), history).await {
                 tracing::warn!(%err, "restore history failed");
             }
@@ -1660,8 +2018,11 @@ impl Workbench {
             }
             CoreEvent::ApprovalRequired { id, tool, args, .. } => {
                 self.state.open_remote_approval(
-                    index, thread_id, id, tool, compact_json(&args, 220), args,
+                    index, thread_id, id, tool.clone(), compact_json(&args, 220), args,
                 );
+                if !tray::is_main_window_foreground() {
+                    self.tray.notify("AgenticOS · 等待你的审批", &format!("工具 {tool} 请求执行权限，点击回到桌面端处理。"));
+                }
             }
             CoreEvent::ApprovalResolved { id, decision } => {
                 self.state.resolve_remote_approval(index, thread_id, &id, decision != "denied");
@@ -1699,12 +2060,23 @@ impl Workbench {
                     } else if self.auto_verify && self.turn_wrote_files {
                         self.turn_wrote_files = false;
                         self.run_local_checks(true, cx);
+                    } else if !tray::is_main_window_foreground() {
+                        let title = self.state.threads.get(index).map(|t| t.title.clone()).unwrap_or_else(|| "当前会话".into());
+                        self.tray.notify("AgenticOS · 本轮任务已完成", &format!("{title} — 点击查看结果。"));
                     }
                 }
             }
             CoreEvent::ModelSwitched { from: _, to: _, reason } => {
                 self.state.push_item(index, thread_id, ItemKind::Status(format!("↻ {reason}")));
                 self.schedule_notice(&reason, cx);
+            }
+            CoreEvent::BrowserHelpRequested { reason, url } => {
+                self.browser_help = Some((reason.clone(), url.clone()));
+                self.browser_help_thread = Some((index, thread_id.to_string()));
+                self.state.push_item(index, thread_id, ItemKind::Status(format!("浏览器请求人工接管：{reason}")));
+                if !tray::is_main_window_foreground() {
+                    self.tray.notify("AgenticOS · 浏览器需要人工接管", &reason);
+                }
             }
             CoreEvent::PlanUpdated { steps } => {
                 self.state.set_plan(index, thread_id, steps);
@@ -1981,7 +2353,20 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| Workbench::new(window, cx)),
+            |window, cx| {
+                let flags = tray::shared_flags();
+                window.on_window_should_close(cx, move |_, _| {
+                    let should_minimize = flags.minimize_to_tray.load(std::sync::atomic::Ordering::SeqCst)
+                        && !flags.quit_requested.load(std::sync::atomic::Ordering::SeqCst);
+                    if should_minimize {
+                        tray::hide_main_window();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                cx.new(|cx| Workbench::new(window, cx))
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);

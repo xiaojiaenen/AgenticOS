@@ -29,6 +29,7 @@ pub enum CoreEvent {
     ApprovalResolved { id: String, decision: String },
     Error { message: String },
     ModelSwitched { from: String, to: String, reason: String },
+    BrowserHelpRequested { reason: String, url: String },
     TurnCompleted { interrupted: bool },
     /// Working plan updated by `update_plan` (also mirrored to handoff ledger).
     PlanUpdated { steps: Vec<PlanStep> },

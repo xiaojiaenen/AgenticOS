@@ -55,6 +55,13 @@ pub fn classify_tool_failure(tool: &str, raw: &str) -> ToolRecovery {
     let lower = raw.to_ascii_lowercase();
     let has = |pat: &str| lower.contains(pat) || raw.contains(pat);
 
+    if has("not configured") || has("未配置") || has("尚未启用") || has("NOGON_SERVER_URL") {
+        return ToolRecovery {
+            error_kind: "service_not_configured".into(),
+            retryable: false,
+            hint: "该服务尚未在服务端启用。请直接告知用户需要管理员配置启用（例如个人搜索需部署 Nogon 并设置 NOGON_SERVER_URL），不要换参数重试。".into(),
+        };
+    }
     if has("sandbox") || has("沙箱") || has("路径越界") || has("outside") || has("保留目录") || has("白名单") {
         return ToolRecovery {
             error_kind: "sandbox_denied".into(),
@@ -219,6 +226,9 @@ mod tests {
         assert_eq!(classify_tool_failure("read_file", "invalid UTF-8").error_kind, "encoding_unsupported");
         assert!(classify_tool_failure("run_command", "command timed out after 30s").retryable);
         assert_eq!(classify_tool_failure("read_file", "path must not be empty").error_kind, "invalid_arguments");
+        let unconfigured = classify_tool_failure("nogon_search", "NOGON_SERVER_URL 未配置");
+        assert_eq!(unconfigured.error_kind, "service_not_configured");
+        assert!(!unconfigured.retryable);
     }
 
     #[test]

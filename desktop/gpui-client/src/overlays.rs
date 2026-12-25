@@ -1234,6 +1234,7 @@ impl Workbench {
             Dialog::RenameThread { .. } => (IconName::SquarePen, "重命名会话"),
             Dialog::TranscriptViewer => (IconName::Eye, "本地运行轨迹回放与对比"),
             Dialog::LocalChecks => (IconName::ShieldCheck, "本地验证闭环"),
+            Dialog::SkillForge => (IconName::Zap, "工作流沉淀为 Agent Skill"),
         };
         let body: Div = match dialog {
             Dialog::Preview { file, revision } => self.preview(file, revision, cx),
@@ -1248,6 +1249,7 @@ impl Workbench {
             Dialog::RenameThread { index } => self.rename_thread_form(index, cx),
             Dialog::TranscriptViewer => self.transcript_viewer(cx),
             Dialog::LocalChecks => self.local_checks_dialog(cx),
+            Dialog::SkillForge => self.skill_forge_form(cx),
         };
         div()
             .id("dialog-backdrop")
@@ -1509,6 +1511,81 @@ impl Workbench {
             Ok(()) => self.set_notice(&format!("已用系统默认程序打开：{rel}"), window, cx),
             Err(err) => self.set_notice(&format!("打开失败：{err}"), window, cx),
         }
+    }
+
+    fn skill_forge_form(&self, cx: &mut Context<Self>) -> Div {
+        let name = self.skill_name_input.read(cx).value().to_string();
+        let desc = self.skill_desc_input.read(cx).value().to_string();
+        let name_check = agenticos_core::validate_skill_name(name.trim());
+        let desc_check = agenticos_core::validate_skill_description(desc.trim());
+        let (name_msg, name_color) = match &name_check {
+            Ok(()) => ("名称符合官方规范（与保存目录同名）".to_string(), SUCCESS),
+            Err(e) => (e.clone(), DANGER),
+        };
+        let desc_msg = match &desc_check {
+            Ok(()) => format!("触发描述 {} / 1024 字 · 写得越具体，AI 自动调用越准", desc.trim().chars().count()),
+            Err(e) => e.clone(),
+        };
+        let desc_color = if desc_check.is_ok() { MUTED } else { DANGER };
+        let can_save = name_check.is_ok() && desc_check.is_ok();
+
+        v()
+            .gap_3()
+            .text_size(px(12.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("已根据当前会话的执行轨迹自动生成 SKILL.md 草稿（敏感参数已脱敏）。保存后立即加入「已装技能」：AI 会按描述自动匹配调用 load_skill，你也可随时输入 /技能名 手动调用。"),
+            )
+            .child(section_label("技能名称 name（英文小写字母、数字、连字符）"))
+            .child(
+                v().gap_1()
+                    .child(div().border_1().border_color(rgb(BORDER)).rounded(px(9.)).p_2().child(
+                        Textarea::new(&self.skill_name_input).small().bordered(false).appearance(false).aria_label("技能名称"),
+                    ))
+                    .child(div().text_size(px(10.)).text_color(rgb(name_color)).child(name_msg)),
+            )
+            .child(section_label("触发描述 description（做什么 + 何时使用）"))
+            .child(
+                v().gap_1()
+                    .child(div().border_1().border_color(rgb(BORDER)).rounded(px(9.)).p_2().child(
+                        Textarea::new(&self.skill_desc_input).small().bordered(false).appearance(false).aria_label("技能描述"),
+                    ))
+                    .child(div().text_size(px(10.)).text_color(rgb(desc_color)).child(desc_msg)),
+            )
+            .child(section_label("保存范围"))
+            .child(
+                h().gap_2().children([(false, "仅当前工作区（团队共享目录）"), (true, "用户全局（所有工作区可用）")].into_iter().map(|(val, label)| {
+                    let active = self.skill_scope_user == val;
+                    btn_secondary(
+                        format!("skill-scope-{val}"),
+                        if active { format!("✓ {label}") } else { label.to_string() },
+                        None,
+                        cx,
+                        move |this, _, _, cx| this.set_skill_scope_user(val, cx),
+                    )
+                })),
+            )
+            .child(section_label("标准操作流程正文（支持 {{参数名}} 占位说明）"))
+            .child(
+                v().id("skill-body-scroll").max_h(px(180.)).overflow_y_scroll().child(
+                    div().border_1().border_color(rgb(BORDER)).rounded(px(9.)).p_2().child(
+                        Textarea::new(&self.skill_body_input).small().bordered(false).appearance(false).aria_label("技能正文"),
+                    ),
+                ),
+            )
+            .child(
+                h().justify_end()
+                    .child(if can_save {
+                        btn_primary("save-skill-submit", "保存并立即启用", Some(IconName::Check), cx, |this, _, w, cx| this.save_skill_from_form(w, cx)).into_any_element()
+                    } else {
+                        btn_secondary("save-skill-blocked", "请先修正名称/描述", None, cx, |this, _, _, cx| {
+                            this.schedule_notice("请先按上方红字提示修正技能名称或描述", cx);
+                        }).into_any_element()
+                    }),
+            )
     }
 
     fn transcript_viewer(&self, cx: &mut Context<Self>) -> Div {
@@ -1986,6 +2063,7 @@ impl Workbench {
                 .child(
                     v()
                         .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(div().text_size(px(12.)).font_weight(semibold()).text_color(rgb(INK)).child(title))
                         .child(div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal().child(desc)),
@@ -2098,6 +2176,31 @@ impl Workbench {
                     .whitespace_normal()
                     .child("路径越界与符号链接逃逸、危险命令、单次写入与输出大小、命令超时均在桌面本地拦截；严格模式额外限制可执行文件白名单。"),
             )
+            .child(section_label("后台运行与快捷唤起"))
+            .child(
+                h()
+                    .gap_2()
+                    .child(btn_secondary(
+                        "toggle-minimize-to-tray",
+                        if self.minimize_to_tray { "最小化到托盘：开（点击关闭）" } else { "最小化到托盘：关（点击开启）" },
+                        None,
+                        cx,
+                        |this, _, _, cx| {
+                            let next = !this.minimize_to_tray;
+                            this.set_minimize_to_tray(next, cx);
+                        },
+                    ))
+                    .child(btn_secondary(
+                        "toggle-global-hotkey",
+                        if self.hotkey_enabled { "热键 Ctrl+Shift+Space：开" } else { "热键 Ctrl+Shift+Space：关" },
+                        None,
+                        cx,
+                        |this, _, _, cx| {
+                            let next = !this.hotkey_enabled;
+                            this.set_hotkey_enabled(next, cx);
+                        },
+                    )),
+            )
             .child(section_label("模型容错 · 备选模型链"))
             .child(
                 v()
@@ -2192,6 +2295,7 @@ impl Workbench {
                 .child(
                     v()
                         .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(div().text_size(px(12.5)).font_weight(semibold()).text_color(rgb(INK)).child(title))
                         .child(div().text_size(px(11.5)).text_color(rgb(MUTED)).whitespace_normal().child(desc)),

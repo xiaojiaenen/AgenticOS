@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     # 正则黑名单）/ nsjail / bubblewrap。命令黑名单在所有模式下都保留
     # （纵深防御），真隔离只在 Linux 容器/服务器生效。
     sandbox_backend: str = Field(default="auto", validation_alias="SANDBOX_BACKEND")
+    # 个人搜索引擎（Nogon，原 Hister）服务端集成：数据集中存在服务端 Nogon 实例，
+    # 开启 server.proxy_auth_header 多用户模式后由后端注入当前登录用户的固定身份头，
+    # Nogon 强制按用户隔离索引。留空表示未启用（AI 调用搜索工具会收到明确的未启用提示）。
+    nogon_server_url: str = Field(default="", validation_alias="NOGON_SERVER_URL")
+    nogon_proxy_auth_header: str = Field(default="X-AgenticOS-User", validation_alias="NOGON_PROXY_AUTH_HEADER")
+    nogon_timeout_seconds: float = Field(default=25.0, validation_alias="NOGON_TIMEOUT_SECONDS")
     # `agent_engine` 字段已删除（2026-12-04，§5.1）：wuwei 退役后
     # langgraph 是唯一引擎，工厂早已不分支，字段只剩"兼容旧环境变量"。
     # `extra="ignore"` 保证存量 .env 里的 AGENT_ENGINE 不会导致启动失败。

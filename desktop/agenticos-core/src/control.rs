@@ -141,7 +141,7 @@ fn frontmatter_flag(body: &str, key: &str) -> bool {
 }
 
 /// Read a single string field from a SKILL.md YAML frontmatter block.
-fn frontmatter_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn frontmatter_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let body = body.trim_start();
     let rest = body.strip_prefix("---")?;
     let end = rest.find("\n---")?;

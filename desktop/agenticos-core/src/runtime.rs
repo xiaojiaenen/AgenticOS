@@ -173,10 +173,15 @@ impl RuntimeConfig {
             model: String::new(),
             api_key: String::new(),
             workspace,
-            instruction: "You are the AgenticOS desktop agent. Work in the user's local workspace. \
-                Every tool call is authorized online by the AgenticOS server; if a call is denied, \
-                explain the missing permission and do not try to bypass it."
-                .into(),
+            instruction: format!(
+                "You are the AgenticOS desktop agent. Work in the user's local workspace. \
+                 Every tool call is authorized online by the AgenticOS server; if a call is denied, \
+                 explain the missing permission and do not try to bypass it.{}\
+                 Personal search: when the user asks about their own previously visited, saved or indexed pages \
+                 ('我之前看过/收藏过的...'), call nogon_search (and nogon_get_preview for full text). It queries ONLY \
+                 this user's own server-side personal index.\n",
+                crate::browser::BROWSER_INSTRUCTION
+            ),
             max_steps: crate::guard::DEFAULT_MAX_STEPS,
             max_run_seconds: crate::guard::DEFAULT_MAX_RUN_SECONDS,
             sandbox_mode: SandboxMode::Standard,
@@ -219,6 +224,7 @@ pub struct AgenticosRuntime {
     mcp: Arc<McpRegistry>,
     /// Live catalog snapshot backing the on-demand `load_skill` tool.
     skills: Arc<RwLock<CatalogResponse>>,
+    cloud_catalog: Arc<RwLock<CatalogResponse>>,
     /// Local desktop sandbox (never delegates to a cloud sandbox).
     sandbox: LocalSandbox,
     /// Per-workspace lifecycle hooks.
@@ -229,6 +235,7 @@ pub struct AgenticosRuntime {
     handoff: Arc<HandoffStore>,
     /// Reusable model client for local sub-agents.
     model_client: Option<Arc<OpenAIClient>>,
+    browser: crate::browser::BrowserManager,
     runner: Option<Arc<Runner>>,
     events: mpsc::UnboundedSender<CoreEvent>,
 }
@@ -242,20 +249,64 @@ impl AgenticosRuntime {
         let mcp = Arc::new(McpRegistry::new());
         let base_instruction = config.instruction.clone();
         let skills = Arc::new(RwLock::new(CatalogResponse::empty()));
+        let cloud_catalog = Arc::new(RwLock::new(CatalogResponse::empty()));
         let sandbox = LocalSandbox::new(config.workspace.clone(), config.sandbox_mode)
             .with_events(events.clone());
         let hooks = Arc::new(HookRegistry::empty(sandbox.clone(), events.clone()));
         let plans = Arc::new(PlanStore::new(events.clone()));
         let handoff = Arc::new(HandoffStore::new(config.workspace.clone(), events.clone()));
+        let browser = crate::browser::BrowserManager::new(false);
+        browser.set_event_sender(events.clone());
         Self {
-            config, base_instruction, control, approvals, mcp, skills,
-            sandbox, hooks, plans, handoff, model_client: None, runner: None, events,
+            config, base_instruction, control, approvals, mcp, skills, cloud_catalog,
+            sandbox, hooks, plans, handoff, model_client: None, browser, runner: None, events,
         }
     }
 
     /// Ordered model candidates: primary first, then configured backups.
     pub fn model_chain(&self) -> Vec<String> {
         build_model_chain(&self.config.model, &self.config.fallback_models)
+    }
+
+    /// Re-scan local `~/.agents/skills` and `<workspace>/.agents/skills` and refresh
+    /// both `load_skill` and Level-1 system instructions. Rebuilds runner only when
+    /// the effective skill instruction changed.
+    pub fn sync_local_skills(&mut self) -> Result<bool, RuntimeError> {
+        let cloud = self.cloud_catalog.read().map(|c| c.clone()).unwrap_or_else(|_| CatalogResponse::empty());
+        let merged = crate::skill_forge::merge_local_skills(cloud, &self.config.workspace);
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = merged.clone();
+        }
+        let target_instruction = format!("{}{}", self.base_instruction, merged.skill_instruction());
+        if self.config.instruction == target_instruction {
+            return Ok(false);
+        }
+        self.config.instruction = target_instruction;
+        if !self.config.model.is_empty() && self.runner.is_some() {
+            self.build_runner()?;
+        }
+        Ok(true)
+    }
+
+    pub async fn save_and_activate_skill(
+        &mut self,
+        scope: crate::skill_forge::SkillScope,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<PathBuf, String> {
+        if let Ok(c) = self.cloud_catalog.read() {
+            if c.skills.iter().any(|s| s.slug == name || s.name.eq_ignore_ascii_case(name)) {
+                return Err(format!("技能标识 {name} 与云端目录中的技能冲突，请换一个名称"));
+            }
+        }
+        let path = crate::skill_forge::save_local_skill(&self.config.workspace, scope, name, description, body)?;
+        self.sync_local_skills().map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    pub fn browser_manager(&self) -> crate::browser::BrowserManager {
+        self.browser.clone()
     }
 
     pub fn fallback_models(&self) -> &[String] {
@@ -323,10 +374,14 @@ impl AgenticosRuntime {
             tracing::warn!(%err, "mcp catalog sync failed");
             false
         });
-        if let Ok(mut guard) = self.skills.write() {
+        if let Ok(mut guard) = self.cloud_catalog.write() {
             *guard = catalog.clone();
         }
-        let instruction = format!("{}{}", self.base_instruction, catalog.skill_instruction());
+        let merged = crate::skill_forge::merge_local_skills(catalog.clone(), &self.config.workspace);
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = merged.clone();
+        }
+        let instruction = format!("{}{}", self.base_instruction, merged.skill_instruction());
         let instruction_changed = self.config.instruction != instruction;
         if instruction_changed || mcp_changed {
             self.config.instruction = instruction;
@@ -479,7 +534,11 @@ impl AgenticosRuntime {
 
         let mut tools: Vec<Arc<dyn Tool>> = local_tools(sandbox.clone());
         tools.extend(cloud_tools(self.control.clone()));
+        tools.extend(crate::nogon::nogon_tools(self.control.clone()));
         tools.extend(skill_tools(self.skills.clone()));
+        tools.extend(crate::skill_forge::skill_forge_tools(
+            self.config.workspace.clone(), self.cloud_catalog.clone(), self.skills.clone(),
+        ));
         tools.extend(plan_tools(self.plans.clone()));
         tools.extend(handoff_tools(self.handoff.clone()));
         tools.extend(verify_tools(sandbox.clone(), self.events.clone()));
@@ -494,6 +553,7 @@ impl AgenticosRuntime {
             events: self.events.clone(),
         };
         tools.extend(subagent_tools(sub_ctx, self.events.clone()));
+        tools.extend(crate::browser::browser_tools(self.browser.clone(), self.config.workspace.clone()));
 
         let mut builder = LlmAgentBuilder::new("agenticos")
             .model(model)
@@ -547,7 +607,11 @@ impl AgenticosRuntime {
         let sandbox = self.sandbox.clone();
         let mut tools: Vec<Arc<dyn Tool>> = local_tools(sandbox.clone());
         tools.extend(cloud_tools(self.control.clone()));
+        tools.extend(crate::nogon::nogon_tools(self.control.clone()));
         tools.extend(skill_tools(self.skills.clone()));
+        tools.extend(crate::skill_forge::skill_forge_tools(
+            self.config.workspace.clone(), self.cloud_catalog.clone(), self.skills.clone(),
+        ));
         tools.extend(plan_tools(self.plans.clone()));
         tools.extend(handoff_tools(self.handoff.clone()));
         tools.extend(verify_tools(sandbox.clone(), self.events.clone()));
@@ -563,6 +627,7 @@ impl AgenticosRuntime {
                 events: self.events.clone(),
             }, self.events.clone()));
         }
+        tools.extend(crate::browser::browser_tools(self.browser.clone(), self.config.workspace.clone()));
         Ok(RunnerFactory {
             model_base_url: self.config.model_base_url.clone(),
             api_key,
