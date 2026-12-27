@@ -20,7 +20,7 @@
     "@a2ui/react": "^0.17.0",
     "@a2ui/web_core": "^0.17.0",
     "@dagrejs/dagre": "^3.1.4",
-    "@foresightjs/react": "^1.0.0",
+    "@foresightjs/react": "^5.0.0",
     "@hookform/resolvers": "^5.9.1",
     "@microsoft/fetch-event-source": "^2.0.1",
     "@tanstack/react-query": "^5.104.0",
